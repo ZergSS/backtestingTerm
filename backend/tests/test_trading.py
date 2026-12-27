@@ -209,3 +209,28 @@ def test_moex_scenario_leverage_limit():
     account = TradingEngine(AccountConfig(max_leverage=D(5)), START, D(100))
     with pytest.raises(ValueError, match="Leverage"):
         account.submit(OrderRequest(side="short", margin=D(1000), leverage=6), START)
+
+
+def test_protection_edit_during_bar_is_causal():
+    a=TradingEngine(AccountConfig(fee_rate=D(0)),START,D(100))
+    order=a.submit(OrderRequest(side="long",margin=D(100),stop_loss=D(90),take_profit=D(120)),START)
+    a.on_candle(bar(0,hi=101,lo=99))
+    a.schedule_protection(order.id,D(95),D(105),"price","price",START+timedelta(seconds=90))
+    a.on_candle(bar(1,hi=110,lo=94))
+    assert a.position is not None
+    assert a.position.stop_loss==90
+    a.on_candle(bar(2,hi=104,lo=94))
+    assert a.position is None
+    assert a.trades[-1]["exit"]==95
+
+
+def test_pending_protection_does_not_restore_closed_position():
+    a=TradingEngine(AccountConfig(fee_rate=D(0)),START,D(100))
+    order=a.submit(OrderRequest(side="long",margin=D(100),stop_loss=D(90)),START)
+    a.on_candle(bar(0,hi=101,lo=99))
+    a.schedule_protection(order.id,D(95),None,"price","price",START+timedelta(seconds=90))
+    a.on_candle(bar(1,hi=101,lo=89))
+    assert a.position is None
+    a.on_candle(bar(2,hi=101,lo=99))
+    assert not a.protection_changes
+    assert len(a.trades)==1
