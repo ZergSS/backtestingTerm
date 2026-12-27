@@ -332,8 +332,8 @@ def calculate_ichimoku(body: IchimokuRequest):
 def trading_replay(request: Request, session_id: str):
     engine = replay_engine(request, session_id)
     spec = engine.stream_spec
-    if spec.exchange != Exchange.BYBIT or spec.market not in ("linear","spot") or not spec.symbol.upper().endswith("USDT"):
-        raise HTTPException(422, "Paper trading currently supports Bybit USDT linear and spot markets")
+    if spec.exchange != Exchange.BYBIT or not ((spec.market in ("linear","spot") and spec.symbol.upper().endswith("USDT")) or (spec.market == "inverse" and spec.symbol.upper().endswith("USD"))):
+        raise HTTPException(422, "Paper trading supports Bybit USDT linear/spot and USD inverse perpetual markets")
     return engine
 
 
@@ -344,6 +344,8 @@ async def instrument_limits(request, engine):
             result = await BybitProvider(client)._get("/v5/market/instruments-info",
                 {"category": engine.stream_spec.market, "symbol": engine.stream_spec.symbol.upper()})
             row = next(r for r in result["list"] if r["symbol"] == engine.stream_spec.symbol.upper())
+            if engine.stream_spec.market == "inverse" and row.get("contractType") != "InversePerpetual":
+                raise ValueError("Only inverse perpetual contracts are supported")
             lot, price = row["lotSizeFilter"], row["priceFilter"]
             leverage = row.get("leverageFilter", {})
             def positive(value):
@@ -383,6 +385,8 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
         limits = await instrument_limits(request, engine)
         if engine.stream_spec.market == "spot" and (body.historical_risk or body.use_risk_tiers or body.margin_mode != "isolated" or body.funding_rate):
             raise HTTPException(422, "Spot does not support derivatives risk settings")
+        if engine.stream_spec.market == "inverse" and (body.historical_risk or body.use_risk_tiers or body.margin_mode != "isolated" or body.funding_rate):
+            raise HTTPException(422, "Inverse MVP supports isolated margin without funding or exchange risk tiers")
         tiers = []
         if body.use_risk_tiers:
             async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
