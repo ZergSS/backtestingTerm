@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts';
 
 type Bar={high:number;low:number;close:number};
@@ -9,9 +10,9 @@ const keys:Key[]=['tenkan','kijun','span_a','span_b','chikou'];
 const names:Record<Key,string>={tenkan:'Tenkan-sen',kijun:'Kijun-sen',span_a:'Senkou Span A',span_b:'Senkou Span B',chikou:'Chikou Span'};
 const defaults={tenkan:9,kijun:26,span_b:52,displacement:26};
 const defaultStyles=()=>Object.fromEntries(keys.map((key,i)=>[key,{color:['#2962ff','#ef5350','#26a69a','#ef5350','#ab47bc'][i],width:1,visible:true}])) as Record<Key,{color:string;width:number;visible:boolean}>;
-type Props={chart:RefObject<IChartApi|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;rows:RefObject<Map<number,Bar>>;version:number;scope:string;fib:()=>void};
+type Props={host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;rows:RefObject<Map<number,Bar>>;version:number;scope:string;fib:()=>void};
 
-export function Indicators({chart,prices,rows,version,scope,fib}:Props){
+export function Indicators({host,chart,prices,rows,version,scope,fib}:Props){
   const [dialog,setDialog]=useState(false);
   const [settings,setSettings]=useState(false);
   const [enabled,setEnabled]=useState(false);
@@ -23,6 +24,8 @@ export function Indicators({chart,prices,rows,version,scope,fib}:Props){
   const [error,setError]=useState('');
   const [loading,setLoading]=useState(false);
   const canvas=useRef<HTMLCanvasElement>(null);
+  const [target,setTarget]=useState<HTMLDivElement|null>(null);
+  useEffect(()=>{setTarget(host.current);},[host]);
   const data=useRef<{times:number[];result:Result;scope:string;version:number}|null>(null);
   const display=useRef({enabled,visible,styles,cloud,opacity,scope,version});
   display.current={enabled,visible,styles,cloud,opacity,scope,version};
@@ -101,11 +104,11 @@ export function Indicators({chart,prices,rows,version,scope,fib}:Props){
       frame=requestAnimationFrame(render);
     }
     frame=requestAnimationFrame(render);return()=>cancelAnimationFrame(frame);
-  },[chart,prices]);
+  },[chart,prices,enabled,visible,target]);
   return <>
     <button className="secondary indicators-button" onClick={()=>{setSettings(false);setDialog(true);}}>⌁ Индикаторы ⌄</button>
     {enabled&&<div className="indicator-legend"><span>Ichimoku {periods.tenkan}/{periods.kijun}/{periods.span_b}/{periods.displacement}</span><button className="secondary" title="Настройки" onClick={()=>{setSettings(true);setDialog(true);}}>⚙</button><button className="secondary" title="Видимость" onClick={()=>setVisible(!visible)}>{visible?'◉':'○'}</button><button className="secondary" title="Удалить" onClick={()=>setEnabled(false)}>✕</button>{loading&&<small>Расчёт…</small>}{error&&<small role="alert">{error}</small>}</div>}
-    <canvas ref={canvas} className="ichimoku-overlay"/>
+    {enabled&&visible&&target&&createPortal(<canvas ref={canvas} className="ichimoku-overlay" aria-hidden="true"/>,target)}
     {dialog&&<div className="replay-overlay" onClick={()=>setDialog(false)}>
       <div className="replay-dialog indicator-dialog" role="dialog" aria-modal="true" aria-label="Индикаторы" onClick={e=>e.stopPropagation()} onKeyDown={e=>{if(e.key==='Escape')setDialog(false);}}>
         <div className="replay-dialog-title"><strong>{settings?'Настройки Ишимоку':'Индикаторы'}</strong><button className="secondary" onClick={()=>setDialog(false)}>✕</button></div>
