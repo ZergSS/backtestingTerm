@@ -1,3 +1,4 @@
+from decimal import Decimal, InvalidOperation
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 import re
@@ -87,6 +88,23 @@ class MoexProvider:
             except (ValueError, KeyError, TypeError) as exc:
                 raise ProviderError(f"MOEX invalid {block} response ({type(exc).__name__}): {exc}") from exc
         raise ProviderError("MOEX pagination limit exceeded")
+
+    async def share_limits(self, symbol: str):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", symbol):
+            raise ProviderError("Invalid MOEX symbol")
+        rows = await self._rows(self._path("shares") + f"/securities/{symbol.upper()}.json",
+                                "securities", {})
+        try:
+            row = next(r for r in rows if r["SECID"] == symbol.upper())
+            if row.get("CURRENCYID") not in ("SUR", "RUB"):
+                raise ValueError("Only RUB shares supported")
+            lot, tick = Decimal(str(row["LOTSIZE"])), Decimal(str(row["MINSTEP"]))
+            if not lot.is_finite() or not tick.is_finite() or lot <= 0 or lot % 1 or tick <= 0:
+                raise ValueError("Invalid lot or tick size")
+            return dict(quantity_step=lot, min_quantity=lot, price_step=tick,
+                        max_leverage=Decimal(1), leverage_step=Decimal(1), min_notional=Decimal(0))
+        except (StopIteration, KeyError, ValueError, TypeError, InvalidOperation) as exc:
+            raise ProviderError("Current RUB TQBR share specification unavailable") from exc
 
     async def get_instruments(self, market: str) -> list[Instrument]:
         rows = await self._rows(self._path(market) + "/securities.json", "securities", {})
