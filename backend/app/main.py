@@ -469,7 +469,9 @@ async def trading_statistics(request: Request, session_id: str):
     async with engine.stream_lock:
         account = active_account(engine)
         engine.snapshot()
-        result = report(account.trades, engine.equity_history, account.config.balance)
+        result = report(account.trades, engine.equity_history, account.config.balance,
+                        annual_periods=252 if engine.exchange == Exchange.MOEX else 365,
+                        timezone="Europe/Moscow" if engine.exchange == Exchange.MOEX else "UTC")
         curve = result["curve"]
         # Compute risk on all samples, then bound chart response size.
         stride = max(1, (len(curve)+1999)//2000)
