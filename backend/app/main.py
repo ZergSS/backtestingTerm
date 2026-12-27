@@ -424,3 +424,22 @@ async def close_paper_position(request: Request, session_id: str, body: ClosePos
             return account.snapshot()
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+
+
+class AmendOrder(BaseModel):
+    price: Decimal = Field(gt=0)
+
+
+@app.patch("/api/replay/{session_id}/trading/orders/{order_id}")
+async def amend_paper_order(request: Request, session_id: str, order_id: str, body: AmendOrder):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        account = active_account(engine)
+        state = engine.snapshot()
+        if state.clock.state != "paused":
+            raise HTTPException(422, "Pause replay before amending orders")
+        try:
+            account.amend_order(order_id, body.price, state.clock.current)
+            return account.snapshot()
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
