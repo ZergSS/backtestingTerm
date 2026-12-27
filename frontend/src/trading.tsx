@@ -65,7 +65,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
   const [editTPMode,setEditTPMode]=useState<ProtectionMode>('price');
   const [expanded,setExpanded]=useState(true);
   useEffect(()=>{
-    if(!riskDraft||riskDraft.session!==session||spot||inverse||futures||moex)return;
+    if(!riskDraft||riskDraft.session!==session)return;
     setSide(riskDraft.side);setKind('market');setPrice('');
     setMargin(String(riskDraft.margin));setLeverage(String(riskDraft.leverage));
     setSl(String(riskDraft.stop_loss));setTp(String(riskDraft.take_profit));
