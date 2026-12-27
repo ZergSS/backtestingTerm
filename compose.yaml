@@ -15,6 +15,7 @@ services:
   backend:
     build: ./backend
     environment:
+      HISTORY_CACHE_DIR: /var/cache/history
       MOEX_CA_BUNDLE: ${MOEX_CA_BUNDLE:-}
       POSTGRES_HOST: postgres
       POSTGRES_DB: ${POSTGRES_DB}
@@ -25,6 +26,7 @@ services:
         condition: service_healthy
     volumes:
       - ./certs:/run/moex-certs:ro
+      - history_cache:/var/cache/history
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8005}:8000"
   frontend:
@@ -35,3 +37,4 @@ services:
       - "127.0.0.1:5173:5173"
 volumes:
   pgdata:
+  history_cache:
