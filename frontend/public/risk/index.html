@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Калькулятор риска LONG / SHORT</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --line: #2a313c; --text: #e6edf3; --muted: #8b949e;
+    --accent: #58a6ff; --long: #3fb950; --short: #f85149; --warn: #d29922;
+  }
+  * { box-sizing: border-box; }
+  html { scrollbar-gutter: stable; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 20px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; font-size: 14px; }
+  .grid { display: grid; gap: 16px; grid-template-columns: 1fr; }
+  @media (min-width: 880px) { .grid { grid-template-columns: 380px 1fr; align-items: start; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 12px; }
+  .field { margin-bottom: 14px; }
+  .field > label, .label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+  .inp { position: relative; }
+  .inp input { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 10px 64px 10px 12px; font-size: 16px; }
+  .inp input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+  .inp .unit { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 13px; pointer-events: none; }
+  .seg { display: flex; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 3px; gap: 3px; }
+  .seg button { flex: 1; background: transparent; color: var(--muted); border: 0; border-radius: 6px; padding: 8px 6px; font: inherit; font-size: 14px; cursor: pointer; }
+  .seg button[aria-pressed="true"] { background: var(--line); color: var(--text); }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  select { width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line); padding:8px; border-radius:8px; font:inherit; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .lev { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .lev button { background: var(--bg); color: var(--muted); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+  .lev button.on { color: var(--text); border-color: var(--accent); }
+  .check { display: flex; align-items: center; gap: 8px; font-size: 14px; margin: 4px 0 14px; cursor: pointer; }
+  .check input { width: 18px; height: 18px; accent-color: var(--accent); }
+  .sidehead { font-size: 13px; font-weight: 600; margin: 4px 0 8px; }
+  .sidehead.long { color: var(--long); } .sidehead.short { color: var(--short); }
+  .toggle { width: 100%; text-align: left; background: transparent; border: 0; color: var(--muted); font: inherit; font-size: 13px; padding: 2px 0 10px; cursor: pointer; }
+  .toggle .chev { display: inline-block; transition: transform .15s; }
+  .toggle[aria-expanded="true"] .chev { transform: rotate(90deg); }
+  .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .kpi { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .kpi .k { color: var(--muted); font-size: 12px; }
+  .kpi .v { font-size: 18px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 9px 8px; border-bottom: 1px solid var(--line); text-align: right; }
+  th:first-child, td:first-child { text-align: left; color: var(--muted); }
+  thead th { font-size: 13px; }
+  thead th.long { color: var(--long); } thead th.short { color: var(--short); }
+  tr.group td { padding-top: 14px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); border-bottom: 0; }
+  td.neg { color: var(--short); } td.pos { color: var(--long); }
+  tr.key td { font-weight: 600; }
+  .warns { margin-top: 12px; }
+  .warn { background: rgba(210,153,34,.12); border: 1px solid rgba(210,153,34,.4); color: #e3b341; border-radius: 8px; padding: 8px 10px; font-size: 13px; margin-top: 8px; }
+  .meter { height: 6px; background: var(--bg); border-radius: 4px; overflow: hidden; margin-top: 6px; }
+  .meter > span { display: block; height: 100%; }
+  .formula { color: var(--muted); font-size: 12px; margin-top: 14px; line-height: 1.6; }
+  [hidden] { display:none !important; }
+  .nav { width:min(340px,100%); margin:0 0 10px; }
+  main { max-width:1440px; padding:10px 14px; }
+  h1 { font-size:19px; margin-bottom:8px; }
+  .grid { gap:10px; }
+  .card { padding:10px; }
+  .card h2 { margin-bottom:6px; }
+  .field { margin-bottom:7px; }
+  .field > label,.label { margin-bottom:3px; }
+  .inp input { padding:5px 52px 5px 8px; }
+  .seg button { padding:5px 6px; }
+  .lev { gap:4px; margin-top:4px; }
+  .lev button { padding:5px 8px; }
+  .check { margin:4px 0 7px; font-size:13px; }
+  .sidehead { margin:2px 0 4px; }
+  .hint { margin-top:3px; }
+  .summary { gap:6px; margin-bottom:6px; }
+  .kpi { padding:5px 8px; }
+  .kpi .v { font-size:16px; }
+  th,td { padding:3px 6px; font-size:13px; line-height:1.2; }
+  tr.group td { padding-top:5px; font-size:10px; }
+  .warns { margin-top:5px; }
+  .warn { padding:4px 7px; margin-top:4px; font-size:12px; }
+  .formula { margin-top:5px; font-size:11px; line-height:1.3; }
+  select { padding:4px; }
+  #moreBlock { border-top:1px solid var(--line); padding-top:5px; }
+  #graphPage svg { display:block; max-height:58vh; }
+  @media(min-width:880px) {
+    .grid { grid-template-columns:minmax(320px, .85fr) minmax(0,1.45fr); }
+    #calcPage { align-items:start; }
+    #moreBlock { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; }
+    #moreBlock > .row2,#moreBlock > .hint { grid-column:1/-1; }
+  }
+  @media(min-width:880px) and (max-height:850px) {
+    .formula { display:none; }
+    .card { padding:8px; }
+    th,td { padding:2px 5px; font-size:12px; }
+    tr.group td { padding-top:3px; }
+    .kpi .v { font-size:15px; }
+    .grid > .card:first-child { max-height:calc(100dvh - 83px); overflow:auto; }
+  }
+  @media(min-width:880px) and (max-height:680px) {
+    .grid > .card { max-height:calc(100dvh - 78px); overflow:auto; }
+  }
+  /* Full-width workspace: navigation beside the calculator, comparison beside the chart. */
+  html { scrollbar-gutter:auto; }
+  main { max-width:none; width:100%; margin:0; padding:10px 12px; }
+  .pageNav { min-width:0; }
+  .pageNav h1 { font-size:18px; line-height:1.3; margin:0 0 10px; }
+  .pageNav .nav { width:100%; }
+  .graphGrid { display:grid; gap:10px; grid-template-columns:minmax(0,1fr); min-width:0; }
+  .graphCard,.comparison,#calcPage { min-width:0; }
+  #graphPage svg { max-height:66vh; }
+  .comparison .tableWrap { overflow-x:auto; }
+  .comparison th,.comparison td { font-size:13px; padding:8px 5px; line-height:1.3; }
+  .comparison th { vertical-align:bottom; }
+  .comparison .chosen { background:rgba(88,166,255,.13); font-weight:700; }
+  .comparison .unavailable td { color:var(--warn); }
+  .tableLev { border:0; background:transparent; color:inherit; font:inherit; cursor:pointer; padding:3px 4px; }
+  .tableLev[aria-pressed=true] { color:var(--accent); font-weight:700; }
+  .tableLev:focus-visible { outline:2px solid var(--accent); }
+  #calcPage section[aria-label="Результат"] th,
+  #calcPage section[aria-label="Результат"] td { font-size:15px; line-height:1.23; padding:3px 7px; }
+  #calcPage section[aria-label="Результат"] tr.group td { font-size:11px; padding-top:4px; }
+  #calcPage .kpi .v { font-size:18px; }
+  #calcPage .kpi .k { font-size:13px; }
+  @media(min-width:1200px) {
+    main { display:grid; grid-template-columns:minmax(175px,12%) minmax(0,1fr); gap:10px; align-items:start; }
+    .pageNav .nav { flex-direction:column; }
+    .pageNav .nav button { text-align:left; padding:8px 10px; }
+    #calcPage { grid-template-columns:minmax(320px, .82fr) minmax(0,1.35fr); }
+    #graphPage { grid-template-columns:minmax(0,1.6fr) minmax(350px,1fr); align-items:start; }
+    main:has(#graphPage:not([hidden])) { grid-template-columns:minmax(0,1fr); }
+    main:has(#graphPage:not([hidden])) .pageNav { display:flex; gap:16px; align-items:center; }
+    main:has(#graphPage:not([hidden])) .pageNav h1 { margin:0; }
+    main:has(#graphPage:not([hidden])) .pageNav .nav { width:300px; flex-direction:row; margin:0; }
+    main:has(#graphPage:not([hidden])) .pageNav .nav button { text-align:center; }
+    #levPresets { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); }
+    #levPresets button { padding:5px 2px; }
+  }
+  @media(min-width:880px) and (max-width:1199px) {
+    #graphPage { grid-template-columns:minmax(0,1.25fr) minmax(310px,1fr); }
+  }
+  @media(min-width:880px) and (max-height:850px) {
+    #calcPage section[aria-label="Результат"] th,
+    #calcPage section[aria-label="Результат"] td { font-size:14px; padding:2px 6px; }
+    #calcPage section[aria-label="Результат"] tr.group td { font-size:10px; padding-top:3px; }
+    .comparison th,.comparison td { padding:5px 4px; }
+    #calcPage > .card { max-height:calc(100dvh - 24px); overflow:auto; }
+  }
+  @media(min-width:880px) and (max-width:1199px) and (max-height:850px) {
+    #calcPage > .card { max-height:calc(100dvh - 94px); }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header class="pageNav"><h1>Калькулятор риска LONG / SHORT</h1>
+  <nav class="seg nav" aria-label="Страницы"><button type="button" id="calcTab" aria-pressed="true" aria-controls="calcPage">Калькулятор</button><button type="button" id="graphTab" aria-pressed="false" aria-controls="graphPage">График</button></nav></header>
+
+  <div class="grid" id="calcPage">
+    <section class="card" aria-label="Параметры">
+      <h2>Параметры</h2>
+
+      <div class="field">
+        <label for="deposit">Депозит</label>
+        <div class="inp"><input id="deposit" inputmode="decimal" value="100"><span class="unit">USDT</span></div>
+      </div>
+
+      <div class="field">
+        <span class="label">Модель расчёта</span>
+        <div class="seg" id="model">
+          <button type="button" data-v="nominal" aria-pressed="false">От объёма заявки</button>
+          <button type="button" data-v="margin" aria-pressed="true">От маржи</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <span class="label" id="amountTitle">Объём заявки (размер ордера)</span>
+        <div class="seg" id="unit">
+          <button type="button" data-v="usdt" aria-pressed="true">В USDT</button>
+          <button type="button" data-v="pct" aria-pressed="false">% от депозита</button>
+        </div>
+        <div class="inp" style="margin-top:8px"><input id="amount" inputmode="decimal" value="10" aria-labelledby="amountTitle"><span class="unit" id="amountUnit">USDT</span></div>
+        <div class="hint" id="amountHint"></div>
+        <div class="hint">В Tiger вводите рассчитанный объём заявки в USDT — он уже учитывает плечо.</div>
+      </div>
+
+      <div class="field">
+        <label for="leverage">Плечо</label>
+        <input id="leverage" type="hidden" value="15">
+        <div class="lev" id="levPresets"></div>
+      </div>
+
+      <label class="check"><input type="checkbox" id="linked" checked> Одинаковые SL/TP для LONG и SHORT</label>
+
+      <div class="sidehead long" id="longHead">LONG и SHORT</div>
+      <div class="row2">
+        <div class="field">
+          <label for="longSl">SL, %</label>
+          <div class="inp"><input id="longSl" inputmode="decimal" value="2"><span class="unit">%</span></div>
+        </div>
+        <div class="field">
+          <label for="longTp">TP, %</label>
+          <div class="inp"><input id="longTp" inputmode="decimal" value="4"><span class="unit">%</span></div>
+        </div>
+      </div>
+
+      <div id="shortBlock" hidden>
+        <div class="sidehead short">SHORT</div>
+        <div class="row2">
+          <div class="field">
+            <label for="shortSl">SL, %</label>
+            <div class="inp"><input id="shortSl" inputmode="decimal" value="2"><span class="unit">%</span></div>
+          </div>
+          <div class="field">
+            <label for="shortTp">TP, %</label>
+            <div class="inp"><input id="shortTp" inputmode="decimal" value="4"><span class="unit">%</span></div>
+          </div>
+        </div>
+      </div>
+
+      <button type="button" class="toggle" id="moreBtn" aria-expanded="false" aria-controls="moreBlock">
+        <span class="chev">▸</span> Bybit: цена входа, комиссии и поддерживающая маржа
+      </button>
+      <div id="moreBlock" hidden>
+        <div class="row2">
+          <div class="field">
+            <label for="entry">Цена входа</label>
+            <div class="inp"><input id="entry" inputmode="decimal" value="1000" placeholder="не задана"><span class="unit">USDT</span></div>
+          </div>
+          <div class="field"><label for="mmr">MMR, % (пример)</label><div class="inp"><input id="mmr" inputmode="decimal" value="0.5"><span class="unit">%</span></div></div>
+        </div>
+        <div class="hint">Isolated · USDT Perpetual · ставки с MNT-скидкой уже учтены. MMR и вычет задаются для конкретного инструмента.</div>
+        <div class="row2">
+          <div class="field"><label for="maker">Maker, %</label><div class="inp"><input id="maker" value="0.0324" inputmode="decimal"><span class="unit">%</span></div></div>
+          <div class="field"><label for="taker">Taker, %</label><div class="inp"><input id="taker" value="0.09" inputmode="decimal"><span class="unit">%</span></div></div>
+          <div class="field"><label for="extra">Доп. маржа, USDT</label><div class="inp"><input id="extra" value="0" inputmode="decimal"></div></div>
+          <div class="field"><label for="deduction">Вычет MM, USDT</label><div class="inp"><input id="deduction" value="0" inputmode="decimal"></div></div>
+        </div>
+        <div class="field"><label for="entryType">Исполнение входа</label><select id="entryType"><option value="taker">Taker</option><option value="maker">Maker</option></select></div>
+        <div class="field"><label for="slType">Исполнение SL</label><select id="slType"><option value="taker">Taker</option><option value="maker">Maker</option></select></div>
+        <div class="field"><label for="tpType">Исполнение TP</label><select id="tpType"><option value="taker">Taker</option><option value="maker">Maker</option></select></div>
+      </div>
+    </section>
+
+    <section class="card" aria-label="Результат">
+      <h2>Результат</h2>
+      <div class="summary">
+        <div class="kpi"><div class="k">Объём заявки (размер ордера)</div><div class="v" id="kNominal">—</div></div>
+        <div class="kpi"><div class="k">Маржа</div><div class="v" id="kMargin">—</div></div>
+        <div class="kpi"><div class="k">Риск LONG / SHORT</div><div class="v" id="kRisk">—</div>
+          <div class="meter"><span id="riskMeter"></span></div></div>
+      </div>
+
+      <div style="overflow-x:auto">
+      <table>
+        <thead><tr><th>Показатель</th><th class="long">LONG</th><th class="short">SHORT</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      </div>
+      <div class="warns" id="warns"></div>
+
+      <div class="formula">
+        Объём заявки = маржа × плечо · Маржа = объём заявки ÷ плечо<br>
+        Убыток при SL = объём заявки × SL% · Прибыль при TP = объём заявки × TP%<br>
+        Риск от депозита = убыток ÷ депозит · Ликвидация: модель Isolated с MMR, вычетом и дополнительной маржой
+      </div>
+    </section>
+  </div>
+  <div id="graphPage" class="graphGrid" hidden>
+  <section class="card graphCard">
+    <h2>Цена ликвидации в зависимости от плеча</h2>
+    <p class="hint">Isolated. Фиксируется выбранная модель: маржа или объём заявки. MMR и вычет неизменны; реальные уровни риска могут меняться. Показаны только доступные по балансу сценарии. Mark Price, без funding.</p>
+    <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:13px"><span style="color:var(--long)">● LONG</span><span style="color:var(--short)">● SHORT</span><span style="color:var(--muted)">— Цена входа</span></div>
+    <svg id="liqChart" viewBox="0 0 760 320" role="img" aria-label="График цен ликвидации LONG и SHORT" style="width:100%;height:auto"></svg>
+    <div class="label">Плечо: <strong id="chartLabel"></strong></div>
+    <div class="lev" id="chartPresets"></div>
+    <p id="chartDetail" aria-live="polite"></p>
+  </section>
+  <section class="card comparison" aria-label="Сравнение плеча">
+    <h2>Сравнение кредитного плеча</h2>
+    <div class="hint" id="comparisonContext"></div>
+    <div class="tableWrap"><table><thead><tr><th>Плечо</th><th>Объём заявки<br>USDT</th><th>Прибыль при росте на 1%<br>USDT</th><th>Падение до ликвидации<br>LONG</th><th>Рост до ликвидации<br>SHORT</th></tr></thead><tbody id="comparisonRows"></tbody></table></div>
+    <p class="hint">Прибыль LONG без комиссий и funding. Ликвидация — оценка Isolated по текущему MMR. * Недостаточно средств с учётом маржи и комиссий. «—» — нет положительной цены ликвидации.</p>
+  </section>
+  </div>
+</main>
+
+<script src="calc.js"></script>
+<script>
+(function () {
+  var C = window.RiskCalc, fmt = C.fmt;
+  var state = { model: "margin", amountUnit: "usdt" };
+  var $ = function (id) { return document.getElementById(id); };
+  var ids = ["deposit", "amount", "leverage", "longSl", "longTp", "shortSl", "shortTp", "entry", "maker", "taker", "mmr", "extra", "deduction", "entryType", "slType", "tpType"];
+
+  function read() {
+    var o = { model: state.model, amountUnit: state.amountUnit, linked: $("linked").checked };
+    ids.forEach(function (k) { o[k] = $(k).value; });
+    o.entryFee = o[o.entryType]; o.slFee = o[o.slType]; o.tpFee = o[o.tpType];
+    return o;
+  }
+
+  function setSeg(el, v) {
+    Array.prototype.forEach.call(el.querySelectorAll("button"), function (b) {
+      b.setAttribute("aria-pressed", String(b.dataset.v === v));
+    });
+  }
+
+  function round(n) { return String(Math.round(n * 100) / 100); }
+
+  function convertAmount(fromModel, fromUnit, toModel, toUnit) {
+    var r = C.compute(Object.assign(read(), { model: fromModel, amountUnit: fromUnit }));
+    var abs = toModel === "margin" ? r.margin : r.nominal;
+    var v = toUnit === "pct" ? (r.deposit > 0 ? abs / r.deposit * 100 : 0) : abs;
+    $("amount").value = round(v);
+  }
+
+  $("model").addEventListener("click", function (e) {
+    var v = e.target.dataset && e.target.dataset.v;
+    if (!v || v === state.model) return;
+    convertAmount(state.model, state.amountUnit, v, state.amountUnit);
+    state.model = v; setSeg($("model"), v); render();
+  });
+  $("unit").addEventListener("click", function (e) {
+    var v = e.target.dataset && e.target.dataset.v;
+    if (!v || v === state.amountUnit) return;
+    convertAmount(state.model, state.amountUnit, state.model, v);
+    state.amountUnit = v; setSeg($("unit"), v); render();
+  });
+  $("moreBtn").addEventListener("click", function () {
+    var open = $("moreBlock").hidden;
+    $("moreBlock").hidden = !open;
+    this.setAttribute("aria-expanded", String(open));
+  });
+  $("linked").addEventListener("change", function () {
+    if (!this.checked) { $("shortSl").value = $("longSl").value; $("shortTp").value = $("longTp").value; }
+    render();
+  });
+  var leverages = [1, 3, 5, 10, 15, 20, 25, 50, 75, 100, 125, 150];
+  ["levPresets","chartPresets"].forEach(function(id){ leverages.forEach(function (x) {
+    var b = document.createElement("button");
+    b.type = "button"; b.textContent = x + "x"; b.dataset.lev = x;
+    b.addEventListener("click", function () { $("leverage").value = x; render(); });
+    $(id).appendChild(b);
+  }); });
+  ids.forEach(function (k) { $(k).addEventListener("input", render); });
+
+  function usdt(n) { return fmt(n) + " USDT"; }
+  function pct(n) { return n === null ? "—" : fmt(n) + "%"; }
+  function price(n) { return n === null ? "—" : fmt(n, n < 1 ? 6 : 4); }
+
+  function riskColor(p) { return p <= 1 ? "var(--long)" : p <= 3 ? "var(--warn)" : "var(--short)"; }
+
+  function render() {
+    var inp = read();
+    var r = C.compute(inp);
+    var L = r.long, S = r.short;
+    var isMargin = state.model === "margin";
+
+    $("shortBlock").hidden = inp.linked;
+    $("longHead").textContent = inp.linked ? "LONG и SHORT" : "LONG";
+    $("amountTitle").textContent = isMargin ? "Выделенная маржа" : "Объём заявки (размер ордера)";
+    $("amountUnit").textContent = state.amountUnit === "pct" ? "%" : "USDT";
+    $("amountHint").textContent = isMargin
+      ? "Маржа " + usdt(r.margin) + " (" + pct(r.marginPct) + " депозита) → объём заявки " + usdt(r.nominal)
+      : "Объём заявки " + usdt(r.nominal) + " (" + pct(r.nominalPct) + " депозита) → маржа " + usdt(r.margin);
+    ["levPresets","chartPresets"].forEach(function(id){ Array.prototype.forEach.call($(id).children, function (b) {
+      var selected = Number(b.dataset.lev) === Number(inp.leverage);
+      b.className = selected ? "on" : ""; b.setAttribute("aria-pressed", String(selected));
+    }); });
+
+    $("kNominal").textContent = usdt(r.nominal);
+    $("kMargin").textContent = usdt(r.margin) + " · " + pct(r.marginPct);
+    $("kRisk").textContent = pct(L.riskPct) + " / " + pct(S.riskPct);
+    var maxRisk = Math.max(L.riskPct, S.riskPct);
+    $("riskMeter").style.width = Math.min(100, maxRisk * 10) + "%";
+    $("riskMeter").style.background = riskColor(maxRisk);
+
+    var hasEntry = parseFloat(inp.entry) > 0;
+    var hasFee = true;
+    var rows = [
+      ["Позиция"],
+      ["Объём заявки (размер ордера)", usdt(L.nominal), usdt(S.nominal), "key"],
+      ["Плечо", fmt(L.leverage) + "x", fmt(S.leverage) + "x"],
+      ["Маржа", usdt(L.margin), usdt(S.margin), "key"],
+      ["Стоимость входа с резервом", usdt(L.cost), usdt(S.cost)],
+      ["Свободный баланс (оценка)", usdt(L.free), usdt(S.free)],
+      ["Риск"],
+      ["SL", pct(L.sl), pct(S.sl)],
+      ["Убыток при SL", "−" + usdt(L.loss), "−" + usdt(S.loss), "key", "neg"],
+      ["Риск от депозита", pct(L.riskPct), pct(S.riskPct), "key", "neg"],
+      ["Убыток от маржи", pct(L.lossOfMarginPct), pct(S.lossOfMarginPct)],
+      ["Прибыль"],
+      ["TP", pct(L.tp), pct(S.tp)],
+      ["Прибыль при TP", "+" + usdt(L.profit), "+" + usdt(S.profit), "key", "pos"],
+      ["Прибыль от депозита", pct(L.profitPct), pct(S.profitPct), "", "pos"],
+      ["Прибыль / риск", fmt(L.rr) + " : 1", fmt(S.rr) + " : 1"],
+      ["Ликвидация ≈", "−" + pct(L.liqPct), "+" + pct(S.liqPct)]
+    ];
+    if (hasFee) { rows.push(["Комиссии при SL", usdt(L.slFee), usdt(S.slFee)]); rows.push(["Комиссии при TP", usdt(L.tpFee), usdt(S.tpFee)]); }
+    if (hasEntry) {
+      rows.push(["Цены"]);
+      rows.push(["Цена SL", price(L.slPrice), price(S.slPrice)]);
+      rows.push(["Цена TP", price(L.tpPrice), price(S.tpPrice)]);
+      rows.push(["Цена ликвидации ≈", price(L.liqPrice), price(S.liqPrice)]);
+      rows.push(["Цена банкротства (базовая)", price(L.bankruptcyPrice), price(S.bankruptcyPrice)]);
+    }
+
+    $("rows").innerHTML = rows.map(function (row) {
+      if (row.length === 1) return '<tr class="group"><td colspan="3">' + row[0] + "</td></tr>";
+      var cls = row[4] ? ' class="' + row[4] + '"' : "";
+      return '<tr class="' + (row[3] || "") + '"><td>' + row[0] + "</td><td" + cls + ">" + row[1] + "</td><td" + cls + ">" + row[2] + "</td></tr>";
+    }).join("");
+
+    drawChart(inp);
+    var warns = r.warnings.slice();
+    L.warnings.forEach(function (w) { warns.push("LONG: " + w); });
+    S.warnings.forEach(function (w) { warns.push("SHORT: " + w); });
+    if (maxRisk > 3) warns.push("Риск на сделку больше 3% депозита");
+    $("warns").innerHTML = warns.map(function (w) { return '<div class="warn">' + w + "</div>"; }).join("");
+  }
+
+  function drawChart(inp) {
+    var entry = Number(String(inp.entry).replace(",", "."));
+    var svg = $("liqChart");
+    var l = Number(inp.leverage);
+    $("chartLabel").textContent = l + "x";
+    var data = Array.from({length:150}, function(_,i){ return C.compute(Object.assign({},inp,{leverage:i+1})); });
+    $("comparisonContext").textContent = inp.model === "margin" ? "Фиксированная маржа: "+usdt(data[l-1].margin) : "Фиксированный объём заявки: "+usdt(data[l-1].nominal);
+    $("comparisonRows").innerHTML = leverages.map(function(n){
+      var r=data[n-1], a=r.long, selected=n===l, unavailable=a.free<0;
+      var distance=a.liqPct===null || !Number.isFinite(a.liqPct) || a.liqPct<=0 ? "—" : pct(a.liqPct);
+      var shortDistance=r.short.liqPct===null || !Number.isFinite(r.short.liqPct) || r.short.liqPct<=0 ? "—" : pct(r.short.liqPct);
+      return '<tr class="'+(selected?"chosen ":"")+(unavailable?"unavailable":"")+'"><td><button type="button" class="tableLev" data-lev="'+n+'" aria-pressed="'+selected+'">'+n+'x</button></td><td>'+fmt(r.nominal)+(unavailable?" *":"")+'</td><td>'+fmt(r.nominal*0.01)+'</td><td>'+distance+'</td><td>'+shortDistance+'</td></tr>';
+    }).join("");
+    if (!(entry > 0)) { svg.innerHTML = ""; $("chartDetail").textContent = "Введите цену входа."; return; }
+    function valid(s){return s.free >= 0 && s.liqPrice !== null && s.liqPct > 0;}
+    var values = [entry];
+    data.forEach(function(r){[r.long,r.short].forEach(function(s){if(valid(s)) values.push(s.liqPrice);});});
+    var lo = Math.min.apply(null,values)*0.97, hi = Math.max.apply(null,values)*1.03;
+    var x = function(i){return 92+(i-1)*645/149;}, y = function(v){return 270-(v-lo)*245/(hi-lo);};
+    var markup = "";
+    for(var j=0;j<=5;j++){var v=lo+(hi-lo)*j/5; markup+='<path d="M92 '+y(v)+' H737" stroke="var(--line)"/><text x="84" y="'+(y(v)+4)+'" text-anchor="end" fill="var(--muted)" font-size="12">'+fmt(v,4)+'</text>';}
+    [1,25,50,75,100,125,150].forEach(function(i){markup+='<text x="'+x(i)+'" y="291" text-anchor="middle" fill="var(--muted)" font-size="12">'+i+'x</text>';});
+    markup+='<path d="M92 '+y(entry)+' H737" stroke="var(--muted)" stroke-dasharray="5 5"/>';
+    ["long","short"].forEach(function(dir){var path="",previous=false;data.forEach(function(r,i){var s=r[dir];if(valid(s)){path+=(previous?" L":" M")+x(i+1)+" "+y(s.liqPrice);previous=true;}else previous=false;});markup+='<path d="'+path+'" stroke="var(--'+dir+')" stroke-width="2.5" fill="none"/>';});
+    markup+='<path d="M'+x(l)+' 25 V270" stroke="var(--accent)" stroke-dasharray="3 4"/>';
+    svg.innerHTML=markup;
+    var r=data[l-1];
+    $("chartDetail").textContent="LONG: "+(valid(r.long)?price(r.long.liqPrice):"нет доступной оценки")+" · SHORT: "+(valid(r.short)?price(r.short.liqPrice):"нет доступной оценки")+" · Объём заявки: "+usdt(r.nominal);
+  }
+  function showPage(graph) {
+    $("calcPage").hidden = graph; $("graphPage").hidden = !graph;
+    $("calcTab").setAttribute("aria-pressed",String(!graph));
+    $("graphTab").setAttribute("aria-pressed",String(graph));
+    if(graph) drawChart(read());
+  }
+  $("comparisonRows").addEventListener("click",function(e){var b=e.target.closest("button[data-lev]");if(b){$("leverage").value=b.dataset.lev;render();}});
+  $("calcTab").addEventListener("click",function(){showPage(false);});
+  $("graphTab").addEventListener("click",function(){showPage(true);});
+  render();
+})();
+</script>
+</body>
+</html>
