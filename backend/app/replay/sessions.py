@@ -1,4 +1,5 @@
-from datetime import datetime
+from calendar import monthrange
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Literal
 from uuid import uuid4
@@ -7,6 +8,15 @@ from pydantic import AwareDatetime, BaseModel, Field
 
 from app.models.market import Exchange, Timeframe
 from app.replay.engine import ReplayEngine
+
+
+def replay_deadline(start: datetime) -> datetime:
+    """Three calendar months in UTC, clamped to the last day of the month."""
+    start = start.astimezone(UTC)
+    year, month = divmod(start.year * 12 + start.month - 1 + 3, 12)
+    month += 1
+    return start.replace(year=year, month=month,
+                         day=min(start.day, monthrange(year, month)[1]))
 
 
 class CreateReplay(BaseModel):
