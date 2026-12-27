@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from app.models.market import Candle, Exchange, Timeframe
 from app.trading import TradingEngine, AccountConfig
 from app.spot import SpotEngine
+from app.moex_futures import MoexFuturesEngine
 from app.inverse import InverseEngine
 from decimal import Decimal
 from app.replay.aggregator import ReplayBar, TimeframeAggregator, bucket_bounds
@@ -141,7 +142,7 @@ class ReplayEngine:
         state = self.snapshot()
         self.trade_cursor = bisect_right(self._closes, state.clock.current)
         mark = Decimal(str(self._minutes[self.trade_cursor - 1].close)) if self.trade_cursor else None
-        model = {'spot': SpotEngine, 'shares': SpotEngine, 'inverse': InverseEngine}.get(getattr(getattr(self,'stream_spec',None),'market',None), TradingEngine)
+        model = {'spot': SpotEngine, 'shares': SpotEngine, 'futures': MoexFuturesEngine, 'inverse': InverseEngine}.get(getattr(getattr(self,'stream_spec',None),'market',None), TradingEngine)
         self.trading = model(config, state.clock.current, mark)
         return self.trading.snapshot()
 
