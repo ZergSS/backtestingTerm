@@ -103,6 +103,9 @@ class InverseEngine(TradingEngine):
         self.positions[order.id]=Position(r.side,price,qty,margin,r.leverage,fee,now,sl,tp,order.id,entry_liquidity="maker" if maker else "taker")
         order.status="filled"
 
+    def excursion_pnl_per_unit(self,p,price):
+        return self.pnl(p,price,D(1))
+
     def pnl(self,p,price,qty=None):
         return (p.quantity if qty is None else qty)*(1/p.entry-1/price)*(1 if p.side=="long" else -1)
 
@@ -144,8 +147,9 @@ class InverseEngine(TradingEngine):
         fee=qty/price*self.fee(reason=="take_profit")
         returned=D(0) if reason=="liquidation" else max(D(0),margin+gross-fee)
         self.cash+=returned
+        self.update_excursion(p,price)
         self.trades.append({**asdict(p),"quantity":qty,"margin":margin,"entry_fee":entry_fee,
-                            "exit":price,"closed_at":now,"exit_fee":fee,"gross_pnl":gross,
+                            "mae":p.mae_per_unit*qty,"mfe":p.mfe_per_unit*qty,"exit":price,"closed_at":now,"exit_fee":fee,"gross_pnl":gross,
                             "net_pnl":returned-margin-entry_fee,"reason":reason})
         self.close_requests.pop(p.order_id,None)
         if qty==p.quantity:
