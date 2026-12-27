@@ -155,3 +155,10 @@ footer { flex: none; font-size: 10px; }
 .screen-star { color:#9aa9bd; font-size:18px; } .screen-star.marked { color:#eab308; }
 .screen-up { color:#26a69a; } .screen-down { color:#ef5350; }
 .screen-empty { padding:20px; color:#9aa9bd; }
+
+.screen-technical { border-top:1px solid #293548; }
+.screen-technical input { max-width:110px; }
+.screen-columns { display:flex; flex-wrap:wrap; gap:8px 14px; padding:8px 12px; background:#1c2738; }
+.screen-columns label { flex-direction:row; align-items:center; }
+.screen-columns input { min-height:0; accent-color:#26a69a; }
+.screen-table svg { display:block; margin:auto; }
