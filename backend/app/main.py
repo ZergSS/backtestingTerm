@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import Settings
 from app.trading import AccountConfig, OrderRequest
+from pydantic import BaseModel, Field
+from decimal import Decimal
 from app.cache.candles import CandleCache
 from app.cache.parquet import ParquetCache
 from app.market_data.loader import HistoryLoader
@@ -389,8 +391,33 @@ async def cancel_paper_order(request: Request, session_id: str, order_id: str):
             raise HTTPException(422, str(exc)) from exc
 
 
+class ClosePosition(BaseModel):
+    position_id: str | None = None
+    fraction: Decimal = Field(default=Decimal(1), gt=0, le=1)
+
+
+class ProtectionLevels(BaseModel):
+    stop_loss: Decimal | None = Field(default=None, gt=0)
+    take_profit: Decimal | None = Field(default=None, gt=0)
+
+
+@app.patch("/api/replay/{session_id}/trading/positions/{position_id}")
+async def update_protection(request: Request, session_id: str, position_id: str, body: ProtectionLevels):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        account = active_account(engine)
+        state = engine.snapshot()
+        if state.clock.state == "playing":
+            raise HTTPException(422, "Pause replay before editing protection")
+        try:
+            account.update_levels(position_id, body.stop_loss, body.take_profit)
+            return account.snapshot()
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+
 @app.post("/api/replay/{session_id}/trading/close")
-async def close_paper_position(request: Request, session_id: str):
+async def close_paper_position(request: Request, session_id: str, body: ClosePosition | None = None):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         account = active_account(engine)
@@ -398,7 +425,7 @@ async def close_paper_position(request: Request, session_id: str):
         if state.clock.state == "finished":
             raise HTTPException(422, "Replay has finished")
         try:
-            account.request_close(state.clock.current)
+            account.request_close(state.clock.current, body.position_id if body else None, body.fraction if body else Decimal(1))
             return account.snapshot()
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
