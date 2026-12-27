@@ -27,6 +27,9 @@ class MoexFuturesEngine(TradingEngine):
                     (o.request.price or self.mark or D(0))*self.multiplier*self.reserve_rate()
                     for o in self.pending_orders()), D(0))
 
+    def excursion_pnl_per_unit(self,p,price):
+        return self.pnl(p,price,D(1))
+
     def pnl(self, p, price, qty=None):
         return (price-p.entry)*(p.quantity if qty is None else qty)*self.multiplier*(1 if p.side=="long" else -1)
 
@@ -143,8 +146,9 @@ class MoexFuturesEngine(TradingEngine):
         gross=self.pnl(p,price,qty)
         fee=price*qty*self.multiplier*self.fee(reason=="take_profit")
         self.cash+=margin+gross-fee
+        self.update_excursion(p,price)
         self.trades.append({**asdict(p),"quantity":qty,"margin":margin,"entry_fee":entry_fee,
-                            "exit":price,"closed_at":now,"exit_fee":fee,"gross_pnl":gross,
+                            "mae":p.mae_per_unit*qty,"mfe":p.mfe_per_unit*qty,"exit":price,"closed_at":now,"exit_fee":fee,"gross_pnl":gross,
                             "net_pnl":gross-entry_fee-fee,"reason":reason})
         self.close_requests.pop(p.order_id,None)
         if qty==p.quantity: del self.positions[p.order_id]
