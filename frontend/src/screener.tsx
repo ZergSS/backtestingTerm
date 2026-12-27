@@ -90,12 +90,13 @@ export function Screener({exchange,market,symbol,onClose,onSelect}:Props){
     }).sort((a,b)=>{
       const x=a[sort.key],y=b[sort.key];
       if(x==null)return y==null?0:1;if(y==null)return -1;
-      const result=typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y));
+      const absolute=['change','change_pct','volume','turnover'].includes(sort.key);
+      const result=typeof x==='number'&&typeof y==='number'?(absolute?Math.abs(x)-Math.abs(y):x-y):String(x).localeCompare(String(y));
       return (sort.desc?-result:result)||a.symbol.localeCompare(b.symbol);
     });
   },[active,query,onlyFavorites,favorites,venue,category,direction,minTurnover,quote,sort,metrics,minAtr,minRvol,cloud]);
   function toggleSort(key:keyof Row){setSort(s=>({key,desc:s.key===key?!s.desc:key!=='symbol'&&key!=='name'}));}
-  function arrow(key:keyof Row){return sort.key===key?(sort.desc?' ↓':' ↑'):'';}
+  function arrow(key:keyof Row){return sort.key===key?(['change','change_pct','volume','turnover'].includes(key)?' |x|':'')+(sort.desc?' ↓':' ↑'):'';}
   const shown=columns.filter(c=>visibleColumns.includes(c.key)).filter(c=>c.key!=='funding_pct'||venue==='bybit'&&category!=='spot').filter(c=>c.key!=='open_interest'||category==='linear'||category==='inverse'||category==='futures');
   return <div className="screen-overlay" onClick={onClose}><section className="screen-window" role="dialog" aria-modal="true" aria-label="Скринер инструментов" onClick={e=>e.stopPropagation()}>
     <div className="screen-heading"><div><strong>Скринер инструментов</strong><small>Текущий биржевой срез · не исторический Replay</small></div><button className="secondary" onClick={onClose}>✕</button></div>
