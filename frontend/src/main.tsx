@@ -104,7 +104,25 @@ function App() {
   const [replayDialog,setReplayDialog]=useState(false);
   const [replayDate,setReplayDate]=useState('');
   const [replayError,setReplayError]=useState('');
+  const [picking,setPicking]=useState(false);
+  const pickHandler=useRef<(time:Time)=>void>(()=>{});
+  const pickingRef=useRef(false);
+  const [followReplay,setFollowReplay]=useState(true);
+  pickHandler.current=(time)=>{
+    if(!pickingRef.current || typeof time!=='number' || !rowsByTime.current.has(time))return;
+    pickingRef.current=false;setPicking(false);
+    setReplayDate(dateValue(new Date(time*1000),zone,exchange));
+    setReplayError('');setReplayDialog(true);
+  };
+  function cancelPick(){
+    pickingRef.current=false;setPicking(false);
+  }
+  function beginPick(){
+    setReplayDialog(false);pickingRef.current=true;setPicking(true);
+    setStatus('Выберите свечу на графике — симуляция начнётся с её открытия.');
+  }
   function openReplayDialog(){
+    cancelPick();
     setReplayDate(replay?dateValue(new Date(replay.clock.current),zone,exchange):start);
     setReplayError('');setReplayDialog(true);
   }
@@ -183,6 +201,7 @@ function App() {
       priceFormat:{type:'volume'},priceScaleId:'volume',lastValueVisible:false,priceLineVisible:false,
     });
     instance.priceScale('volume').applyOptions({scaleMargins:{top:0.82,bottom:0}});
+    instance.subscribeClick(param=>{if(param.time!==undefined)pickHandler.current(param.time);});
     instance.subscribeCrosshairMove(param=>{
       setHover(typeof param.time === 'number' ? rowsByTime.current.get(param.time) ?? latest.current : latest.current);
     });
@@ -236,7 +255,7 @@ function App() {
     prefetch.current={key:url,controller,promise};
   }
   function clearChart() {
-    closeReplay();
+    cancelPick();closeReplay();
     stopPrefetch();autoPaused.current=false;setCoverage(0);
     pending.current?.abort();
     pending.current = null;
@@ -345,9 +364,11 @@ function App() {
     setHover(latest.current);setCount(rows.length);setReplay(state);
     setReplaySpeed(state.clock.speed);setTimeframe(state.timeframe);
     if(reset || (!oldSize && rows.length))chart.current?.timeScale().fitContent();
+    if(followReplay && rows.length)chart.current?.timeScale().scrollToRealTime();
     setStatus('Replay · '+state.clock.state+' · минут обработано: '+state.processed_minutes);
   }
   async function startReplay(){
+    cancelPick();setFollowReplay(true);
     const from=parseDate(replayDate,zone,exchange),to=new Date(Math.min(Date.now(),+from+7*86400000));
     if(!symbol.trim()||!Number.isFinite(+from)||!Number.isFinite(+to)||from>=to||+to>Date.now()||+to-+from>7*86400000){
       setReplayError('Выберите инструмент и дату в прошлом.');return;
@@ -380,6 +401,11 @@ function App() {
     }catch(error){if(!controller.signal.aborted){setStatus('Replay: '+errorText(error));if(!body)closeReplay();}}
     finally{if(replayPending.current===controller){replayPending.current=null;polling.current=false;setReplayBusy(false);}}
   }
+  useEffect(()=>{
+    if(!picking)return;
+    const escape=(event:KeyboardEvent)=>{if(event.key==='Escape'){cancelPick();setStatus('Выбор свечи отменён.');}};
+    window.addEventListener('keydown',escape);return ()=>window.removeEventListener('keydown',escape);
+  },[picking]);
   const pollReplay=useRef(replayCommand);pollReplay.current=replayCommand;
   useEffect(()=>{
     if(replay?.clock.state!=='playing')return;
@@ -430,18 +456,20 @@ function App() {
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь загруженный участок</button>{hasEarlier && <button className="secondary" disabled={busy} onClick={()=>void loadPage()}>Ранее</button>}</div>
       <div className="frame-buttons">{frames.map(frame=><button key={frame} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}</div>
       <div className="ohlcv">{hover ? <><span>{formatTime(Math.floor(Date.parse(hover.open_time)/1000) as UTCTimestamp,zone,exchange)}</span>{(["open","high","low","close"] as const).map((key,i)=><span key={key}>{["O","H","L","C"][i]} <b>{hover[key].toFixed(precision.current)}</b></span>)}<span>V <b>{hover.volume.toLocaleString("ru-RU",{maximumFractionDigits:8})}</b></span></> : "OHLCV —"}</div>
-      <div className="chart" ref={host}/>
+      {picking&&<div className="pick-banner">Выберите свечу на графике <button className="secondary" onClick={()=>{cancelPick();setStatus("Выбор свечи отменён.");}}>Отмена</button></div>}
+      <div className={"chart"+(picking?" picking":"")} ref={host}/>
       {(replay||replayBusy)&&<div className="replay-controls">
         {!replay ? <span>Подготовка Replay…</span> : <>
           <button className="secondary" disabled={replayBusy} onClick={openReplayDialog}>Выбрать дату</button>
           <button disabled={replayBusy||replay.clock.state==='playing'} onClick={()=>void replayCommand({action:'play'})}>▶</button>
           <button disabled={replayBusy||replay.clock.state!=='playing'} onClick={()=>void replayCommand({action:'pause'})}>Ⅱ</button>
           <button disabled={replayBusy} onClick={()=>void replayCommand({action:'stop'})}>■</button>
-          <button disabled={replayBusy||replay.clock.state==='playing'} onClick={()=>void replayCommand({action:'step'})}>Шаг 1m</button>
+          <button disabled={replayBusy||replay.clock.state==='playing'} onClick={()=>void replayCommand({action:'step_bar'})}>Шаг {replay.timeframe}</button>
           <select aria-label="Скорость Replay" value={replaySpeed} disabled={replayBusy} onChange={e=>void replayCommand({action:'speed',speed:Number(e.target.value)})}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select>
           <span>{formatTime(Math.floor(Date.parse(replay.clock.current)/1000) as UTCTimestamp,zone,exchange)}</span>
           <input aria-label="Перемотка Replay" type="range" min={0} max={1000} value={Math.round(1000*(Date.parse(replay.clock.current)-Date.parse(replay.clock.start))/(Date.parse(replay.clock.end)-Date.parse(replay.clock.start)))} disabled={replayBusy||replay.clock.state==='playing'} onChange={e=>void replayCommand({action:'seek',position:new Date(Date.parse(replay.clock.start)+Number(e.target.value)/1000*(Date.parse(replay.clock.end)-Date.parse(replay.clock.start))).toISOString()})}/>
-          <button className="secondary" onClick={()=>{clearChart();}}>Выйти</button>
+          <label className="replay-follow"><input type="checkbox" checked={followReplay} onChange={e=>{setFollowReplay(e.target.checked);if(e.target.checked)chart.current?.timeScale().scrollToRealTime();}}/>Следить</label>
+          <button className="secondary" title="Выйти из симулятора" aria-label="Выйти из симулятора" onClick={()=>void load()}>✕</button>
         </>}
         {!replay&&replayBusy&&<button className="secondary" onClick={()=>{clearChart();setStatus('Подготовка Replay отменена.');}}>Отмена</button>}
       </div>}<div className="status" role="status">{status}</div></section>
@@ -454,6 +482,7 @@ function App() {
         <label>Скорость<select value={replaySpeed} onChange={e=>setReplaySpeed(Number(e.target.value))}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select></label>
         <span className="catalog-status">Сеанс до 7 дней от выбранной даты. Запуск по кнопке ▶.</span>
         {replayError&&<span role="alert">{replayError}</span>}
+        {!replay&&count>0&&<button type="button" className="secondary" onClick={beginPick}>Выбрать свечу на графике</button>}
         <div className="replay-dialog-actions"><button type="button" className="secondary" onClick={()=>setReplayDialog(false)}>Отмена</button><button type="submit">Выбрать</button></div>
       </form>
     </div>}
