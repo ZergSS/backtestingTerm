@@ -75,7 +75,7 @@ async def bybit_candles(
 
 @app.get("/api/market/moex/instruments")
 async def moex_instruments(market: str = "shares"):
-    async with httpx.AsyncClient(base_url="https://iss.moex.com", timeout=30) as client:
+    async with httpx.AsyncClient(base_url="https://iss.moex.com", timeout=30, follow_redirects=True) as client:
         try:
             return await MoexProvider(client).get_instruments(market)
         except ValueError as exc:
@@ -89,7 +89,7 @@ async def moex_candles(
     symbol: str, timeframe: Timeframe, start: datetime, end: datetime,
     market: str = "shares",
 ):
-    async with httpx.AsyncClient(base_url="https://iss.moex.com", timeout=30) as client:
+    async with httpx.AsyncClient(base_url="https://iss.moex.com", timeout=30, follow_redirects=True) as client:
         try:
             return await MoexProvider(client).get_candles(market, symbol, timeframe, start, end)
         except ValueError as exc:
