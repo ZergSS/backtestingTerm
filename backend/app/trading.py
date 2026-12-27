@@ -50,6 +50,7 @@ class RiskTier(BaseModel):
 
 
 class AccountConfig(BaseModel):
+    margin_mode: Literal['isolated', 'cross'] = 'isolated'
     use_risk_tiers: bool = False
     risk_tiers: list[RiskTier] = Field(default_factory=list)
     balance: Decimal = Field(default=D("1000"), gt=0, le=1000000000)
@@ -184,6 +185,63 @@ class TradingEngine:
             raise ValueError("Leverage too high for position risk tier")
         return tier
 
+    def cross_equity(self, price):
+        return self.cash + sum((p.margin - p.funding_paid +
+            (price-p.entry)*p.quantity*(1 if p.side=='long' else -1)
+            for p in self.positions.values()), D(0))
+
+    def cross_maintenance(self, price):
+        return sum((max(D(0), price*p.quantity*self.tier(p.entry*p.quantity).maintenance_rate
+                         - self.tier(p.entry*p.quantity).deduction)
+                    + price*p.quantity*self.fee() for p in self.positions.values()), D(0))
+
+    def cross_buffer(self, price):
+        return self.cross_equity(price)-self.cross_maintenance(price)
+
+    def available(self):
+        free = self.cash-self.reserved()
+        if self.config.margin_mode == 'cross' and self.positions:
+            price = self.mark_price if self.mark_price is not None else self.mark
+            if price is not None:
+                initial = sum((p.margin for p in self.positions.values()), D(0))
+                free = min(free, self.cross_equity(price)-initial-self.reserved())
+        return max(D(0), free)
+
+    def cross_liquidate(self, op, hi, lo, now):
+        if self.config.margin_mode != 'cross' or not self.positions:
+            return False
+        # The buffer is concave in price with fixed entry tiers. A breach
+        # inside a bar therefore implies a breach at an endpoint.
+        if self.cross_buffer(op) <= 0:
+            price = op
+        else:
+            breached = [x for x in (lo,hi) if self.cross_buffer(x)<=0]
+            if not breached:
+                return False
+            roots = []
+            for extreme in breached:
+                safe, bad = op, extreme
+                for _ in range(64):
+                    mid = (safe+bad)/2
+                    if self.cross_buffer(mid)>0:
+                        safe=mid
+                    else:
+                        bad=mid
+                roots.append(bad)
+            price = min(roots,key=lambda x:abs(x-op))
+        for order in self.pending_orders():
+            order.status,order.reason='cancelled','Cross liquidation'
+        self.active_orders.clear()
+        for p in list(self.positions.values()):
+            self._close(p,price,now,'cross_liquidation')
+        # Limited-liability paper account: record any gap deficit explicitly.
+        if self.cash < 0:
+            deficit = -self.cash
+            self.trades[-1]['bankruptcy_adjustment'] = deficit
+            self.trades[-1]['net_pnl'] += deficit
+            self.cash = D(0)
+        return True
+
     def reserved(self):
         return sum((o.request.margin * (1 + o.request.leverage * self.reserve_rate()) for o in self.pending_orders()), D(0))
 
@@ -202,7 +260,7 @@ class TradingEngine:
         if len(self.orders) >= 10000:
             raise ValueError("Order history limit reached")
         required = request.margin * (1 + request.leverage * self.reserve_rate())
-        if required > self.cash - self.reserved():
+        if required > self.available():
             raise ValueError("Insufficient available balance")
         reference = request.price if request.kind != "market" else self.mark
         if reference is not None and reference > 0:
@@ -366,7 +424,7 @@ class TradingEngine:
         order.status = "filled"
 
     def _close(self, p, price, now, reason, fraction=D(1)):
-        if reason not in ("take_profit", "liquidation"):
+        if reason not in ("take_profit", "liquidation", "cross_liquidation"):
             price = self.slipped(price, p.side == "short")
         qty = p.quantity if fraction == 1 else (p.quantity * fraction / self.config.quantity_step).to_integral_value(rounding=ROUND_DOWN) * self.config.quantity_step
         if qty <= 0:
@@ -375,7 +433,9 @@ class TradingEngine:
         margin, entry_fee, funding = p.margin * fraction, p.entry_fee * fraction, p.funding_paid * fraction
         gross = (price - p.entry) * qty * (1 if p.side == "long" else -1)
         fee = price * qty * self.fee(reason == 'take_profit')
-        returned = D(0) if reason == "liquidation" else max(D(0), margin + gross - fee - funding)
+        returned = margin + gross - fee - funding
+        if self.config.margin_mode == 'isolated':
+            returned = D(0) if reason == "liquidation" else max(D(0), returned)
         self.cash += returned
         self.trades.append({**asdict(p), "quantity": qty, "margin": margin, "entry_fee": entry_fee,
                             "funding_paid": funding, "exit": price, "closed_at": now,
@@ -400,6 +460,12 @@ class TradingEngine:
         adverse = lo if long else hi
         crossed = lambda level: adverse <= level if long else adverse >= level
         gap = lambda level: min(op, level) if long else max(op, level)
+        if self.config.margin_mode == 'cross':
+            if sl is not None and crossed(sl):
+                self._close(p, sl if same_bar else gap(sl), now, reason)
+            elif not same_bar and tp is not None and (hi >= tp if long else lo <= tp):
+                self._close(p,max(op,tp) if long else min(op,tp),now,'take_profit')
+            return
         if self.config.historical_risk:
             # OHLC cannot resolve ordering across trade and mark streams.
             # Conservative priority: liquidation before trade-based protection.
@@ -442,6 +508,7 @@ class TradingEngine:
             mark_bar = self.risk_marks.get(candle.close_time)
             if mark_bar is not None:
                 self.mark_price = mark_bar[3]
+        risk_op,risk_hi,risk_lo = mark_bar[:3] if mark_bar is not None else (op,hi,lo)
         # Constant scenario funding at UTC 00/08/16; not exchange history.
         for p in list(self.positions.values()):
             boundaries = int(candle.close_time.timestamp()) // 28800 - int(max(previous, p.opened_at).timestamp()) // 28800
@@ -452,11 +519,14 @@ class TradingEngine:
                         p.funding_paid += funding_mark*p.quantity*rate*(1 if p.side=="long" else -1)
             elif boundaries > 0:
                 p.funding_paid += close * p.quantity * self.config.funding_rate * boundaries * (1 if p.side == "long" else -1)
+        if self.cross_liquidate(risk_op,risk_hi,risk_lo,candle.close_time):
+            return
+        for p in list(self.positions.values()):
             request = self.close_requests.get(p.order_id)
             # At the opening price, a liquidation already triggered cannot be avoided by a manual close.
             risk_open = mark_bar[0] if mark_bar is not None else op
             liq = self.liquidation_price(p)
-            if risk_open <= liq if p.side == 'long' else risk_open >= liq:
+            if self.config.margin_mode == 'isolated' and (risk_open <= liq if p.side == 'long' else risk_open >= liq):
                 self._close(p, risk_open, candle.close_time, 'liquidation')
                 continue
             if request and candle.open_time >= request[0]:
@@ -475,6 +545,8 @@ class TradingEngine:
                 self.active_orders.pop(order.id, None)
                 p = self.positions.get(order.id)
                 if p:
+                    if self.cross_liquidate(risk_op,risk_hi,risk_lo,candle.close_time):
+                        return
                     self._protect(p, op, hi, lo, candle.close_time, same_bar=True, mark_bar=mark_bar)
 
     def snapshot(self):
@@ -485,13 +557,16 @@ class TradingEngine:
             valuation = self.mark_price if self.config.historical_risk and self.mark_price is not None else self.mark
             pnl = (valuation - p.entry) * p.quantity * (1 if p.side == "long" else -1) if valuation is not None else D(0)
             unrealized += pnl
-            collateral += max(D(0), p.margin + pnl - p.funding_paid)
-            positions.append({**asdict(p), "liquidation_price": self.liquidation_price(p), "breakeven_price": self.breakeven(p), "maintenance_rate": self.tier(p.entry*p.quantity).maintenance_rate, "unrealized_pnl": pnl,
+            value = p.margin+pnl-p.funding_paid
+            collateral += value if self.config.margin_mode=='cross' else max(D(0),value)
+            positions.append({**asdict(p), "liquidation_price": self.liquidation_price(p) if self.config.margin_mode=="isolated" else None, "breakeven_price": self.breakeven(p), "maintenance_rate": self.tier(p.entry*p.quantity).maintenance_rate, "unrealized_pnl": pnl,
                               "close_pending": p.order_id in self.close_requests})
         pending = self.pending_orders()
         reserved = self.reserved()
         return {"initial_balance": self.config.balance, "cash": self.cash,
-                "available": self.cash - reserved, "reserved": reserved,
+                "available": self.available(), "reserved": reserved,
+                "margin_mode": self.config.margin_mode,
+                "maintenance_margin": self.cross_maintenance(self.mark_price or self.mark) if self.config.margin_mode=="cross" and (self.mark_price or self.mark) else None,
                 "equity": self.cash + collateral, "config": self.config.model_dump(),
                 "unrealized_pnl": unrealized, "mark": self.mark, "mark_price": self.mark_price,
                 "position": positions[0] if positions else None, "positions": positions,
