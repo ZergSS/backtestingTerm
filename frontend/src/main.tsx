@@ -47,7 +47,7 @@ function readSettings(): Record<string, unknown> {
 }
 const saved = readSettings();
 const savedExchange = saved.exchange === 'moex' ? 'moex' : 'bybit';
-const savedMarket = markets[savedExchange].some(x=>x.value===saved.market) ? String(saved.market) : markets[savedExchange][0].value;
+const savedMarket = savedExchange==='moex'?'shares':'linear';
 const savedZone: Zone = ['exchange','utc','msk','local'].includes(String(saved.zone)) ? saved.zone as Zone : 'exchange';
 function zoneOffset(zone: Zone, exchange: string) {
   return zone === 'local' ? null : zone === 'msk' || (zone === 'exchange' && exchange === 'moex') ? 180 : 0;
@@ -142,13 +142,13 @@ function App() {
   const [options, setOptions] = useState<Options>();
   const [exchange, setExchange] = useState(savedExchange);
   const [market, setMarket] = useState(savedMarket);
-  const [symbol, setSymbol] = useState(typeof saved.symbol === 'string' ? saved.symbol : savedExchange === 'moex' ? 'SBER' : 'BTCUSDT');
+  const [symbol, setSymbol] = useState(savedExchange === 'moex' ? 'SBER' : 'BTCUSDT');
   const supports30s=exchange==='bybit'&&market==='linear'&&symbol.trim().toUpperCase().endsWith('USDT');
-  const [timeframe, setTimeframe] = useState(frames.includes(String(saved.timeframe)) && (saved.timeframe!=='30s'||(savedExchange==='bybit'&&savedMarket==='linear'&&String(saved.symbol).toUpperCase().endsWith('USDT'))) ? String(saved.timeframe) : '15m');
+  const [timeframe, setTimeframe] = useState('1h');
   const [instruments, setInstruments] = useState<Instrument[]>([]);
   const [zone, setZone] = useState<Zone>(savedZone);
-  const [start, setStart] = useState(() => dateValue(new Date(typeof saved.startUtc === 'string' ? saved.startUtc : Date.now() - 86400000 * 2), savedZone, savedExchange));
-  const [end, setEnd] = useState(() => dateValue(new Date(typeof saved.endUtc === 'string' ? saved.endUtc : Date.now()), savedZone, savedExchange));
+  const [start, setStart] = useState(() => dateValue(new Date(Date.now() - 86400000 * 30), savedZone, savedExchange));
+  const [end, setEnd] = useState(() => dateValue(new Date(), savedZone, savedExchange));
   const [status, setStatus] = useState('Выберите инструмент и период');
   const [catalogStatus, setCatalogStatus] = useState('Подключение…');
   const [busy, setBusy] = useState(false);
@@ -349,9 +349,10 @@ function App() {
     }
   }
   earlier.current=()=>{void loadPage();};
-  async function load(selectedTimeframe = timeframe) {
-    const from=parseDate(start,zone,exchange), to=parseDate(end,zone,exchange);
-    if(!symbol.trim() || !Number.isFinite(+from) || !Number.isFinite(+to) || from>=to){
+  async function load(selectedTimeframe = timeframe, selection = {exchange,market,symbol,start,end}) {
+    const {exchange:targetExchange,market:targetMarket,symbol:targetSymbol,start:targetStart,end:targetEnd}=selection;
+    const from=parseDate(targetStart,zone,targetExchange), to=parseDate(targetEnd,zone,targetExchange);
+    if(!targetSymbol.trim() || !Number.isFinite(+from) || !Number.isFinite(+to) || from>=to){
       setStatus('Укажите инструмент и корректный период.');return;
     }
     clearChart();
@@ -362,10 +363,22 @@ function App() {
     const cursor=Math.min(+to,selectedTimeframe==='30s'?Math.floor(Date.now()/86400000)*86400000:Date.now());
     if(cursor<=+from){setStatus(selectedTimeframe==='30s'?'30s: доступны только завершённые UTC-дни с архивом сделок.':'Нет истории в будущем периоде.');return;}
     const span=Math.max(86400000,interval*60000*1000);
-    history.current={from:+from,cursor,end:cursor,span,exchange,market,symbol:symbol.trim().toUpperCase(),timeframe:selectedTimeframe,tick:instruments.find(x=>x.symbol===symbol.trim().toUpperCase())?.tick_size};
+    history.current={from:+from,cursor,end:cursor,span,exchange:targetExchange,market:targetMarket,symbol:targetSymbol.trim().toUpperCase(),timeframe:selectedTimeframe,tick:targetExchange===exchange&&targetMarket===market?instruments.find(x=>x.symbol===targetSymbol.trim().toUpperCase())?.tick_size:undefined};
     setHasEarlier(true);
     chart.current?.priceScale('right').applyOptions({autoScale:true});
     await loadPage(true);
+  }
+
+  useEffect(()=>{
+    void load('1h');
+  },[]);
+
+  function switchExchange(next:string){
+    if(next===exchange)return;
+    const nextMarket=next==='moex'?'shares':'linear',nextSymbol=next==='moex'?'SBER':'BTCUSDT';
+    const now=new Date(),from=dateValue(new Date(+now-30*86400000),zone,next),to=dateValue(now,zone,next);
+    setExchange(next);setMarket(nextMarket);setSymbol(nextSymbol);setTimeframe('1h');setStart(from);setEnd(to);
+    void load('1h',{exchange:next,market:nextMarket,symbol:nextSymbol,start:from,end:to});
   }
 
   function closeReplay(){
@@ -503,7 +516,7 @@ function App() {
       onKeyDown={e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='Home'){e.preventDefault();setSidebarWidth(e.key==='Home'?230:clampSidebar(sidebarWidth+(e.key==='ArrowLeft'?20:-20)));}}}/>}
     <aside id="settings-panel" className="toolbar" hidden={!sidebarOpen}>
       <h2>Параметры</h2>
-      <label>Биржа<select value={exchange} onChange={e=>{clearChart();const x=e.target.value;changeZone(zone,x);setExchange(x);if(timeframe==='30s')setTimeframe('1m');setMarket(markets[x][0].value);setSymbol(x==='bybit'?'BTCUSDT':'SBER');}}>
+      <label>Биржа<select value={exchange} onChange={e=>switchExchange(e.target.value)}>
         {(options?.exchanges ?? ['bybit','moex']).map(x=><option key={x} value={x}>{x.toUpperCase()}</option>)}
       </select></label>
       <label>Рынок<select value={market} onChange={e=>{clearChart();setMarket(e.target.value);if(timeframe==='30s')setTimeframe('1m');setSymbol('');}}>
