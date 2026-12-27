@@ -1,0 +1,110 @@
+from datetime import UTC, datetime, timedelta
+
+import httpx
+
+from app.models.market import Candle, Exchange, Timeframe
+from app.providers.base import Instrument, ProviderError
+
+INTERVALS = {
+    Timeframe.M1: "1", Timeframe.M5: "5", Timeframe.M15: "15",
+    Timeframe.M30: "30", Timeframe.H1: "60", Timeframe.H4: "240",
+    Timeframe.D1: "D", Timeframe.W1: "W", Timeframe.MONTH: "M",
+}
+MARKETS = {"spot", "linear", "inverse"}
+
+
+def candle_end(start: datetime, timeframe: Timeframe) -> datetime:
+    interval = INTERVALS[timeframe]
+    if interval == "M":
+        return start.replace(year=start.year + (start.month == 12),
+                             month=start.month % 12 + 1, day=1)
+    if interval == "W":
+        return start + timedelta(days=7)
+    if interval == "D":
+        return start + timedelta(days=1)
+    return start + timedelta(minutes=int(interval))
+
+
+class BybitProvider:
+    def __init__(self, client: httpx.AsyncClient):
+        self.client = client
+
+    async def _get(self, path: str, params: dict) -> dict:
+        try:
+            response = await self.client.get(path, params=params)
+            response.raise_for_status()
+            payload = response.json()
+            if payload["retCode"] != 0:
+                raise ProviderError(f"Bybit error {payload['retCode']}")
+            return payload["result"]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            raise ProviderError("Invalid or unavailable Bybit response") from exc
+
+    async def get_instruments(self, market: str) -> list[Instrument]:
+        if market not in MARKETS:
+            raise ValueError("Unsupported Bybit market")
+        params = {"category": market, "status": "Trading"}
+        if market != "spot":
+            params["limit"] = "1000"
+        instruments = {}
+        seen = set()
+        for _ in range(100):
+            result = await self._get("/v5/market/instruments-info", params)
+            for row in result["list"]:
+                if row.get("status") != "Trading":
+                    continue
+                item = Instrument(
+                    exchange=Exchange.BYBIT, market=market, symbol=row["symbol"],
+                    base_currency=row["baseCoin"], quote_currency=row["quoteCoin"],
+                )
+                instruments[item.symbol] = item
+            cursor = result.get("nextPageCursor")
+            if market == "spot" or not cursor:
+                return sorted(instruments.values(), key=lambda item: item.symbol)
+            if cursor in seen:
+                raise ProviderError("Repeated Bybit cursor")
+            seen.add(cursor)
+            params["cursor"] = cursor
+        raise ProviderError("Bybit instrument pagination limit exceeded")
+
+    async def get_candles(
+        self, market: str, symbol: str, timeframe: Timeframe,
+        start: datetime, end: datetime,
+    ) -> list[Candle]:
+        if market not in MARKETS or not symbol:
+            raise ValueError("Unsupported market or empty symbol")
+        if start.utcoffset() is None or end.utcoffset() is None or start >= end:
+            raise ValueError("Expected timezone-aware start < end")
+        end = min(end, datetime.now(UTC))
+        lower = int(start.timestamp() * 1000)
+        upper = int(end.timestamp() * 1000) - 1
+        candles = {}
+        for _ in range(100):
+            if upper < lower:
+                break
+            result = await self._get("/v5/market/kline", {
+                "category": market, "symbol": symbol.upper(),
+                "interval": INTERVALS[timeframe], "start": lower,
+                "end": upper, "limit": 1000,
+            })
+            rows = result["list"]
+            if not rows:
+                break
+            oldest = min(int(row[0]) for row in rows)
+            for row in rows:
+                opened = datetime.fromtimestamp(int(row[0]) / 1000, UTC)
+                closed = candle_end(opened, timeframe)
+                if start <= opened and closed <= end:
+                    candles[opened] = Candle(
+                        open_time=opened, close_time=closed,
+                        open=row[1], high=row[2], low=row[3],
+                        close=row[4], volume=row[5],
+                    )
+            if oldest > upper:
+                raise ProviderError("Bybit candle pagination did not advance")
+            upper = oldest - 1
+            if len(rows) < 1000:
+                break
+        else:
+            raise ProviderError("Bybit candle pagination limit exceeded")
+        return [candles[key] for key in sorted(candles)]
