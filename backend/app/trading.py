@@ -164,7 +164,7 @@ class TradingEngine:
         if price <= 0 or (self.config.min_price is not None and price < self.config.min_price) or (self.config.max_price is not None and price > self.config.max_price):
             raise ValueError('Price outside instrument limits')
         if self.config.price_step is not None and price % self.config.price_step:
-            raise ValueError('Price does not match instrument tick size')
+            raise ValueError(f'Price {price} does not match instrument tick size {self.config.price_step}; nearest valid price: {self.round_price(price)}')
 
     def normalize_protection(self, side, sl, tp):
         # Round toward entry: do not increase intended risk or reward distance.
