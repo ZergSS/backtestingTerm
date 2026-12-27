@@ -21,6 +21,8 @@ def preview(account, body, now):
         raise ValueError("Integrated preview supports USDT linear isolated accounts only")
     if account.mark is None or account.mark <= 0:
         raise ValueError("No current replay price")
+    if account.config.historical_risk:
+        raise ValueError('Historical mark-price preview is not supported; use scenario risk mode')
     state = account.snapshot()
     available = account.available()
     equity = state["equity"]
@@ -40,6 +42,9 @@ def preview(account, body, now):
         liq = model.liquidation_price(p)
         if (p.stop_loss <= liq if p.side == "long" else p.stop_loss >= liq):
             raise ValueError("Stop loss lies at or beyond modeled liquidation")
+        slipped_stop = model.slipped(p.stop_loss, p.side == 'short')
+        if slipped_stop <= 0 or (slipped_stop <= liq if p.side == 'long' else slipped_stop >= liq):
+            raise ValueError('Slipped stop reaches modeled liquidation')
         # Use the actual close path, including taker slippage and maker TP.
         from copy import deepcopy
         stop, target = deepcopy(model), deepcopy(model)
@@ -60,7 +65,9 @@ def preview(account, body, now):
         return simulate(body.margin)
     if equity<=0 or available<=0:
         raise ValueError("No available risk capital")
-    # Discrete quantity search. Reject rather than return an unverified size.
+    # Search over quote-margin budgets. Every returned candidate is verified
+    # by the execution engine; tier boundaries can make feasibility nonmonotone.
+    # This is a conservative feasible-size search, not a global optimizer.
     budget=equity*body.risk_pct/100
     step=account.config.quantity_step
     entry=account.slipped(account.mark,body.side=="long")
@@ -71,12 +78,15 @@ def preview(account, body, now):
     elif account.config.max_quantity is not None:
         upper=min(upper,int(account.config.max_quantity/step))
     from decimal import ROUND_CEILING
-    lower=max(1,int((max(account.config.min_quantity,account.config.min_notional/entry)/step).to_integral_value(rounding=ROUND_CEILING)))
+    # Submission also validates quantity at the unslipped reference price.
+    reference=account.mark
+    minimum=max(account.config.min_quantity,account.config.min_notional/entry,account.config.min_notional/reference)
+    lower=max(1,int((minimum*max(entry,reference)/entry/step).to_integral_value(rounding=ROUND_CEILING)))
     best=None
     while lower<=upper:
         mid=(lower+upper)//2
         # Slight upward rounding protects against decimal division losing a step.
-        margin=(D(mid)*step*entry/body.leverage).next_plus()
+        margin=min(cap,(D(mid)*step*entry/body.leverage).next_plus())
         if margin>cap:
             upper=mid-1
             continue
