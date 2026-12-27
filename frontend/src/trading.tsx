@@ -173,6 +173,63 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
     if(h.kind==='order')void action('/orders/'+h.id,'PATCH',{price:value});
     else if(h.position&&(h.kind==='sl'||h.kind==='tp'))void changeProtection(h.position,h.kind,value);
   }
+  // Capture before the chart library or drawing canvas consumes the pointer.
+  const dragHandlers=useRef({playing,busy,finishHandle});dragHandlers.current={playing,busy,finishHandle};
+  useEffect(()=>{
+    const node=host.current,workspace=node?.parentElement;
+    if(!node||!workspace)return;
+    const rect=()=>node.getBoundingClientRect();
+    function hit(e:PointerEvent){
+      const bounds=rect();
+      if(e.clientX<bounds.left||e.clientX>bounds.right-65||e.clientY<bounds.top||e.clientY>bounds.bottom-24)return undefined;
+      const y=e.clientY-bounds.top;
+      let best:Handle|undefined, distance=9;
+      for(const h of handleRef.current){
+        if(h.kind==='entry')continue;
+        const cy=prices.current?.priceToCoordinate(h.price);
+        if(cy!=null&&Math.abs(cy-y)<distance){best=h;distance=Math.abs(cy-y);}
+      }
+      return best;
+    }
+    function down(e:PointerEvent){
+      if(e.button!==0||dragHandlers.current.playing||dragHandlers.current.busy)return;
+      const target=e.target;
+      if(target instanceof Element&&target.closest('button,input,select,.drawing-style,.drawing-list,.drawing-hint,.paper-context'))return;
+      const h=hit(e);if(!h)return;
+      e.preventDefault();e.stopImmediatePropagation();
+      dragRef.current={key:handleKey(h),price:h.price,pointer:e.pointerId};
+      setDragged({key:handleKey(h),price:h.price});
+      workspace!.setPointerCapture(e.pointerId);
+      workspace!.style.cursor='ns-resize';
+    }
+    function move(e:PointerEvent){
+      const d=dragRef.current;
+      if(!d||d.pointer!==e.pointerId)return;
+      e.preventDefault();e.stopImmediatePropagation();
+      const p=prices.current?.coordinateToPrice(e.clientY-rect().top);
+      if(p!=null&&p>0&&Number.isFinite(p)){d.price=Number(p);setDragged({key:d.key,price:d.price});}
+    }
+    function end(e:PointerEvent){
+      const d=dragRef.current;if(!d||d.pointer!==e.pointerId)return;
+      e.preventDefault();e.stopImmediatePropagation();
+      const h=handleRef.current.find(h=>handleKey(h)===d.key);
+      if(h)dragHandlers.current.finishHandle(h,e.type!=='pointerup');
+      else {dragRef.current=null;setDragged(null);}
+      workspace!.style.cursor='';
+      if(workspace!.hasPointerCapture(e.pointerId))workspace!.releasePointerCapture(e.pointerId);
+    }
+    workspace.addEventListener('pointerdown',down,true);
+    window.addEventListener('pointermove',move,true);
+    window.addEventListener('pointerup',end,true);
+    window.addEventListener('pointercancel',end,true);
+    return()=>{
+      workspace.removeEventListener('pointerdown',down,true);
+      window.removeEventListener('pointermove',move,true);
+      window.removeEventListener('pointerup',end,true);
+      window.removeEventListener('pointercancel',end,true);
+      workspace.style.cursor='';
+    };
+  },[host,prices]);
   function handleText(h:Handle){
     const p=h.position,value=dragged?.key===handleKey(h)?dragged.price:h.price;
     if(!p||h.kind==='entry')return h.label+' '+fmt(value,10);
@@ -183,6 +240,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
   const [chartLayer,setChartLayer]=useState<HTMLElement|null>(null);
   useEffect(()=>{setChartLayer(host.current?.parentElement??null);},[host]);
   const chartControls=account&&chartLayer?createPortal(<div className="paper-chart-controls" onPointerDown={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}>
+    {dragged&&coords[dragged.key]!==undefined&&<div className="paper-drag-preview" style={{top:coords[dragged.key]}}/>}
     {handles.map(h=>{
       const key=handleKey(h),y=coords[key];if(y===undefined)return null;
       return <div key={key} className="paper-chart-tag" style={{top:y,borderColor:h.color,color:h.color}}>
