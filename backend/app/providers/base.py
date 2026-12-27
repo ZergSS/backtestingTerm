@@ -16,6 +16,7 @@ class Instrument(BaseModel):
     symbol: str
     base_currency: str
     quote_currency: str
+    tick_size: float | None = None
 
 
 class MarketDataProvider(Protocol):
