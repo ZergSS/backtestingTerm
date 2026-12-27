@@ -15,6 +15,7 @@ class ReplaySnapshot:
     timeframe: Timeframe
     bars: tuple[ReplayBar, ...]
     processed_minutes: int
+    buffered_until: datetime | None = None
 
 
 class ReplayEngine:
@@ -41,7 +42,28 @@ class ReplayEngine:
                 raise ValueError("Duplicate or overlapping minute history")
             previous = row.close_time
         self._cursor = 0
+        self.buffered_until = clock.end
         self._aggregator = TimeframeAggregator(exchange, timeframe)
+
+    def initialize_buffer(self, until: datetime):
+        self.clock.initialize_limit(until)
+        self.buffered_until = until
+
+    def append_history(self, rows: Iterable[Candle], until: datetime):
+        if not self.buffered_until < until <= self.clock.end:
+            raise ValueError("Invalid history coverage")
+        rows = tuple(sorted(rows, key=lambda row: row.open_time))
+        previous = self.buffered_until
+        for row in rows:
+            if (row.open_time < previous or row.close_time > until
+                    or row.close_time - row.open_time != timedelta(minutes=1)
+                    or row.open_time.second or row.open_time.microsecond):
+                raise ValueError("Invalid appended minute history")
+            previous = row.close_time
+        self._minutes += rows
+        self._closes += tuple(row.close_time for row in rows)
+        self.clock.set_limit(until)
+        self.buffered_until = until
 
     def _reset(self):
         self._cursor = 0
@@ -56,7 +78,8 @@ class ReplayEngine:
             self._aggregator.ingest(row, row.close_time)
             self._cursor += 1
         return ReplaySnapshot(clock, self.timeframe,
-                              self._aggregator.snapshot(clock.current), self._cursor)
+                              self._aggregator.snapshot(clock.current), self._cursor,
+                              self.buffered_until)
 
     def snapshot(self) -> ReplaySnapshot:
         return self._sync(self.clock.snapshot())
@@ -98,7 +121,7 @@ class ReplayEngine:
             _, finish = bucket_bounds(row.open_time, self.exchange, self.timeframe)
         elif not has_current:
             finish = state.end
-        return self.seek(min(finish, state.end))
+        return self.seek(min(finish, self.buffered_until))
 
     def set_speed(self, speed: float) -> ReplaySnapshot:
         return self._sync(self.clock.set_speed(speed))
