@@ -6,7 +6,7 @@ import {
 } from 'lightweight-charts';
 import './style.css';
 
-type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number};
+type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string};
 async function replayRequest<T>(url:string, signal:AbortSignal, body?:object):Promise<T>{
   const response=await fetch(url,{signal,method:body?'POST':'GET',headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined});
   if(!response.ok){const error=await response.json().catch(()=>null);throw new Error(typeof error?.detail==='string'?error.detail:'HTTP '+response.status);}
@@ -365,12 +365,12 @@ function App() {
     setReplaySpeed(state.clock.speed);setTimeframe(state.timeframe);
     if(reset || (!oldSize && rows.length))chart.current?.timeScale().fitContent();
     if(followReplay && rows.length)chart.current?.timeScale().scrollToRealTime();
-    setStatus('Replay · '+state.clock.state+' · минут обработано: '+state.processed_minutes);
+    setStatus('Replay · '+state.clock.state+' · минут обработано: '+state.processed_minutes+' · буфер до '+formatTime(Math.floor(Date.parse(state.buffered_until)/1000) as UTCTimestamp,zone,exchange));
   }
   async function startReplay(){
     cancelPick();setFollowReplay(true);
-    const from=parseDate(replayDate,zone,exchange),to=new Date(Math.min(Date.now(),+from+7*86400000));
-    if(!symbol.trim()||!Number.isFinite(+from)||!Number.isFinite(+to)||from>=to||+to>Date.now()||+to-+from>7*86400000){
+    const from=parseDate(replayDate,zone,exchange),to=new Date(Math.floor(Date.now()/60000)*60000);
+    if(!symbol.trim()||!Number.isFinite(+from)||!Number.isFinite(+to)||from>=to||+to>Date.now()){
       setReplayError('Выберите инструмент и дату в прошлом.');return;
     }
     setReplayDialog(false);
@@ -398,7 +398,7 @@ function App() {
     try{
       const state=await replayRequest<ReplayState>('/api/replay/'+id+(body?'/command':''),controller.signal,body);
       if(!controller.signal.aborted&&replayId.current===id)showReplay(state,!!body&&('timeframe' in body||'position' in body));
-    }catch(error){if(!controller.signal.aborted){setStatus('Replay: '+errorText(error));if(!body)closeReplay();}}
+    }catch(error){if(!controller.signal.aborted){setStatus('Replay: '+errorText(error));if(!body){setReplay(prev=>prev?{...prev,clock:{...prev.clock,state:'paused'}}:prev);}}}
     finally{if(replayPending.current===controller){replayPending.current=null;polling.current=false;setReplayBusy(false);}}
   }
   useEffect(()=>{
@@ -467,7 +467,7 @@ function App() {
           <button disabled={replayBusy||replay.clock.state==='playing'} onClick={()=>void replayCommand({action:'step_bar'})}>Шаг {replay.timeframe}</button>
           <select aria-label="Скорость Replay" value={replaySpeed} disabled={replayBusy} onChange={e=>void replayCommand({action:'speed',speed:Number(e.target.value)})}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select>
           <span>{formatTime(Math.floor(Date.parse(replay.clock.current)/1000) as UTCTimestamp,zone,exchange)}</span>
-          <input aria-label="Перемотка Replay" type="range" min={0} max={1000} value={Math.round(1000*(Date.parse(replay.clock.current)-Date.parse(replay.clock.start))/(Date.parse(replay.clock.end)-Date.parse(replay.clock.start)))} disabled={replayBusy||replay.clock.state==='playing'} onChange={e=>void replayCommand({action:'seek',position:new Date(Date.parse(replay.clock.start)+Number(e.target.value)/1000*(Date.parse(replay.clock.end)-Date.parse(replay.clock.start))).toISOString()})}/>
+          <input aria-label="Перемотка в пределах загруженной истории" type="range" min={0} max={1000} value={Math.round(1000*(Date.parse(replay.clock.current)-Date.parse(replay.clock.start))/(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start)))} disabled={replayBusy||replay.clock.state==='playing'} onChange={e=>void replayCommand({action:'seek',position:new Date(Date.parse(replay.clock.start)+Number(e.target.value)/1000*(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start))).toISOString()})}/>
           <label className="replay-follow"><input type="checkbox" checked={followReplay} onChange={e=>{setFollowReplay(e.target.checked);if(e.target.checked)chart.current?.timeScale().scrollToRealTime();}}/>Следить</label>
           <button className="secondary" title="Выйти из симулятора" aria-label="Выйти из симулятора" onClick={()=>void load()}>✕</button>
         </>}
@@ -480,7 +480,7 @@ function App() {
         <div className="replay-dialog-title"><strong>Выбрать дату</strong><button type="button" className="secondary" aria-label="Закрыть" onClick={()=>setReplayDialog(false)}>×</button></div>
         <label>Дата и время ({zoneLabel})<input autoFocus required type="datetime-local" value={replayDate} max={dateValue(new Date(),zone,exchange)} onChange={e=>{setReplayDate(e.target.value);setReplayError('');}}/></label>
         <label>Скорость<select value={replaySpeed} onChange={e=>setReplaySpeed(Number(e.target.value))}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select></label>
-        <span className="catalog-status">Сеанс до 7 дней от выбранной даты. Запуск по кнопке ▶.</span>
+        <span className="catalog-status">История подгружается по мере воспроизведения. Запуск по кнопке ▶.</span>
         {replayError&&<span role="alert">{replayError}</span>}
         {!replay&&count>0&&<button type="button" className="secondary" onClick={beginPick}>Выбрать свечу на графике</button>}
         <div className="replay-dialog-actions"><button type="button" className="secondary" onClick={()=>setReplayDialog(false)}>Отмена</button><button type="submit">Выбрать</button></div>
