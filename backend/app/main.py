@@ -561,10 +561,10 @@ async def update_protection(request: Request, session_id: str, position_id: str,
     async with engine.stream_lock:
         account = active_account(engine)
         state = engine.snapshot()
-        if state.clock.state == "playing":
-            raise HTTPException(422, "Pause replay before editing protection")
+        if state.clock.state == "finished":
+            raise HTTPException(422, "Replay has finished")
         try:
-            account.update_levels(position_id, body.stop_loss, body.take_profit, body.sl_mode, body.tp_mode)
+            account.schedule_protection(position_id, body.stop_loss, body.take_profit, body.sl_mode, body.tp_mode, state.clock.current)
             return account.snapshot()
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -595,8 +595,8 @@ async def amend_paper_order(request: Request, session_id: str, order_id: str, bo
     async with engine.stream_lock:
         account = active_account(engine)
         state = engine.snapshot()
-        if state.clock.state != "paused":
-            raise HTTPException(422, "Pause replay before amending orders")
+        if state.clock.state == "finished":
+            raise HTTPException(422, "Replay has finished")
         try:
             account.amend_order(order_id, body.price, state.clock.current)
             return account.snapshot()
