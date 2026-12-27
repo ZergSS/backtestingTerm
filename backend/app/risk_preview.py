@@ -1,10 +1,14 @@
-"""Read-only scenario preview for isolated USDT linear replay."""
+"""Read-only scenario preview using each supported trading engine."""
 from decimal import Decimal as D
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from app.trading import TradingEngine, OrderRequest
+from app.spot import SpotEngine
+from app.inverse import InverseEngine
+from app.moex_futures import MoexFuturesEngine
+from copy import deepcopy
 
 
 class RiskPreviewRequest(BaseModel):
@@ -17,8 +21,14 @@ class RiskPreviewRequest(BaseModel):
 
 
 def preview(account, body, now):
-    if type(account) is not TradingEngine or account.config.margin_mode != "isolated":
-        raise ValueError("Integrated preview supports USDT linear isolated accounts only")
+    spot = isinstance(account, SpotEngine)
+    inverse = isinstance(account, InverseEngine)
+    futures = isinstance(account, MoexFuturesEngine)
+    cross = type(account) is TradingEngine and account.config.margin_mode == "cross"
+    if spot and body.side != "long":
+        raise ValueError("Cash-market preview supports purchases only")
+    if (spot or futures) and body.leverage != 1:
+        raise ValueError("This market does not support leverage")
     if account.mark is None or account.mark <= 0:
         raise ValueError("No current replay price")
     if account.config.historical_risk:
@@ -29,8 +39,8 @@ def preview(account, body, now):
     # A fresh engine uses the very same sizing, tick rounding, fee,
     # protection and liquidation methods without mutating the live account.
     def simulate(margin):
-        model = TradingEngine(account.config, now, account.mark)
-        model.cash = available
+        model = deepcopy(account)
+        # Existing positions and pending reserves are retained for Cross and GO checks.
         request = OrderRequest(side=body.side, margin=margin, leverage=body.leverage,
                                stop_loss=body.stop_pct, take_profit=body.target_pct,
                                sl_mode="price_pct", tp_mode="price_pct")
@@ -40,25 +50,28 @@ def preview(account, body, now):
             raise ValueError(order.reason)
         p = model.positions[order.id]
         liq = model.liquidation_price(p)
-        if (p.stop_loss <= liq if p.side == "long" else p.stop_loss >= liq):
+        if not (spot or futures or cross) and (p.stop_loss <= liq if p.side == "long" else p.stop_loss >= liq):
             raise ValueError("Stop loss lies at or beyond modeled liquidation")
         slipped_stop = model.slipped(p.stop_loss, p.side == 'short')
-        if slipped_stop <= 0 or (slipped_stop <= liq if p.side == 'long' else slipped_stop >= liq):
+        if slipped_stop <= 0 or (not (spot or futures or cross) and (slipped_stop <= liq if p.side == 'long' else slipped_stop >= liq)):
             raise ValueError('Slipped stop reaches modeled liquidation')
         # Use the actual close path, including taker slippage and maker TP.
-        from copy import deepcopy
+        model.active_orders.pop(order.id, None)
+        if cross and any(model.cross_buffer(price)<=0 for price in (p.entry,slipped_stop,p.take_profit)):
+            raise ValueError("Account-wide cross liquidation reached in scenario")
         stop, target = deepcopy(model), deepcopy(model)
         stop._close(stop.positions[order.id], p.stop_loss, now, "stop_loss")
         target._close(target.positions[order.id], p.take_profit, now, "take_profit")
         loss = -stop.trades[-1]["net_pnl"]
         profit = target.trades[-1]["net_pnl"]
         return dict(margin=margin, actual_margin=p.margin, quantity=p.quantity,
-                    nominal=p.entry*p.quantity, entry=p.entry, entry_fee=p.entry_fee,
+                    nominal=p.quantity if inverse else p.entry*p.quantity*(model.multiplier if futures else 1), entry=p.entry, entry_fee=p.entry_fee,
                     stop_loss=p.stop_loss, take_profit=p.take_profit,
-                    liquidation_price=liq or None, breakeven_price=model.breakeven(p),
+                    liquidation_price=None if spot or futures or cross or not liq.is_finite() else liq or None, breakeven_price=model.breakeven(p),
                     loss=loss, profit=profit, risk_pct=loss/equity*100 if equity>0 else None,
                     reward_risk=profit/loss if loss>0 else None,
                     required=p.margin+p.entry_fee, available=available, equity=equity,
+                    model="cross" if cross else "spot" if spot else "inverse" if inverse else "futures" if futures else "isolated",
                     order=request.model_dump())
 
     if body.risk_pct is None:
@@ -72,7 +85,10 @@ def preview(account, body, now):
     step=account.config.quantity_step
     entry=account.slipped(account.mark,body.side=="long")
     cap=min(body.margin,available/(1+body.leverage*account.reserve_rate()))
-    upper=int(cap*body.leverage/entry/step)
+    if futures:
+        cap=min(body.margin,available/(account.config.contract_margin+entry*account.multiplier*account.reserve_rate()))
+    factor=D(1) if futures else entry*body.leverage if inverse else D(body.leverage)/entry
+    upper=int(cap*factor/step)
     if account.config.max_market_quantity is not None:
         upper=min(upper,int(account.config.max_market_quantity/step))
     elif account.config.max_quantity is not None:
@@ -80,13 +96,13 @@ def preview(account, body, now):
     from decimal import ROUND_CEILING
     # Submission also validates quantity at the unslipped reference price.
     reference=account.mark
-    minimum=max(account.config.min_quantity,account.config.min_notional/entry,account.config.min_notional/reference)
-    lower=max(1,int((minimum*max(entry,reference)/entry/step).to_integral_value(rounding=ROUND_CEILING)))
+    minimum=account.config.min_quantity if futures else max(account.config.min_quantity,account.config.min_notional if inverse else account.config.min_notional/min(entry,reference))
+    lower=max(1,int((minimum/step).to_integral_value(rounding=ROUND_CEILING)))
     best=None
     while lower<=upper:
         mid=(lower+upper)//2
         # Slight upward rounding protects against decimal division losing a step.
-        margin=min(cap,(D(mid)*step*entry/body.leverage).next_plus())
+        margin=D(mid)*step if futures else min(cap,(D(mid)*step/factor).next_plus())
         if margin>cap:
             upper=mid-1
             continue
