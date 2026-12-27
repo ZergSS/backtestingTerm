@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 import os
 import ssl
 
@@ -23,11 +23,15 @@ from app.providers.base import ProviderError
 from app.providers.bybit import BybitProvider
 from app.providers.moex import MoexProvider
 from app.providers.network import ReliableTransport, RequestPacer
+from app.replay.clock import VirtualClock
+from app.replay.engine import ReplayEngine
+from app.replay.sessions import CreateReplay, ReplayCommand, SessionRegistry, apply_command
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.db = create_async_engine(Settings().database_url, pool_pre_ping=True)
+    app.state.replays = SessionRegistry()
     app.state.pacers = {Exchange.BYBIT: RequestPacer(0.2), Exchange.MOEX: RequestPacer(0.5)}
     directory = os.getenv("HISTORY_CACHE_DIR")
     app.state.history = HistoryLoader(
@@ -161,3 +165,65 @@ async def until_disconnect(request: Request, operation):
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+
+
+@app.post("/api/replay")
+async def create_replay(request: Request, body: CreateReplay):
+    if not body.start < body.end <= datetime.now(UTC):
+        raise HTTPException(422, "Expected historical start < end <= now")
+    if body.end - body.start > timedelta(days=7):
+        raise HTTPException(422, "Replay is currently limited to seven days")
+    registry = request.app.state.replays
+    try:
+        registry.reserve()
+    except RuntimeError as exc:
+        raise HTTPException(429, str(exc)) from exc
+    try:
+        # Fixed minute history for reproducible replay. No future OHLC is returned.
+        client = (moex_client(request) if body.exchange == Exchange.MOEX else
+                  httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
+                      transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])))
+        async with client:
+            provider = MoexProvider(client) if body.exchange == Exchange.MOEX else BybitProvider(client)
+            minutes = await until_disconnect(request, request.app.state.history.load(
+                provider, body.exchange, body.market, body.symbol, Timeframe.M1,
+                body.start, body.end,
+            ))
+        if not minutes:
+            raise HTTPException(422, "No minute candles in replay interval")
+        engine = ReplayEngine(VirtualClock(body.start, body.end, body.speed),
+                              body.exchange, body.timeframe, minutes)
+        state = engine.snapshot()
+        return {"id": registry.add(engine), "state": state}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except ProviderError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    finally:
+        registry.loading -= 1
+
+
+def replay_engine(request: Request, session_id: str):
+    try:
+        return request.app.state.replays.get(session_id)
+    except KeyError as exc:
+        raise HTTPException(404, "Replay session expired or not found") from exc
+
+
+@app.get("/api/replay/{session_id}")
+async def replay_state(request: Request, session_id: str):
+    return replay_engine(request, session_id).snapshot()
+
+
+@app.post("/api/replay/{session_id}/command")
+async def replay_command(request: Request, session_id: str, body: ReplayCommand):
+    try:
+        return apply_command(replay_engine(request, session_id), body)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.delete("/api/replay/{session_id}")
+async def delete_replay(request: Request, session_id: str):
+    request.app.state.replays.delete(session_id)
+    return {"deleted": True}
