@@ -99,6 +99,8 @@ class MoexProvider:
     async def get_candles(self, market: str, symbol: str, timeframe: Timeframe,
                           start: datetime, end: datetime) -> list[Candle]:
         path = self._path(market)
+        if timeframe == Timeframe.S30:
+            raise ValueError("30s is not available for MOEX")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", symbol):
             raise ValueError("Invalid symbol")
         if start.utcoffset() is None or end.utcoffset() is None or start >= end:
