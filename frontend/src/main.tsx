@@ -36,7 +36,7 @@ function priceFormat(rows: Candle[], tick?: number | null) {
   return {type:'price' as const, precision, minMove: validTick ? tick : 10 ** -precision};
 }
 type Zone = 'exchange' | 'utc' | 'msk' | 'local';
-const frames = ['1m','5m','15m','30m','1h','4h','1d','1w','1M'];
+const frames = ['30s','1m','5m','15m','30m','1h','4h','1d','1w','1M'];
 const storageKey = 'backtestingTerm.settings.v1';
 function readSettings(): Record<string, unknown> {
   try { return JSON.parse(localStorage.getItem(storageKey) || '{}') || {}; }
@@ -73,7 +73,7 @@ function formatTime(time: Time, zone: Zone, exchange: string, kind?: TickMarkTyp
     case TickMarkType.DayOfMonth: options={day:'numeric',month:'short'};break;
     case TickMarkType.Time: options={hour:'2-digit',minute:'2-digit',hourCycle:'h23'};break;
     case TickMarkType.TimeWithSeconds: options={hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'};break;
-    default: options={year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'};
+    default: options={year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'};
   }
   return new Intl.DateTimeFormat('ru-RU',{...options,timeZone}).format(date);
 }
@@ -98,6 +98,7 @@ function App() {
   const replayId=useRef<string|null>(null);
   const replayPending=useRef<AbortController|null>(null);
   const polling=useRef(false);
+  const replayBase30s=useRef(false);
   const [replay,setReplay]=useState<ReplayState|null>(null);
   const [replayBusy,setReplayBusy]=useState(false);
   const [replaySpeed,setReplaySpeed]=useState(60);
@@ -136,7 +137,8 @@ function App() {
   const [exchange, setExchange] = useState(savedExchange);
   const [market, setMarket] = useState(savedMarket);
   const [symbol, setSymbol] = useState(typeof saved.symbol === 'string' ? saved.symbol : savedExchange === 'moex' ? 'SBER' : 'BTCUSDT');
-  const [timeframe, setTimeframe] = useState(frames.includes(String(saved.timeframe)) ? String(saved.timeframe) : '15m');
+  const supports30s=exchange==='bybit'&&market==='linear'&&symbol.trim().toUpperCase().endsWith('USDT');
+  const [timeframe, setTimeframe] = useState(frames.includes(String(saved.timeframe)) && (saved.timeframe!=='30s'||(savedExchange==='bybit'&&savedMarket==='linear'&&String(saved.symbol).toUpperCase().endsWith('USDT'))) ? String(saved.timeframe) : '15m');
   const [instruments, setInstruments] = useState<Instrument[]>([]);
   const [zone, setZone] = useState<Zone>(savedZone);
   const [start, setStart] = useState(() => dateValue(new Date(typeof saved.startUtc === 'string' ? saved.startUtc : Date.now() - 86400000 * 2), savedZone, savedExchange));
@@ -214,12 +216,12 @@ function App() {
   useEffect(()=>{
     chart.current?.applyOptions({
       localization:{timeFormatter:time=>formatTime(time,zone,exchange)},
-      timeScale:{tickMarkFormatter:(time,kind)=>formatTime(time,zone,exchange,kind)},
+      timeScale:{secondsVisible:timeframe==='30s',tickMarkFormatter:(time,kind)=>formatTime(time,zone,exchange,kind)},
       grid:{vertLines:{visible:showGrid},horzLines:{visible:showGrid}},
       rightPriceScale:{mode:logScale?PriceScaleMode.Logarithmic:PriceScaleMode.Normal,scaleMargins:{top:0.08,bottom:showVolume?0.25:0.08}},
     });
     volumes.current?.applyOptions({visible:showVolume});
-  },[zone,exchange,showGrid,showVolume,logScale]);
+  },[zone,exchange,showGrid,showVolume,logScale,timeframe]);
 
   useEffect(()=>{
     if (!busy) return;
@@ -332,12 +334,12 @@ function App() {
       setStatus('Укажите инструмент и корректный период.');return;
     }
     clearChart();
-    const minutes:Record<string,number>={'1m':1,'5m':5,'15m':15,'30m':30,'1h':60,'4h':240,'1d':1440,'1w':10080,'1M':43200};
+    const minutes:Record<string,number>={'30s':0.5,'1m':1,'5m':5,'15m':15,'30m':30,'1h':60,'4h':240,'1d':1440,'1w':10080,'1M':43200};
     const interval=minutes[selectedTimeframe]??15;
     // Use whole UTC days (MOEX midnight is UTC+3) to avoid splitting candles.
     // Weekly/monthly windows are handled by snapping page starts to calendar boundaries.
-    const cursor=Math.min(+to,Date.now());
-    if(cursor<=+from){setStatus('Нет истории в будущем периоде.');return;}
+    const cursor=Math.min(+to,selectedTimeframe==='30s'?Math.floor(Date.now()/86400000)*86400000:Date.now());
+    if(cursor<=+from){setStatus(selectedTimeframe==='30s'?'30s: доступны только завершённые UTC-дни с архивом сделок.':'Нет истории в будущем периоде.');return;}
     const span=Math.max(86400000,interval*60000*1000);
     history.current={from:+from,cursor,end:cursor,span,exchange,market,symbol:symbol.trim().toUpperCase(),timeframe:selectedTimeframe,tick:instruments.find(x=>x.symbol===symbol.trim().toUpperCase())?.tick_size};
     setHasEarlier(true);
@@ -381,7 +383,7 @@ function App() {
       const last=new Date(Date.UTC(cap.getUTCFullYear(),cap.getUTCMonth()+1,0)).getUTCDate();
       cap.setUTCDate(Math.min(day,last));
     }
-    const to=new Date(Math.min(+cap,Math.floor(Date.now()/60000)*60000));
+    const to=new Date(Math.min(+cap,timeframe==='30s'?Math.floor(Date.now()/86400000)*86400000:Math.floor(Date.now()/60000)*60000));
     if(!symbol.trim()||!Number.isFinite(+from)||!Number.isFinite(+to)||from>=to||+to>Date.now()){
       setReplayError('Выберите инструмент и дату в прошлом.');return;
     }
@@ -393,7 +395,7 @@ function App() {
     try{
       const result=await replayRequest<{id:string;state:ReplayState}>('/api/replay',controller.signal,{exchange,market,symbol:symbol.trim().toUpperCase(),timeframe,start:from.toISOString(),end:to.toISOString(),speed:replaySpeed});
       if(controller.signal.aborted){void fetch('/api/replay/'+result.id,{method:'DELETE'}).catch(()=>{});return;}
-      replayId.current=result.id;setLoaded('Replay · '+symbol.toUpperCase());showReplay(result.state,true);
+      replayBase30s.current=timeframe==='30s';replayId.current=result.id;setLoaded('Replay · '+symbol.toUpperCase());showReplay(result.state,true);
     }catch(error){if(!controller.signal.aborted)setStatus('Replay: '+errorText(error));}
     finally{if(replayPending.current===controller){replayPending.current=null;setReplayBusy(false);}}
   }
@@ -425,6 +427,7 @@ function App() {
     return ()=>window.clearInterval(timer);
   },[replay?.clock.state]);
   function chooseFrame(frame:string){
+    if(frame==='30s'&&(!supports30s||(replayId.current&&!replayBase30s.current)))return;
     if(replayId.current){void replayCommand({action:'timeframe',timeframe:frame});}
     else if(!replayPending.current){setTimeframe(frame);void load(frame);}
   }
@@ -434,18 +437,17 @@ function App() {
     <div className={"workspace" + (sidebarOpen ? "" : " collapsed")}>
     <aside id="settings-panel" className="toolbar" hidden={!sidebarOpen}>
       <h2>Параметры</h2>
-      <label>Биржа<select value={exchange} onChange={e=>{clearChart();const x=e.target.value;changeZone(zone,x);setExchange(x);setMarket(markets[x][0].value);setSymbol(x==='bybit'?'BTCUSDT':'SBER');}}>
+      <label>Биржа<select value={exchange} onChange={e=>{clearChart();const x=e.target.value;changeZone(zone,x);setExchange(x);if(timeframe==='30s')setTimeframe('1m');setMarket(markets[x][0].value);setSymbol(x==='bybit'?'BTCUSDT':'SBER');}}>
         {(options?.exchanges ?? ['bybit','moex']).map(x=><option key={x} value={x}>{x.toUpperCase()}</option>)}
       </select></label>
-      <label>Рынок<select value={market} onChange={e=>{clearChart();setMarket(e.target.value);setSymbol('');}}>
+      <label>Рынок<select value={market} onChange={e=>{clearChart();setMarket(e.target.value);if(timeframe==='30s')setTimeframe('1m');setSymbol('');}}>
         {markets[exchange].map(x=><option key={x.value} value={x.value}>{x.label}</option>)}
       </select></label>
-      <label>Инструмент<input list="symbols" placeholder="Тикер" value={symbol} onChange={e=>{clearChart();setSymbol(e.target.value);}}/>
+      <label>Инструмент<input list="symbols" placeholder="Тикер" value={symbol} onChange={e=>{clearChart();setSymbol(e.target.value);if(timeframe==='30s'&&!e.target.value.trim().toUpperCase().endsWith('USDT'))setTimeframe('1m');}}/>
         <datalist id="symbols">{instruments.map(x=><option key={x.symbol} value={x.symbol}>{x.base_currency} {x.quote_currency}</option>)}</datalist>
       </label>
       <label>Таймфрейм<select value={timeframe} onChange={e=>chooseFrame(e.target.value)}>
-        <option value="30s" disabled>30s — нужны исторические сделки</option>
-        {(options?.timeframes ?? ['1m','5m','15m','30m','1h','4h','1d','1w','1M']).map(x=><option key={x}>{x}</option>)}
+        {(options?.timeframes ?? frames).map(x=><option key={x} disabled={x==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)}>{x}</option>)}
       </select></label>
       <label>Часовой пояс<select value={zone} onChange={e=>changeZone(e.target.value as Zone)}>
         <option value="exchange">Биржа (Exchange)</option><option value="utc">UTC</option><option value="msk">Москва (UTC+3)</option><option value="local">Локальный</option>
@@ -467,7 +469,7 @@ function App() {
       <button className="secondary" onClick={()=>chart.current?.priceScale('right').applyOptions({autoScale:true})}>Автомасштаб цены</button>
     </aside>
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь загруженный участок</button>{hasEarlier && <button className="secondary" disabled={busy} onClick={()=>void loadPage()}>Ранее</button>}</div>
-      <div className="frame-buttons"><button className="secondary" disabled title="30s: необходим источник исторических сделок">30s</button>{frames.map(frame=><button key={frame} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}</div>
+      <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}</div>
       <div className="ohlcv">{hover ? <><span>{formatTime(Math.floor(Date.parse(hover.open_time)/1000) as UTCTimestamp,zone,exchange)}</span>{(["open","high","low","close"] as const).map((key,i)=><span key={key}>{["O","H","L","C"][i]} <b>{hover[key].toFixed(precision.current)}</b></span>)}<span>V <b>{hover.volume.toLocaleString("ru-RU",{maximumFractionDigits:8})}</b></span></> : "OHLCV —"}</div>
       {picking&&<div className="pick-banner">Выберите свечу на графике <button className="secondary" onClick={()=>{cancelPick();setStatus("Выбор свечи отменён.");}}>Отмена</button></div>}
       <div className={"chart"+(picking?" picking":"")} ref={host}/>
