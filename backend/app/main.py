@@ -14,6 +14,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import Settings
+from app.cache.candles import CandleCache
+from app.market_data.loader import HistoryLoader
 from app.models.market import Exchange, Timeframe
 from app.providers.base import ProviderError
 from app.providers.bybit import BybitProvider
@@ -23,6 +25,7 @@ from app.providers.moex import MoexProvider
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.db = create_async_engine(Settings().database_url, pool_pre_ping=True)
+    app.state.history = HistoryLoader(CandleCache())
     try:
         yield
     finally:
@@ -65,12 +68,14 @@ async def bybit_instruments(market: str = "linear"):
 
 @app.get("/api/market/bybit/candles")
 async def bybit_candles(
-    symbol: str, timeframe: Timeframe, start: datetime, end: datetime,
+    request: Request, symbol: str, timeframe: Timeframe, start: datetime, end: datetime,
     market: str = "linear",
 ):
     async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20) as client:
         try:
-            return await BybitProvider(client).get_candles(market, symbol, timeframe, start, end)
+            return await request.app.state.history.load(
+                BybitProvider(client), Exchange.BYBIT, market, symbol, timeframe, start, end,
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except ProviderError as exc:
@@ -104,13 +109,26 @@ async def moex_instruments(market: str = "shares"):
 
 @app.get("/api/market/moex/candles")
 async def moex_candles(
-    symbol: str, timeframe: Timeframe, start: datetime, end: datetime,
+    request: Request, symbol: str, timeframe: Timeframe, start: datetime, end: datetime,
     market: str = "shares",
 ):
     async with moex_client() as client:
         try:
-            return await MoexProvider(client).get_candles(market, symbol, timeframe, start, end)
+            return await request.app.state.history.load(
+                MoexProvider(client), Exchange.MOEX, market, symbol, timeframe, start, end,
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except ProviderError as exc:
             raise HTTPException(502, str(exc)) from exc
+
+
+@app.get("/api/market/cache")
+async def cache_stats(request: Request):
+    return request.app.state.history.cache.stats()
+
+
+@app.delete("/api/market/cache")
+async def cache_clear(request: Request):
+    request.app.state.history.clear()
+    return request.app.state.history.cache.stats()
