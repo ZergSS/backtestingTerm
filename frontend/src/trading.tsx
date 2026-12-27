@@ -1,4 +1,5 @@
 import {useEffect,useRef,useState, type RefObject} from 'react';
+import {createPortal} from 'react-dom';
 import {type ISeriesApi,type IPriceLine,LineStyle} from 'lightweight-charts';
 
 type ProtectionMode='price'|'price_pct'|'margin_pct'|'pnl';
@@ -18,8 +19,10 @@ type Order={id:string;status:string;reason:string;request:{side:string;kind:stri
 type Trade={order_id:string;side:string;entry:string;exit:string;quantity:string;net_pnl:string;reason:string;closed_at:string};
 type Account={cash:string;equity:string;available:string;reserved:string;mark:string|null;realized_pnl:string;unrealized_pnl:string;positions:Position[];pending_orders:Order[];orders:Order[];trades:Trade[];trade_count:number};
 const fmt=(n:string|number|null|undefined,digits=4)=>n==null?'—':Number(n).toLocaleString('ru-RU',{maximumFractionDigits:digits});
-type Props={session:string;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
-export function Trading({session,prices,playing,current,onActive}:Props){
+type Props={session:string;host:RefObject<HTMLDivElement|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
+export function Trading({session,host,bottom,prices,playing,current,onActive}:Props){
+  const [portal,setPortal]=useState<HTMLDivElement|null>(null);
+  useEffect(()=>{setPortal(bottom.current);},[bottom]);
   const [account,setAccount]=useState<Account|null>(null);
   const [balance,setBalance]=useState('1000');
   const [fee,setFee]=useState('0.055');
@@ -83,12 +86,88 @@ export function Trading({session,prices,playing,current,onActive}:Props){
     for(const o of account?.pending_orders??[])add(o.request.price,o.request.side.toUpperCase()+' '+o.request.kind,'#a78bfa');
     return()=>{for(const line of lines.current)series.removePriceLine(line);lines.current=[];};
   },[account,prices]);
+  type Handle={id:string;kind:'entry'|'sl'|'tp'|'order';price:number;position?:Position;label:string;color:string};
+  const handles:Handle[]=[];
+  for(const p of account?.positions??[]){
+    handles.push({id:p.order_id,kind:'entry',price:Number(p.entry),position:p,label:p.side.toUpperCase(),color:'#90caf9'});
+    if(p.stop_loss)handles.push({id:p.order_id,kind:'sl',price:Number(p.stop_loss),position:p,label:'SL',color:'#ef5350'});
+    if(p.take_profit)handles.push({id:p.order_id,kind:'tp',price:Number(p.take_profit),position:p,label:'TP',color:'#26a69a'});
+  }
+  for(const o of account?.pending_orders??[])if(o.request.price)handles.push({id:o.id,kind:'order',price:Number(o.request.price),label:o.request.side.toUpperCase()+' '+o.request.kind,color:'#a78bfa'});
+  const [dragged,setDragged]=useState<{key:string;price:number}|null>(null);
+  const dragRef=useRef<{key:string;price:number;pointer:number}|null>(null);
+  const [coords,setCoords]=useState<Record<string,number>>({});
+  const [menu,setMenu]=useState<{x:number;y:number;price:number}|null>(null);
+  const handleKey=(h:Handle)=>h.id+'|'+h.kind;
+  const handleRef=useRef(handles);handleRef.current=handles;
+  useEffect(()=>{
+    let frame=0,previous='';
+    function update(){
+      const next:Record<string,number>={};
+      const h=host.current?.clientHeight??0;
+      for(const item of handleRef.current){
+        const key=handleKey(item),value=dragRef.current?.key===key?dragRef.current.price:item.price;
+        const y=prices.current?.priceToCoordinate(value);
+        if(y!=null&&y>=10&&y<h-28)next[key]=y;
+      }
+      const signature=JSON.stringify(next);
+      if(signature!==previous){previous=signature;setCoords(next);}
+      frame=requestAnimationFrame(update);
+    }
+    frame=requestAnimationFrame(update);return()=>cancelAnimationFrame(frame);
+  },[host,prices]);
+  useEffect(()=>{
+    const node=host.current;if(!node||!account)return;
+    function context(e:MouseEvent){
+      if(playing||pending.current)return;
+      const rect=node!.getBoundingClientRect();
+      const p=prices.current?.coordinateToPrice(e.clientY-rect.top);
+      if(p==null||p<=0)return;
+      e.preventDefault();setMenu({x:Math.min(e.clientX-rect.left,Math.max(0,rect.width-220)),y:Math.min(e.clientY-rect.top,Math.max(0,rect.height-220)),price:p});
+    }
+    node.addEventListener('contextmenu',context);return()=>node.removeEventListener('contextmenu',context);
+  },[host,prices,!!account,playing]);
+  useEffect(()=>{if(playing)setMenu(null);},[playing]);
+  function changeProtection(p:Position,kind:'sl'|'tp',value:string|null){
+    return action('/positions/'+p.order_id,'PATCH',{stop_loss:kind==='sl'?value:p.stop_loss,take_profit:kind==='tp'?value:p.take_profit});
+  }
+  function finishHandle(h:Handle,cancel=false){
+    const d=dragRef.current;dragRef.current=null;setDragged(null);
+    if(cancel||!d||playing||d.key!==handleKey(h)||d.price===h.price)return;
+    const value=String(d.price);
+    if(h.kind==='order')void action('/orders/'+h.id,'PATCH',{price:value});
+    else if(h.position&&(h.kind==='sl'||h.kind==='tp'))void changeProtection(h.position,h.kind,value);
+  }
+  function handleText(h:Handle){
+    const p=h.position,value=dragged?.key===handleKey(h)?dragged.price:h.price;
+    if(!p||h.kind==='entry')return h.label+' '+fmt(value,10);
+    const change=(value-Number(p.entry))*(p.side==='long'?1:-1);
+    const pnl=change*Number(p.quantity);
+    return h.label+' '+fmt(value,10)+' | '+fmt(change/Number(p.entry)*100,2)+'% | '+fmt(pnl/Number(p.margin)*100,2)+'% M | '+fmt(pnl,4)+' USDT';
+  }
+  const chartControls=account&&host.current?createPortal(<div className="paper-chart-controls">
+    {handles.map(h=>{
+      const key=handleKey(h),y=coords[key];if(y===undefined)return null;
+      return <div key={key} className="paper-chart-tag" style={{top:y,borderColor:h.color,color:h.color}}>
+        <button type="button" className="paper-tag-grip" disabled={playing||busy||h.kind==='entry'} title={h.kind==='entry'?'Цена входа':'Перетащите для изменения цены (Replay на паузе)'}
+          onPointerDown={e=>{if(e.button!==0||playing||busy||h.kind==='entry')return;e.preventDefault();e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId);dragRef.current={key,price:h.price,pointer:e.pointerId};setDragged({key,price:h.price});}}
+          onPointerMove={e=>{const d=dragRef.current,rect=host.current?.getBoundingClientRect();if(!d||d.pointer!==e.pointerId||!rect)return;const value=prices.current?.coordinateToPrice(e.clientY-rect.top);if(value!=null&&value>0&&Number.isFinite(value)){d.price=value;setDragged({key,price:value});}}}
+          onPointerUp={()=>finishHandle(h)} onPointerCancel={()=>finishHandle(h,true)} onLostPointerCapture={()=>finishHandle(h,true)}>{handleText(h)}</button>
+        {h.kind==='entry'&&h.position&&<><button disabled={playing||busy} title="SL по цене входа (без расходов)" onClick={()=>void changeProtection(h.position!,'sl',h.position!.entry)}>BE</button><button disabled={busy||h.position.close_pending} title="Закрыть позицию" onClick={()=>{if(window.confirm('Закрыть позицию на следующей базовой свече?'))void action('/close','POST',{position_id:h.id,fraction:1});}}>×</button></>}
+        {h.kind!=='entry'&&<button disabled={busy||playing} title="Удалить" onClick={()=>{if(h.kind==='order')void action('/orders/'+h.id,'DELETE');else if(h.position)void changeProtection(h.position,h.kind,null);}}>×</button>}
+      </div>;
+    })}
+    {menu&&<div className="paper-context" style={{left:menu.x,top:menu.y}}><strong>{fmt(menu.price,10)} USDT</strong><button className="secondary" onClick={()=>setMenu(null)}>Закрыть меню</button>
+      {(['long','short'] as const).map(s=><button key={s} onClick={()=>{setSide(s);setKind((s==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'limit':'stop');setPrice(String(menu.price));setExpanded(true);setMenu(null);}}>Подготовить {s.toUpperCase()}</button>)}
+      {account.positions.map(p=><button key={p.order_id} className="secondary" onClick={()=>{const k=(p.side==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'sl':'tp';void changeProtection(p,k,String(menu.price));setMenu(null);}}>{p.side.toUpperCase()} {p.order_id.slice(0,4)} · {(p.side==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'SL':'TP'}</button>)}
+    </div>}
+  </div>,host.current):null;
   const notional=Number(margin)*Number(leverage);
   const reference=Number(kind==='market'?account?.mark:price);
   const qty=reference>0?notional/reference:0;
   const slPreview=previewLevel(sl,slMode,reference,Number(leverage),qty,side,false);
   const tpPreview=previewLevel(tp,tpMode,reference,Number(leverage),qty,side,true);
-  return <section className="paper-panel">
+  return <><section className="paper-panel">
     <div className="paper-heading"><h2>Торговый симулятор</h2><button className="secondary" onClick={()=>setExpanded(!expanded)}>{expanded?'−':'+'}</button></div>
     {expanded&&<>
       {!account?<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/account','POST',{balance,fee_rate:String(Number(fee)/100),maintenance_rate:String(Number(maintenance)/100),slippage_bps:slippage,funding_rate:String(Number(funding)/100),quantity_step:qtyStep,min_quantity:minQty,min_notional:minNotional});}}>
@@ -118,13 +197,13 @@ export function Trading({session,prices,playing,current,onActive}:Props){
           <small>Проценты и PnL до комиссий, funding и проскальзывания. Итоговые уровни — от фактического входа.</small>
           <button disabled={busy||notional<=0}>Выставить ордер</button>
         </form>
-        <div className="paper-tabs">{[['positions','Позиции'],['orders','Ордера'],['trades','Сделки']].map(([id,label])=><button key={id} className={tab===id?'active':'secondary'} onClick={()=>setTab(id)}>{label}</button>)}</div>
-        {tab==='positions'&&<><label>Доля закрытия<select value={fraction} onChange={e=>setFraction(e.target.value)}><option value="1">100%</option><option value=".5">50%</option><option value=".25">25%</option></select></label>{account.positions.map(p=><article key={p.order_id} className="paper-item"><strong>{p.side.toUpperCase()} · {p.leverage}×</strong><span>Вход {fmt(p.entry,10)} · Кол-во {fmt(p.quantity,8)}</span><span>Маржа {fmt(p.margin)} · PnL {fmt(p.unrealized_pnl)}</span><span>SL {fmt(p.stop_loss,10)} · TP {fmt(p.take_profit,10)}</span><span>Ликвидация ≈ {fmt(p.liquidation_price,10)}</span><button className="secondary" disabled={busy||p.close_pending} onClick={()=>void action('/close','POST',{position_id:p.order_id,fraction})}>{p.close_pending?'Закрытие ожидается':'Закрыть'}</button><button className="secondary" disabled={busy||playing} onClick={()=>{setEditing(p.order_id);setEditSL(p.stop_loss??'');setEditTP(p.take_profit??'');setEditSLMode('price');setEditTPMode('price');}}>Изменить SL/TP</button>{editing===p.order_id&&<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/positions/'+p.order_id,'PATCH',{stop_loss:editSL||null,take_profit:editTP||null,sl_mode:editSLMode,tp_mode:editTPMode});setEditing(null);}}><ProtectionInput label="SL" value={editSL} mode={editSLMode} onValue={setEditSL} onMode={setEditSLMode}/><ProtectionInput label="TP" value={editTP} mode={editTPMode} onValue={setEditTP} onMode={setEditTPMode}/><small>От цены входа позиции, до расходов.</small><button>Применить</button></form>}</article>)}{!account.positions.length&&<small>Нет открытых позиций</small>}</>}
-        {tab==='orders'&&<>{account.orders.slice().reverse().map(o=><article className="paper-item" key={o.id}><strong>{o.request.side.toUpperCase()} {o.request.kind}</strong><span>{o.status} · {fmt(o.request.price,10)} · {fmt(o.request.margin)} USDT</span>{o.reason&&<small>{o.reason}</small>}{o.status==='pending'&&<button className="secondary" disabled={busy} onClick={()=>void action('/orders/'+o.id,'DELETE')}>Отменить</button>}</article>)}</>}
-        {tab==='trades'&&<><small>Сделок: {account.trade_count} · последние 100</small>{account.trades.slice().reverse().map((t,i)=><article className="paper-item" key={t.order_id+i}><strong>{t.side.toUpperCase()} · {fmt(t.net_pnl)} USDT</strong><span>{fmt(t.entry,10)} → {fmt(t.exit,10)}</span><span>{t.reason} · {t.closed_at}</span></article>)}</>}
         <button className="secondary" disabled={busy} onClick={()=>{if(window.confirm('Удалить виртуальный счёт и историю сделок?'))void action('/account','DELETE',undefined,true);}}>Сбросить счёт</button>
       </>}
       {error&&<small role="alert">{error}</small>}
     </>}
-  </section>;
+  </section>{chartControls}{account&&portal&&createPortal(<div className="paper-bottom-content">        <div className="paper-tabs">{[['positions','Позиции'],['orders','Ордера'],['trades','Сделки']].map(([id,label])=><button key={id} className={tab===id?'active':'secondary'} onClick={()=>setTab(id)}>{label}</button>)}</div>
+        {tab==='positions'&&<><label>Доля закрытия<select value={fraction} onChange={e=>setFraction(e.target.value)}><option value="1">100%</option><option value=".5">50%</option><option value=".25">25%</option></select></label>{account.positions.map(p=><article key={p.order_id} className="paper-item"><strong>{p.side.toUpperCase()} · {p.leverage}×</strong><span>Вход {fmt(p.entry,10)} · Кол-во {fmt(p.quantity,8)}</span><span>Маржа {fmt(p.margin)} · PnL {fmt(p.unrealized_pnl)}</span><span>SL {fmt(p.stop_loss,10)} · TP {fmt(p.take_profit,10)}</span><span>Ликвидация ≈ {fmt(p.liquidation_price,10)}</span><button className="secondary" disabled={busy||p.close_pending} onClick={()=>void action('/close','POST',{position_id:p.order_id,fraction})}>{p.close_pending?'Закрытие ожидается':'Закрыть'}</button><button className="secondary" disabled={busy||playing} onClick={()=>{setEditing(p.order_id);setEditSL(p.stop_loss??'');setEditTP(p.take_profit??'');setEditSLMode('price');setEditTPMode('price');}}>Изменить SL/TP</button>{editing===p.order_id&&<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/positions/'+p.order_id,'PATCH',{stop_loss:editSL||null,take_profit:editTP||null,sl_mode:editSLMode,tp_mode:editTPMode});setEditing(null);}}><ProtectionInput label="SL" value={editSL} mode={editSLMode} onValue={setEditSL} onMode={setEditSLMode}/><ProtectionInput label="TP" value={editTP} mode={editTPMode} onValue={setEditTP} onMode={setEditTPMode}/><small>От цены входа позиции, до расходов.</small><button>Применить</button></form>}</article>)}{!account.positions.length&&<small>Нет открытых позиций</small>}</>}
+        {tab==='orders'&&<>{account.orders.slice().reverse().map(o=><article className="paper-item" key={o.id}><strong>{o.request.side.toUpperCase()} {o.request.kind}</strong><span>{o.status} · {fmt(o.request.price,10)} · {fmt(o.request.margin)} USDT</span>{o.reason&&<small>{o.reason}</small>}{o.status==='pending'&&<button className="secondary" disabled={busy} onClick={()=>void action('/orders/'+o.id,'DELETE')}>Отменить</button>}</article>)}</>}
+        {tab==='trades'&&<><small>Сделок: {account.trade_count} · последние 100</small>{account.trades.slice().reverse().map((t,i)=><article className="paper-item" key={t.order_id+i}><strong>{t.side.toUpperCase()} · {fmt(t.net_pnl)} USDT</strong><span>{fmt(t.entry,10)} → {fmt(t.exit,10)}</span><span>{t.reason} · {t.closed_at}</span></article>)}</>}
+</div>,portal)}</>;
 }
