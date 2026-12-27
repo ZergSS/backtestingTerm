@@ -168,3 +168,20 @@ def test_cross_gap_deficit_is_recorded():
     assert account.cash == 0
     assert account.trades[-1]["bankruptcy_adjustment"] == D("500")
     assert account.snapshot()["realized_pnl"] == -account.config.balance
+
+
+@pytest.mark.parametrize("kind", ["market", "limit", "stop"])
+def test_small_decimal_price_order(kind):
+    account=TradingEngine(AccountConfig(price_step=D("0.00001"), fee_rate=D(0)),
+                          START,D("0.05841"))
+    order=account.submit(OrderRequest(side="short", kind=kind, margin=D(5),
+        leverage=15, price=None if kind=="market" else D("0.05812"),
+        stop_loss=D(2),take_profit=D(3),sl_mode="price_pct",tp_mode="price_pct"),START)
+    assert order.status=="pending"
+
+
+def test_reject_fractional_tick_with_price_details():
+    account=TradingEngine(AccountConfig(price_step=D("0.00001")),START,D("0.05841"))
+    with pytest.raises(ValueError,match="tick size"):
+        account.submit(OrderRequest(side="short",kind="stop",margin=D(5),
+                                    price=D("0.058120000001")),START)
