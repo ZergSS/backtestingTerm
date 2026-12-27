@@ -141,7 +141,7 @@ class ReplayEngine:
         state = self.snapshot()
         self.trade_cursor = bisect_right(self._closes, state.clock.current)
         mark = Decimal(str(self._minutes[self.trade_cursor - 1].close)) if self.trade_cursor else None
-        model = {'spot': SpotEngine, 'inverse': InverseEngine}.get(getattr(getattr(self,'stream_spec',None),'market',None), TradingEngine)
+        model = {'spot': SpotEngine, 'shares': SpotEngine, 'inverse': InverseEngine}.get(getattr(getattr(self,'stream_spec',None),'market',None), TradingEngine)
         self.trading = model(config, state.clock.current, mark)
         return self.trading.snapshot()
 
