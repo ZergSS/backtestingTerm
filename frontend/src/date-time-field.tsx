@@ -33,6 +33,13 @@ export function DateTimeField({value,onChange,max,required,autoFocus}:Props){
     return()=>{document.removeEventListener('pointerdown',outside,true);document.removeEventListener('keydown',escape,true);};
   },[open]);
   const year=month.getFullYear(),m=month.getMonth();
+  const maxYear=max?Number(max.slice(0,4)):Math.max(new Date().getFullYear()+10,year);
+  const minYear=Math.min(1990,year);
+  const maxMonth=max&&year===maxYear?Number(max.slice(5,7))-1:11;
+  function chooseYear(next:number){
+    const limit=max&&next===maxYear?Number(max.slice(5,7))-1:11;
+    setMonth(new Date(next,Math.min(m,limit),1));
+  }
   const offset=(new Date(year,m,1).getDay()+6)%7;
   const count=new Date(year,m+1,0).getDate();
   const selected=value.slice(0,10);
@@ -52,8 +59,13 @@ export function DateTimeField({value,onChange,max,required,autoFocus}:Props){
     {open&&<span className="date-picker" role="dialog" aria-label="Выбор даты">
       <span className="date-picker-header">
         <button type="button" className="secondary" aria-label="Предыдущий месяц" onClick={()=>setMonth(new Date(year,m-1,1))}>‹</button>
-        <strong>{month.toLocaleDateString('ru-RU',{month:'long',year:'numeric'})}</strong>
-        <button type="button" className="secondary" aria-label="Следующий месяц" onClick={()=>setMonth(new Date(year,m+1,1))}>›</button>
+        <select aria-label="Месяц" value={m} onChange={e=>setMonth(new Date(year,Number(e.target.value),1))}>
+          {Array.from({length:12},(_,i)=><option key={i} value={i} disabled={i>maxMonth}>{new Date(2024,i,1).toLocaleDateString('ru-RU',{month:'long'})}</option>)}
+        </select>
+        <select aria-label="Год" value={year} onChange={e=>chooseYear(Number(e.target.value))}>
+          {Array.from({length:maxYear-minYear+1},(_,i)=>maxYear-i).map(y=><option key={y} value={y}>{y}</option>)}
+        </select>
+        <button type="button" className="secondary" aria-label="Следующий месяц" disabled={!!max&&year===maxYear&&m>=maxMonth} onClick={()=>setMonth(new Date(year,m+1,1))}>›</button>
       </span>
       <span className="date-picker-grid">
         {['Пн','Вт','Ср','Чт','Пт','Сб','Вс'].map(d=><span key={d}>{d}</span>)}
