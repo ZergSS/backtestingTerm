@@ -16,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import Settings
-from app.trading import AccountConfig, OrderRequest
+from app.trading import AccountConfig, OrderRequest, ProtectionLevels
 from pydantic import BaseModel, Field
 from decimal import Decimal
 from app.cache.candles import CandleCache
@@ -396,11 +396,6 @@ class ClosePosition(BaseModel):
     fraction: Decimal = Field(default=Decimal(1), gt=0, le=1)
 
 
-class ProtectionLevels(BaseModel):
-    stop_loss: Decimal | None = Field(default=None, gt=0)
-    take_profit: Decimal | None = Field(default=None, gt=0)
-
-
 @app.patch("/api/replay/{session_id}/trading/positions/{position_id}")
 async def update_protection(request: Request, session_id: str, position_id: str, body: ProtectionLevels):
     engine = trading_replay(request, session_id)
@@ -410,7 +405,7 @@ async def update_protection(request: Request, session_id: str, position_id: str,
         if state.clock.state == "playing":
             raise HTTPException(422, "Pause replay before editing protection")
         try:
-            account.update_levels(position_id, body.stop_loss, body.take_profit)
+            account.update_levels(position_id, body.stop_loss, body.take_profit, body.sl_mode, body.tp_mode)
             return account.snapshot()
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
