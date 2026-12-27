@@ -87,9 +87,13 @@ function App() {
   const prices = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volumes = useRef<ISeriesApi<'Histogram'> | null>(null);
   const pending = useRef<AbortController | null>(null);
-  const history = useRef<{from:number; cursor:number; span:number; exchange:string; market:string; symbol:string; timeframe:string; tick?:number|null} | null>(null);
+  const history = useRef<{from:number; cursor:number; end:number; span:number; exchange:string; market:string; symbol:string; timeframe:string; tick?:number|null} | null>(null);
   const earlier = useRef<()=>void>(()=>{});
   const [hasEarlier,setHasEarlier] = useState(false);
+  const [elapsed,setElapsed] = useState(0);
+  const [coverage,setCoverage] = useState(0);
+  const prefetch = useRef<{key:string; controller:AbortController; promise:Promise<Candle[]>} | null>(null);
+  const autoPaused = useRef(false);
   const [options, setOptions] = useState<Options>();
   const [exchange, setExchange] = useState(savedExchange);
   const [market, setMarket] = useState(savedMarket);
@@ -163,9 +167,9 @@ function App() {
       setHover(typeof param.time === 'number' ? rowsByTime.current.get(param.time) ?? latest.current : latest.current);
     });
     instance.timeScale().subscribeVisibleLogicalRangeChange(range=>{
-      if (range && range.from < 100 && rowsByTime.current.size > 0) earlier.current();
+      if (range && range.from < 100 && rowsByTime.current.size > 0 && !autoPaused.current) earlier.current();
     });
-    return () => {pending.current?.abort();instance.remove();chart.current=null;prices.current=null;volumes.current=null;};
+    return () => {pending.current?.abort();prefetch.current?.controller.abort();instance.remove();chart.current=null;prices.current=null;volumes.current=null;};
   }, []);
 
   useEffect(()=>{
@@ -178,7 +182,41 @@ function App() {
     volumes.current?.applyOptions({visible:showVolume});
   },[zone,exchange,showGrid,showVolume,logScale]);
 
+  useEffect(()=>{
+    if (!busy) return;
+    const began=performance.now();
+    setElapsed(0);
+    const timer=window.setInterval(()=>setElapsed(Math.floor((performance.now()-began)/1000)),250);
+    return ()=>window.clearInterval(timer);
+  },[busy]);
+
+  function stopPrefetch() {
+    prefetch.current?.controller.abort();
+    prefetch.current=null;
+  }
+  function pageRange(session: NonNullable<typeof history.current>) {
+    const finish=session.cursor;
+    const offset=session.exchange==='moex'?10800000:0;
+    const boundary=new Date(finish-session.span+offset);
+    boundary.setUTCHours(0,0,0,0);
+    if(session.timeframe==='1M') boundary.setUTCDate(1);
+    else if(session.timeframe==='1w') boundary.setUTCDate(boundary.getUTCDate()-(boundary.getUTCDay()+6)%7);
+    const begin=Math.max(session.from,+boundary-offset);
+    const params=new URLSearchParams({market:session.market,symbol:session.symbol,timeframe:session.timeframe,start:new Date(begin).toISOString(),end:new Date(finish).toISOString()});
+    return {begin,url:'/api/market/'+session.exchange+'/candles?'+params};
+  }
+  function prepareNext(session: NonNullable<typeof history.current>) {
+    stopPrefetch();
+    if (history.current!==session || session.cursor<=session.from || autoPaused.current) return;
+    const {url}=pageRange(session);
+    const controller=new AbortController();
+    const promise=get<Candle[]>(url,controller.signal);
+    // Speculative failure must not become an unhandled rejection.
+    void promise.catch(()=>{});
+    prefetch.current={key:url,controller,promise};
+  }
   function clearChart() {
+    stopPrefetch();autoPaused.current=false;setCoverage(0);
     pending.current?.abort();
     pending.current = null;
     history.current = null;setHasEarlier(false);
@@ -192,19 +230,30 @@ function App() {
     if (!session || pending.current || session.cursor <= session.from) return;
     const controller = new AbortController();
     pending.current = controller;
+    autoPaused.current=false;
+    const initialCursor=session.cursor;
     setBusy(true);setStatus(initial?'Загрузка первой порции…':'Подгрузка более ранних свечей…');
     try {
       // Bound empty-window scans so a long suspension does not monopolize the API.
       for (let attempt=0;attempt<4 && session.cursor>session.from;attempt++) {
-        const finish=session.cursor;
-        const offset=session.exchange==='moex'?10800000:0;
-        const boundary=new Date(finish-session.span+offset);
-        boundary.setUTCHours(0,0,0,0);
-        if(session.timeframe==='1M') boundary.setUTCDate(1);
-        else if(session.timeframe==='1w') boundary.setUTCDate(boundary.getUTCDate()-(boundary.getUTCDay()+6)%7);
-        const begin=Math.max(session.from,+boundary-offset);
-        const params=new URLSearchParams({market:session.market,symbol:session.symbol,timeframe:session.timeframe,start:new Date(begin).toISOString(),end:new Date(finish).toISOString()});
-        const rows=await get<Candle[]>('/api/market/'+session.exchange+'/candles?'+params,controller.signal);
+        const {begin,url}=pageRange(session);
+        let rows: Candle[];
+        const prepared=prefetch.current;
+        if(prepared?.key===url){
+          const abort=()=>prepared.controller.abort();
+          controller.signal.addEventListener('abort',abort,{once:true});
+          try { rows=await prepared.promise; }
+          catch(error) {
+            if(controller.signal.aborted) throw error;
+            rows=await get<Candle[]>(url,controller.signal);
+          } finally {
+            controller.signal.removeEventListener('abort',abort);
+            if(prefetch.current===prepared) prefetch.current=null;
+          }
+        } else {
+          stopPrefetch();
+          rows=await get<Candle[]>(url,controller.signal);
+        }
         if (controller.signal.aborted || history.current!==session) return;
         const oldRange=chart.current?.timeScale().getVisibleLogicalRange();
         const oldSize=rowsByTime.current.size;
@@ -218,6 +267,7 @@ function App() {
         latest.current=merged[merged.length-1]?.[1]??null;
         setHover(latest.current);setCount(merged.length);
         session.cursor=begin;
+        setCoverage(Math.min(100,Math.round((session.end-begin)/(session.end-session.from)*100)));
         setHasEarlier(begin>session.from);
         if (oldSize===0 && merged.length) chart.current?.timeScale().fitContent();
         else if (oldRange && merged.length>oldSize) {
@@ -227,6 +277,7 @@ function App() {
         if (rows.length) break;
       }
       setLoaded(session.exchange.toUpperCase()+' · '+session.market+' · '+session.symbol+' · '+session.timeframe);
+      if(session.cursor<initialCursor) prepareNext(session);
       setStatus(session.cursor<=session.from?'Достигнуто начало периода.':rowsByTime.current.size?'История загружена частично. Прокрутите влево для подгрузки.':'В проверенных интервалах нет свечей. Нажмите «Ранее».');
     } catch(error) {
       if (!controller.signal.aborted) setStatus('Ошибка загрузки: '+errorText(error)+' — можно повторить.');
@@ -248,7 +299,7 @@ function App() {
     const cursor=Math.min(+to,Date.now());
     if(cursor<=+from){setStatus('Нет истории в будущем периоде.');return;}
     const span=Math.max(86400000,interval*60000*1000);
-    history.current={from:+from,cursor,span,exchange,market,symbol:symbol.trim().toUpperCase(),timeframe:selectedTimeframe,tick:instruments.find(x=>x.symbol===symbol.trim().toUpperCase())?.tick_size};
+    history.current={from:+from,cursor,end:cursor,span,exchange,market,symbol:symbol.trim().toUpperCase(),timeframe:selectedTimeframe,tick:instruments.find(x=>x.symbol===symbol.trim().toUpperCase())?.tick_size};
     setHasEarlier(true);
     chart.current?.priceScale('right').applyOptions({autoScale:true});
     await loadPage(true);
@@ -277,8 +328,13 @@ function App() {
       <label>Начало ({zoneLabel})<input type="datetime-local" value={start} onChange={e=>{clearChart();setStart(e.target.value);}}/></label>
       <label>Конец ({zoneLabel})<input type="datetime-local" value={end} onChange={e=>{clearChart();setEnd(e.target.value);}}/></label>
       <button disabled={busy} onClick={()=>void load()}>{busy?'Загрузка…':'Загрузить историю'}</button>
-      {busy && <button className="secondary" onClick={()=>{pending.current?.abort();pending.current=null;setBusy(false);setStatus('Загрузка отменена. Можно продолжить кнопкой «Ранее».');}}>Отмена</button>}
+      {busy && <button className="secondary" onClick={()=>{autoPaused.current=true;stopPrefetch();pending.current?.abort();pending.current=null;setBusy(false);setStatus('Загрузка отменена. Можно продолжить кнопкой «Ранее».');}}>Отмена</button>}
       <div className="catalog-status">{catalogStatus}</div>
+      {(busy || count>0) && <div className="catalog-status">
+        {busy && <div>Загрузка: {elapsed} сек.</div>}
+        <div>Проверено по времени: {coverage}% · Свечей: {count}</div>
+        <progress value={coverage} max={100} style={{width:'100%'}}/>
+      </div>}
       <h2 className="settings-heading">График</h2>
       <label className="check"><input type="checkbox" checked={showVolume} onChange={e=>setShowVolume(e.target.checked)}/>Объёмы</label>
       <label className="check"><input type="checkbox" checked={showGrid} onChange={e=>setShowGrid(e.target.checked)}/>Сетка</label>
