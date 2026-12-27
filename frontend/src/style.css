@@ -72,3 +72,17 @@ footer { flex: none; font-size: 10px; }
 .drawing-style { top:42px; left:8px; flex-wrap:wrap; max-width:90%; }
 .drawing-style input[type=color] { width:32px; padding:2px; }
 .drawing-list { right:85px; top:8px; }
+
+.ichimoku-overlay { position:absolute; top:0; left:0; pointer-events:none; z-index:2; display:block; }
+.drawing-workspace > .chart { overflow:hidden; }
+.frame-buttons { align-items:center; }
+.frame-buttons .indicators-button { margin-left:12px; }
+.indicator-legend { display:flex; flex-wrap:wrap; align-items:center; gap:4px; padding-left:8px; color:#b9c4d5; font-size:11px; }
+.indicator-legend small[role=alert] { color:#ef5350; }
+.indicator-dialog { width:min(440px,100%); max-height:90dvh; overflow-y:auto; }
+.indicator-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.indicator-style-row { display:flex; flex-direction:row; align-items:center; gap:8px; }
+.indicator-style-row label { display:flex; flex-direction:row; align-items:center; flex:1; }
+.indicator-style-row input[type=checkbox] { width:auto; min-height:0; accent-color:#26a69a; }
+.indicator-style-row input[type=color] { width:42px; padding:2px; }
+.indicator-style-row select { width:55px; }
