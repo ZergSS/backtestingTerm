@@ -7,6 +7,7 @@ import {
 import './style.css';
 import { Drawings } from './drawings';
 import { Indicators } from './indicators';
+import { Trading } from './trading';
 
 type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number};
 async function replayRequest<T>(url:string, signal:AbortSignal, body?:object):Promise<T>{
@@ -102,6 +103,7 @@ function App() {
   const polling=useRef(false);
   const replayBase30s=useRef(false);
   const replayCursor=useRef<{revision:number;last:string}|null>(null);
+  const [tradingActive,setTradingActive]=useState(false);
   const [replay,setReplay]=useState<ReplayState|null>(null);
   const [replayBusy,setReplayBusy]=useState(false);
   const [replaySpeed,setReplaySpeed]=useState(60);
@@ -358,6 +360,7 @@ function App() {
     const id=replayId.current;replayId.current=null;
     if(id)void fetch('/api/replay/'+id,{method:'DELETE'}).catch(()=>{});
     replayCursor.current=null;
+    setTradingActive(false);
     polling.current=false;setReplay(null);setReplayBusy(false);
   }
   function showReplay(state:ReplayState, reset=false, delta=false){
@@ -509,6 +512,7 @@ function App() {
       <label className="check"><input type="checkbox" checked={showGrid} onChange={e=>setShowGrid(e.target.checked)}/>Сетка</label>
       <label className="check"><input type="checkbox" checked={logScale} onChange={e=>setLogScale(e.target.checked)}/>Логарифмическая шкала</label>
       <button className="secondary" onClick={()=>chart.current?.priceScale('right').applyOptions({autoScale:true})}>Автомасштаб цены</button>
+      {replay&&replayId.current&&exchange==='bybit'&&market==='linear'&&symbol.trim().toUpperCase().endsWith('USDT')&&<Trading key={replayId.current} session={replayId.current} prices={prices} playing={replay.clock.state==='playing'} current={replay.clock.current} onActive={setTradingActive}/>}
     </aside>
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь загруженный участок</button>{hasEarlier && <button className="secondary" disabled={busy} onClick={()=>void loadPage()}>Ранее</button>}</div>
       <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}<Indicators host={host} chart={chart} prices={prices} rows={rowsByTime} version={indicatorVersion} scope={exchange+'|'+market+'|'+symbol+'|'+timeframe+'|'+(replay?'replay':'history')} fib={()=>setFibRequest(v=>v+1)}/></div>
@@ -520,11 +524,11 @@ function App() {
           <button className="secondary" disabled={replayBusy} onClick={openReplayDialog}>Выбрать дату</button>
           <button disabled={replayBusy||replay.clock.state==='playing'} onClick={()=>void replayCommand({action:'play'})}>▶</button>
           <button disabled={replayBusy||replay.clock.state!=='playing'} onClick={()=>void replayCommand({action:'pause'})}>Ⅱ</button>
-          <button disabled={replayBusy} onClick={()=>void replayCommand({action:'stop'})}>■</button>
+          <button disabled={replayBusy||tradingActive} title={tradingActive?"Сначала сбросьте торговый счёт":undefined} onClick={()=>void replayCommand({action:'stop'})}>■</button>
           <button disabled={replayBusy||replay.clock.state==='playing'} onClick={()=>void replayCommand({action:'step_bar'})}>Шаг {replay.timeframe}</button>
           <select aria-label="Скорость Replay" value={replaySpeed} disabled={replayBusy} onChange={e=>void replayCommand({action:'speed',speed:Number(e.target.value)})}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select>
           <span>{formatTime(Math.floor(Date.parse(replay.clock.current)/1000) as UTCTimestamp,zone,exchange)}</span>
-          <input aria-label="Перемотка в пределах загруженной истории" type="range" min={0} max={1000} value={Math.round(1000*(Date.parse(replay.clock.current)-Date.parse(replay.clock.start))/(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start)))} disabled={replayBusy||replay.clock.state==='playing'} onChange={e=>void replayCommand({action:'seek',position:new Date(Date.parse(replay.clock.start)+Number(e.target.value)/1000*(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start))).toISOString()})}/>
+          <input aria-label="Перемотка в пределах загруженной истории" type="range" min={0} max={1000} value={Math.round(1000*(Date.parse(replay.clock.current)-Date.parse(replay.clock.start))/(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start)))} disabled={replayBusy||tradingActive||replay.clock.state==='playing'} onChange={e=>void replayCommand({action:'seek',position:new Date(Date.parse(replay.clock.start)+Number(e.target.value)/1000*(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start))).toISOString()})}/>
           <label className="replay-follow" title="Пропуск интервалов от 5 минут без свечей в загруженной истории"><input type="checkbox" checked={replay.skip_gaps} disabled={replayBusy} onChange={e=>void replayCommand({action:'skip_gaps',enabled:e.target.checked})}/>Пропускать паузы</label>
           <label className="replay-follow"><input type="checkbox" checked={followReplay} onChange={e=>{setFollowReplay(e.target.checked);if(e.target.checked){chart.current?.priceScale('right').applyOptions({autoScale:true});chart.current?.timeScale().scrollToRealTime();}}}/>Следить</label>
           <button className="secondary" title="Выйти из симулятора" aria-label="Выйти из симулятора" onClick={()=>void load()}>✕</button>
