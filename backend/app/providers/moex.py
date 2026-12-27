@@ -70,7 +70,20 @@ class MoexProvider:
             except httpx.HTTPStatusError as exc:
                 raise ProviderError(f"MOEX HTTP {exc.response.status_code}: {exc.request.url.host}") from exc
             except httpx.RequestError as exc:
-                raise ProviderError(f"MOEX connection error ({type(exc).__name__}): {exc}") from exc
+                cause = exc
+                details = []
+                seen = set()
+                while cause is not None and id(cause) not in seen:
+                    seen.add(id(cause))
+                    detail = f"{type(cause).__name__}: {cause}"
+                    if detail not in details:
+                        details.append(detail)
+                    cause = cause.__cause__ or cause.__context__
+                raise ProviderError(
+                    f"MOEX connection error ({type(exc).__name__}), "
+                    f"block={block}, offset={len(output)}, host={exc.request.url.host}: "
+                    + " / ".join(details)
+                ) from exc
             except (ValueError, KeyError, TypeError) as exc:
                 raise ProviderError(f"MOEX invalid {block} response ({type(exc).__name__}): {exc}") from exc
         raise ProviderError("MOEX pagination limit exceeded")
