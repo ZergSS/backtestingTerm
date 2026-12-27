@@ -73,6 +73,7 @@ class TradingEngine:
         self.mark = mark
         self.positions: dict[str, Position] = {}
         self.orders: list[Order] = []
+        self.active_orders: dict[str, Order] = {}
         self.trades: list[dict] = []
         self.last_time = now
         self.close_requests: dict[str, tuple[datetime, Decimal]] = {}
@@ -82,13 +83,13 @@ class TradingEngine:
         return next(iter(self.positions.values()), None)
 
     def pending_orders(self):
-        return [o for o in self.orders if o.status == 'pending']
+        return list(self.active_orders.values())
 
     def reserved(self):
         return sum((o.request.margin * (1 + o.request.leverage * self.config.fee_rate) for o in self.pending_orders()), D(0))
 
     def pending(self):
-        return next((o for o in self.orders if o.status == "pending"), None)
+        return next(iter(self.active_orders.values()), None)
 
     def submit(self, request: OrderRequest, now: datetime):
         if len(self.positions) + len(self.pending_orders()) >= 100:
@@ -105,6 +106,7 @@ class TradingEngine:
             self._validate_levels(request.side, reference, request.stop_loss, request.take_profit)
         order = Order(uuid4().hex, request, now)
         self.orders.append(order)
+        self.active_orders[order.id] = order
         return order
 
     @staticmethod
@@ -121,20 +123,21 @@ class TradingEngine:
         if order is None:
             raise ValueError("Pending order not found")
         order.status = "cancelled"
+        self.active_orders.pop(order.id, None)
 
     def request_close(self, now, position_id=None, fraction=D(1)):
         p = self.positions.get(position_id) if position_id else self.position
         if p is None or not D(0) < fraction <= D(1):
             raise ValueError("Invalid position or close fraction")
+        if fraction < 1 and p.quantity * fraction < self.config.quantity_step:
+            raise ValueError('Close quantity below quantity step')
         self.close_requests[p.order_id] = (now, fraction)
 
     def update_levels(self, position_id, sl, tp):
         p = self.positions.get(position_id)
         if p is None:
             raise ValueError("Position not found")
-        self._validate_levels(p.side, p.entry, sl, tp)
-        if self.mark is not None:
-            self._validate_levels(p.side, self.mark, sl, tp)
+        self._validate_levels(p.side, self.mark if self.mark is not None else p.entry, sl, tp)
         p.stop_loss, p.take_profit = sl, tp
 
     def liquidation_price(self, p):
@@ -254,6 +257,7 @@ class TradingEngine:
             price = self._fill_price(order, op, hi, lo)
             if price is not None:
                 self._open(order, price, candle.close_time)
+                self.active_orders.pop(order.id, None)
                 p = self.positions.get(order.id)
                 if p:
                     self._protect(p, op, hi, lo, candle.close_time, same_bar=True)
