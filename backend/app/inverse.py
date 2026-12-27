@@ -3,7 +3,7 @@ from dataclasses import asdict
 from decimal import Decimal as D, ROUND_DOWN, ROUND_UP
 from uuid import uuid4
 
-from app.trading import TradingEngine, Order, OrderRequest, Position, ProtectionLevels
+from app.trading import TradingEngine, Order, OrderRequest, Position
 
 
 class InverseEngine(TradingEngine):
@@ -113,7 +113,8 @@ class InverseEngine(TradingEngine):
         if d<0 and denominator>=0:
             return D("Infinity")
         if d>0 and denominator<=0:
-            return D("Infinity")
+            # Unreachable in the supported zero-funding isolated model.
+            raise ValueError("Invalid inverse collateral")
         return max(D(0),p.quantity*(d+rate)/denominator)
 
     def breakeven(self,p):
@@ -163,7 +164,7 @@ class InverseEngine(TradingEngine):
             total+=pnl
             collateral+=max(D(0),p.margin+pnl)
             row["unrealized_pnl"]=pnl
-            if not row["liquidation_price"].is_finite():
+            if row["liquidation_price"] is not None and not row["liquidation_price"].is_finite():
                 row["liquidation_price"]=None
         state.update(unrealized_pnl=total,equity=self.cash+collateral,
                      equity_usd=(self.cash+collateral)*self.mark if self.mark else None,
