@@ -69,7 +69,7 @@ def test_unreachable_risk_budget():
 
 
 @pytest.mark.parametrize("settings",[
-    {"margin_mode":"cross"}, {"historical_risk":True},
+    {"historical_risk":True},
 ])
 def test_unsupported_account(settings):
     with pytest.raises(ValueError):
@@ -83,3 +83,13 @@ def test_price_and_quantity_rounding():
     assert result["quantity"]%D(".1")==0
     assert result["stop_loss"]%D(".5")==0
     assert result["take_profit"]%D(".5")==0
+
+
+def test_cross_preview_preserves_account():
+    a=account(margin_mode="cross")
+    before=a.snapshot()
+    result=preview(a,body(),NOW)
+    assert result["model"]=="cross"
+    assert result["liquidation_price"] is None
+    assert result["loss"]>0
+    assert a.snapshot()==before
