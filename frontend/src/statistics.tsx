@@ -46,6 +46,18 @@ function Curve({points,drawdown=false,currency}:{points:Point[];drawdown?:boolea
 export function TradingStatistics({session,current,currency,spot}:{session:string;current:string;currency:string;spot:boolean}){
   const [data,setData]=useState<Report|null>(null),[error,setError]=useState(''),[loading,setLoading]=useState(false),[revision,setRevision]=useState(0);
   const [view,setView]=useState('overview');
+  const [exporting,setExporting]=useState<string|null>(null);
+  async function download(kind:string){
+    setExporting(kind);setError('');
+    try{
+      const response=await fetch('/api/replay/'+session+'/trading/export/'+kind);
+      if(!response.ok)throw Error('Экспорт: HTTP '+response.status);
+      const url=URL.createObjectURL(await response.blob());
+      const a=document.createElement('a');a.href=url;a.download=kind+'.csv';
+      document.body.appendChild(a);a.click();a.remove();
+      window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }catch(e){setError(String(e));}finally{setExporting(null);}
+  }
   useEffect(()=>{
     const controller=new AbortController();
     setLoading(true);setError('');
@@ -57,8 +69,9 @@ export function TradingStatistics({session,current,currency,spot}:{session:strin
   },[session,revision]);
   return <section className="stats-panel">
     <div className="stats-toolbar"><strong>Результаты Replay · {currency}</strong><button className="secondary" disabled={loading} onClick={()=>setRevision(v=>v+1)}>Обновить</button><small>{loading?'Загрузка…':'Снимок статистики по запросу'}</small><small>Replay: {current}</small></div>
-    <div className="paper-tabs">{[['overview','Обзор'],['metrics','Показатели'],['risk','Риски']].map(([id,label])=><button key={id} className={view===id?'active':'secondary'} onClick={()=>setView(id)}>{label}</button>)}</div>
+    <div className="paper-tabs">{[['overview','Обзор'],['metrics','Показатели'],['risk','Риски'],['export','Экспорт CSV']].map(([id,label])=><button key={id} className={view===id?'active':'secondary'} onClick={()=>setView(id)}>{label}</button>)}</div>
     {error&&<p role="alert">{error}</p>}
+    {view==='export'&&<section className="stats-chart"><h3>Выгрузка полного отчёта</h3><p>Каждый файл содержит актуальный снимок Replay на момент запроса, включая инструмент, валюту и виртуальное время. История капитала выгружается без прореживания.</p><div className="stats-toolbar">{[['trades','Журнал сделок'],['equity','История капитала'],['statistics','Сводные показатели']].map(([kind,label])=><button key={kind} className="secondary" disabled={exporting!==null} onClick={()=>void download(kind)}>{exporting===kind?'Выгрузка…':label+' · CSV'}</button>)}</div><p className="stats-note">UTF-8 BOM, разделитель — запятая, десятичный знак — точка. В Excel при необходимости используйте импорт CSV.</p></section>}
     {data&&<>
       {view==='overview'&&<><div className="stats-kpis">{[['Чистая прибыль',data.overall.net_profit,currency],['Капитал',data.final_equity,currency],['Доходность',data.return_pct,'%'],['Max Drawdown',data.max_drawdown_pct,'%'],['Win Rate',data.overall.win_rate,'%'],['Profit Factor',data.overall.profit_factor,'']].map(([label,v,unit])=><article key={String(label)}><small>{label}</small><strong>{format(v)} {unit}</strong></article>)}</div><Curve points={data.curve} currency={currency}/><Curve points={data.curve} currency={currency} drawdown/></>}
       {view==='metrics'&&<div className="stats-table-wrap"><table className="stats-table"><thead><tr><th>Показатель</th><th>Все</th><th>{spot?'BUY':'LONG'}</th>{!spot&&<th>SHORT</th>}</tr></thead><tbody>{groups.map(([group,rows])=>rows.map(([key,label],i)=><tr key={key} className={i===0?'stats-group-start':''}><th>{i===0&&<small>{group} · </small>}{label}</th><td>{format(data.overall[key],8)}</td><td>{format(data.long[key],8)}</td>{!spot&&<td>{format(data.short[key],8)}</td>}</tr>))}</tbody></table></div>}
