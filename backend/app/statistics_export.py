@@ -1,0 +1,56 @@
+"""CSV exports of immutable replay snapshots, independent of HTTP."""
+import csv
+from io import StringIO
+from datetime import datetime
+from decimal import Decimal
+
+from app.statistics import report, equity_statistics
+
+TRADE_FIELDS = ("order_id", "side", "opened_at", "closed_at", "entry", "exit",
+                "quantity", "margin", "leverage", "entry_liquidity", "entry_fee",
+                "exit_fee", "funding_paid", "gross_pnl", "net_pnl",
+                "bankruptcy_adjustment", "mae", "mfe", "reason")
+EQUITY_FIELDS = ("time", "equity", "balance", "drawdown", "drawdown_pct")
+METADATA_FIELDS = ("exchange", "market", "symbol", "currency", "as_of")
+
+
+def cell(value):
+    if value is None:
+        return ""
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, datetime):
+        return value.isoformat()
+    # Protect spreadsheet readers from formula injection in text fields.
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r", "\n")):
+        return "'" + value
+    return value
+
+
+def csv_rows(fields, rows, metadata):
+    """UTF-8 BOM, RFC-style CSV quoting, dot decimal separator."""
+    stream = StringIO()
+    columns = (*METADATA_FIELDS, *fields)
+    writer = csv.DictWriter(stream, fieldnames=columns, lineterminator="\r\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({k: cell(row.get(k, metadata.get(k))) for k in columns})
+    return stream.getvalue().encode("utf-8-sig")
+
+
+def export_csv(kind, trades, points, initial_balance, metadata, annual_periods=365, timezone="UTC"):
+    if kind == "trades":
+        return csv_rows(("execution_number", *TRADE_FIELDS),
+                        ({"execution_number": i, **trade} for i, trade in enumerate(trades, 1)), metadata)
+    if kind == "equity":
+        return csv_rows(EQUITY_FIELDS, equity_statistics(points)["curve"], metadata)
+    if kind == "statistics":
+        result = report(trades, points, initial_balance, annual_periods, timezone)
+        rows = []
+        for scope in ("overall", "long", "short"):
+            rows.extend({"scope": scope, "metric": k, "value": v} for k, v in result[scope].items())
+        rows.extend({"scope": "account", "metric": k, "value": v}
+                    for k, v in result.items() if k not in ("overall", "long", "short", "curve"))
+        rows.append({"scope": "account", "metric": "sample_count", "value": len(points)})
+        return csv_rows(("scope", "metric", "value"), rows, metadata)
+    raise ValueError("Unsupported export kind")
