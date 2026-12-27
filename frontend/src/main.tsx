@@ -5,6 +5,7 @@ import {
   type IChartApi, type ISeriesApi, type UTCTimestamp, type Time, TickMarkType, PriceScaleMode,
 } from 'lightweight-charts';
 import './style.css';
+import { Drawings } from './drawings';
 
 type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number};
 async function replayRequest<T>(url:string, signal:AbortSignal, body?:object):Promise<T>{
@@ -510,7 +511,7 @@ function App() {
       <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}</div>
       <div className="ohlcv">{hover ? <><span>{formatTime(Math.floor(Date.parse(hover.open_time)/1000) as UTCTimestamp,zone,exchange)}</span>{(["open","high","low","close"] as const).map((key,i)=><span key={key}>{["O","H","L","C"][i]} <b>{hover[key].toFixed(precision.current)}</b></span>)}<span>V <b>{hover.volume.toLocaleString("ru-RU",{maximumFractionDigits:8})}</b></span></> : "OHLCV —"}</div>
       {picking&&<div className="pick-banner">Выберите свечу на графике <button className="secondary" onClick={()=>{cancelPick();setStatus("Выбор свечи отменён.");}}>Отмена</button></div>}
-      <div className={"chart"+(picking?" picking":"")} ref={host}/>
+      <div className="drawing-workspace"><Drawings chart={chart} prices={prices} instrument={exchange+"|"+market+"|"+symbol.trim().toUpperCase()} mode={replay?"replay":"history"} picking={picking||replayBusy} count={count}/><div className={"chart"+(picking?" picking":"")} ref={host}/></div>
       {(replay||replayBusy)&&<div className="replay-controls">
         {!replay ? <span>Подготовка Replay…</span> : <>
           <button className="secondary" disabled={replayBusy} onClick={openReplayDialog}>Выбрать дату</button>
