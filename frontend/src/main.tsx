@@ -10,6 +10,7 @@ import { Indicators } from './indicators';
 import { Trading } from './trading';
 import { RiskPreview } from './risk-preview';
 import { Screener } from './screener';
+import { DateTimeField } from './date-time-field';
 
 type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number};
 async function replayRequest<T>(url:string, signal:AbortSignal, body?:object):Promise<T>{
@@ -541,8 +542,8 @@ function App() {
       <label>Часовой пояс<select value={zone} onChange={e=>changeZone(e.target.value as Zone)}>
         <option value="exchange">Биржа (Exchange)</option><option value="utc">UTC</option><option value="msk">Москва (UTC+3)</option><option value="local">Локальный</option>
       </select></label>
-      <label>Начало ({zoneLabel})<input type="datetime-local" onDoubleClick={e=>{const input=e.currentTarget;if(typeof input.showPicker==="function"){try{input.showPicker();}catch{input.focus();}}else input.focus();}} value={start} onChange={e=>{clearChart();setStart(e.target.value);}}/></label>
-      <label>Конец ({zoneLabel})<input type="datetime-local" onDoubleClick={e=>{const input=e.currentTarget;if(typeof input.showPicker==="function"){try{input.showPicker();}catch{input.focus();}}else input.focus();}} value={end} onChange={e=>{clearChart();setEnd(e.target.value);}}/></label>
+      <label>Начало ({zoneLabel})<DateTimeField value={start} onChange={value=>{clearChart();setStart(value);}}/></label>
+      <label>Конец ({zoneLabel})<DateTimeField value={end} onChange={value=>{clearChart();setEnd(value);}}/></label>
       <button disabled={busy||replayBusy} onClick={()=>void load()}>{busy?'Загрузка…':'Загрузить историю'}</button>
       {busy && <button className="secondary" onClick={()=>{autoPaused.current=true;stopPrefetch();pending.current?.abort();pending.current=null;setBusy(false);setStatus('Загрузка отменена. Можно продолжить кнопкой «Ранее».');}}>Отмена</button>}
       <div className="catalog-status">{catalogStatus}</div>
@@ -595,7 +596,7 @@ function App() {
     {replayDialog && <div className="replay-overlay" onClick={()=>setReplayDialog(false)}>
       <form className="replay-dialog" role="dialog" aria-modal="true" aria-label="Выбрать дату" onClick={e=>e.stopPropagation()} onSubmit={e=>{e.preventDefault();void startReplay();}} onKeyDown={e=>{if(e.key==='Escape')setReplayDialog(false);}}>
         <div className="replay-dialog-title"><strong>Выбрать дату</strong><button type="button" className="secondary" aria-label="Закрыть" onClick={()=>setReplayDialog(false)}>×</button></div>
-        <label>Дата и время ({zoneLabel})<input autoFocus required type="datetime-local" onDoubleClick={e=>{const input=e.currentTarget;if(typeof input.showPicker==="function"){try{input.showPicker();}catch{input.focus();}}else input.focus();}} value={replayDate} max={dateValue(new Date(),zone,exchange)} onChange={e=>{setReplayDate(e.target.value);setReplayError('');}}/></label>
+        <label>Дата и время ({zoneLabel})<DateTimeField autoFocus required value={replayDate} max={dateValue(new Date(),zone,exchange)} onChange={value=>{setReplayDate(value);setReplayError('');}}/></label>
         <label>Скорость<select value={replaySpeed} onChange={e=>setReplaySpeed(Number(e.target.value))}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select></label>
         <label className="replay-follow"><input type="checkbox" checked={skipGaps} onChange={e=>setSkipGaps(e.target.checked)}/>Пропускать интервалы без свечей</label>
         <span className="catalog-status">До трёх календарных месяцев от выбранной даты. История подгружается по мере воспроизведения.</span>
