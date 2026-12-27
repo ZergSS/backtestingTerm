@@ -163,9 +163,7 @@ function App() {
   const [riskDraft,setRiskDraft]=useState<{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string}|null>(null);
   const [screenerOpen,setScreenerOpen]=useState(false);
   const bottomRef=useRef<HTMLDivElement>(null);
-  const [bottomOpen,setBottomOpen]=useState(true);
-  const [bottomHeight,setBottomHeight]=useState(220);
-  const bottomDrag=useRef<{y:number;height:number;pointer:number}|null>(null);
+  const [bottomOpen,setBottomOpen]=useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(saved.sidebarOpen !== false);
   const [sidebarWidth,setSidebarWidth]=useState(()=>Number.isFinite(Number(saved.sidebarWidth))&&Number(saved.sidebarWidth)>=230?Math.min(900,Number(saved.sidebarWidth)):230);
   const workspaceRef=useRef<HTMLDivElement>(null);
@@ -583,14 +581,13 @@ function App() {
       </div>}<div className="status" role="status">{status}</div></section>
     </div>
     <div className="paper-bottom" hidden={!tradingActive}>
-      <div className="paper-bottom-splitter" role="separator" aria-label="Высота торговой панели" aria-orientation="horizontal" tabIndex={0}
-        onPointerDown={e=>{if(e.button!==0||!bottomOpen)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);bottomDrag.current={y:e.clientY,height:bottomHeight,pointer:e.pointerId};}}
-        onPointerMove={e=>{const d=bottomDrag.current;if(d&&d.pointer===e.pointerId)setBottomHeight(Math.max(100,Math.min(window.innerHeight*.55,d.height+d.y-e.clientY)));}}
-        onPointerUp={()=>{bottomDrag.current=null;}} onPointerCancel={()=>{bottomDrag.current=null;}} onLostPointerCapture={()=>{bottomDrag.current=null;}}
-        onDoubleClick={()=>setBottomHeight(220)}
-        onKeyDown={e=>{if(e.key==='ArrowUp'||e.key==='ArrowDown'){e.preventDefault();setBottomHeight(h=>Math.max(100,Math.min(window.innerHeight*.55,h+(e.key==='ArrowUp'?20:-20))));}}}/>
-      <div className="paper-bottom-heading"><strong>Торговая панель</strong><button className="secondary" onClick={()=>setBottomOpen(x=>!x)}>{bottomOpen?'Свернуть':'Развернуть'}</button></div>
-      <div ref={bottomRef} className="paper-bottom-host" hidden={!bottomOpen} style={{height:bottomHeight,maxHeight:'55dvh'}}/>
+      <div className="paper-bottom-heading"><strong>Торговая панель</strong><button className="secondary" onClick={()=>setBottomOpen(true)}>Открыть</button></div>
+    </div>
+    <div className="trade-modal" hidden={!tradingActive||!bottomOpen} onClick={()=>setBottomOpen(false)}>
+      <section className="trade-modal-window" role="dialog" aria-modal="true" aria-label="Торговая панель" onClick={e=>e.stopPropagation()} onKeyDown={e=>{if(e.key==='Escape')setBottomOpen(false);}}>
+        <div className="paper-bottom-heading"><strong>Торговая панель</strong><button className="secondary" onClick={()=>setBottomOpen(false)}>Закрыть ×</button></div>
+        <div ref={bottomRef} className="paper-bottom-host"/>
+      </section>
     </div>
     {screenerOpen&&<Screener exchange={exchange} market={market} symbol={symbol} onClose={()=>setScreenerOpen(false)} onSelect={selectScreenerInstrument}/>}
     <div className="risk-overlay" hidden={!riskOpen} onClick={()=>setRiskOpen(false)}><section className="risk-window" role="dialog" aria-modal={riskOpen?true:undefined} aria-label="Калькулятор риска" onClick={e=>e.stopPropagation()}><div className="risk-heading"><strong>Калькулятор риска · CalcMarj</strong><button className="secondary" onClick={()=>setRiskOpen(false)}>✕</button></div><div className="paper-tabs"><button className={riskTab==='standalone'?'active':'secondary'} onClick={()=>setRiskTab('standalone')}>Автономный CalcMarj</button><button className={riskTab==='integrated'?'active':'secondary'} onClick={()=>setRiskTab('integrated')}>По счёту Replay</button></div><iframe hidden={riskTab!=='standalone'} title="CalcMarj" src="/risk/index.html" sandbox="allow-scripts"/>{riskTab==='integrated'&&riskOpen&&(replay&&replayId.current&&tradingActive?<RiskPreview exchange={exchange} market={market} key={replayId.current+'|'+replay.clock.current} session={replayId.current} symbol={symbol} paused={replay.clock.state==='paused'} onApply={order=>{setRiskDraft({...order,session:replayId.current!});setRiskOpen(false);}}/>:<p style={{padding:16}}>Создайте виртуальный торговый счёт в Replay.</p>)}</section></div>
