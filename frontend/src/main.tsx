@@ -6,6 +6,12 @@ import {
 } from 'lightweight-charts';
 import './style.css';
 
+type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number};
+async function replayRequest<T>(url:string, signal:AbortSignal, body?:object):Promise<T>{
+  const response=await fetch(url,{signal,method:body?'POST':'GET',headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined});
+  if(!response.ok){const error=await response.json().catch(()=>null);throw new Error(typeof error?.detail==='string'?error.detail:'HTTP '+response.status);}
+  return response.json();
+}
 type Options = { exchanges: string[]; timeframes: string[] };
 type Instrument = { symbol: string; base_currency: string; quote_currency: string; tick_size?: number | null };
 type Candle = { open_time: string; close_time: string; open: number; high: number; low: number; close: number; volume: number };
@@ -89,6 +95,12 @@ function App() {
   const pending = useRef<AbortController | null>(null);
   const history = useRef<{from:number; cursor:number; end:number; span:number; exchange:string; market:string; symbol:string; timeframe:string; tick?:number|null} | null>(null);
   const earlier = useRef<()=>void>(()=>{});
+  const replayId=useRef<string|null>(null);
+  const replayPending=useRef<AbortController|null>(null);
+  const [replay,setReplay]=useState<ReplayState|null>(null);
+  const [replayBusy,setReplayBusy]=useState(false);
+  const [replaySpeed,setReplaySpeed]=useState(60);
+  const replayTick=useRef<number|null|undefined>(null);
   const [hasEarlier,setHasEarlier] = useState(false);
   const [elapsed,setElapsed] = useState(0);
   const [coverage,setCoverage] = useState(0);
@@ -169,7 +181,7 @@ function App() {
     instance.timeScale().subscribeVisibleLogicalRangeChange(range=>{
       if (range && range.from < 100 && rowsByTime.current.size > 0 && !autoPaused.current) earlier.current();
     });
-    return () => {pending.current?.abort();prefetch.current?.controller.abort();instance.remove();chart.current=null;prices.current=null;volumes.current=null;};
+    return () => {pending.current?.abort();prefetch.current?.controller.abort();replayPending.current?.abort();if(replayId.current)void fetch('/api/replay/'+replayId.current,{method:'DELETE',keepalive:true}).catch(()=>{});instance.remove();chart.current=null;prices.current=null;volumes.current=null;};
   }, []);
 
   useEffect(()=>{
@@ -216,6 +228,7 @@ function App() {
     prefetch.current={key:url,controller,promise};
   }
   function clearChart() {
+    closeReplay();
     stopPrefetch();autoPaused.current=false;setCoverage(0);
     pending.current?.abort();
     pending.current = null;
@@ -305,6 +318,65 @@ function App() {
     await loadPage(true);
   }
 
+  function closeReplay(){
+    replayPending.current?.abort();replayPending.current=null;
+    const id=replayId.current;replayId.current=null;
+    if(id)void fetch('/api/replay/'+id,{method:'DELETE'}).catch(()=>{});
+    setReplay(null);setReplayBusy(false);
+  }
+  function showReplay(state:ReplayState, reset=false){
+    const rows=state.bars.map(x=>x.candle);
+    const oldSize=rowsByTime.current.size;
+    const format=priceFormat(rows,replayTick.current);
+    precision.current=format.precision;
+    prices.current?.applyOptions({priceFormat:format});
+    rowsByTime.current=new Map(rows.map(row=>[Math.floor(Date.parse(row.open_time)/1000),row]));
+    prices.current?.setData(rows.map(row=>({time:Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,open:row.open,high:row.high,low:row.low,close:row.close})));
+    volumes.current?.setData(rows.map(row=>({time:Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,value:row.volume,color:row.close>=row.open?'#26a69a88':'#ef535088'})));
+    latest.current=rows[rows.length-1]??null;
+    setHover(latest.current);setCount(rows.length);setReplay(state);
+    setReplaySpeed(state.clock.speed);setTimeframe(state.timeframe);
+    if(reset || (!oldSize && rows.length))chart.current?.timeScale().fitContent();
+    setStatus('Replay · '+state.clock.state+' · минут обработано: '+state.processed_minutes);
+  }
+  async function startReplay(){
+    const from=parseDate(start,zone,exchange),to=parseDate(end,zone,exchange);
+    if(!symbol.trim()||!Number.isFinite(+from)||!Number.isFinite(+to)||from>=to||+to>Date.now()||+to-+from>7*86400000){
+      setStatus('Replay: выберите исторический период до 7 дней.');return;
+    }
+    clearChart();
+    const controller=new AbortController();replayPending.current=controller;setReplayBusy(true);
+    replayTick.current=instruments.find(x=>x.symbol===symbol.trim().toUpperCase())?.tick_size;
+    setStatus('Подготовка минутных данных Replay…');
+    try{
+      const result=await replayRequest<{id:string;state:ReplayState}>('/api/replay',controller.signal,{exchange,market,symbol:symbol.trim().toUpperCase(),timeframe,start:from.toISOString(),end:to.toISOString(),speed:replaySpeed});
+      if(controller.signal.aborted){void fetch('/api/replay/'+result.id,{method:'DELETE'}).catch(()=>{});return;}
+      replayId.current=result.id;setLoaded('Replay · '+symbol.toUpperCase());showReplay(result.state,true);
+    }catch(error){if(!controller.signal.aborted)setStatus('Replay: '+errorText(error));}
+    finally{if(replayPending.current===controller){replayPending.current=null;setReplayBusy(false);}}
+  }
+  async function replayCommand(body?:object){
+    const id=replayId.current;
+    if(!id||replayPending.current)return;
+    const controller=new AbortController();replayPending.current=controller;
+    if(body)setReplayBusy(true);
+    try{
+      const state=await replayRequest<ReplayState>('/api/replay/'+id+(body?'/command':''),controller.signal,body);
+      if(!controller.signal.aborted&&replayId.current===id)showReplay(state,!!body&&('timeframe' in body||'position' in body));
+    }catch(error){if(!controller.signal.aborted){setStatus('Replay: '+errorText(error));closeReplay();}}
+    finally{if(replayPending.current===controller){replayPending.current=null;setReplayBusy(false);}}
+  }
+  const pollReplay=useRef(replayCommand);pollReplay.current=replayCommand;
+  useEffect(()=>{
+    if(replay?.clock.state!=='playing')return;
+    const timer=window.setInterval(()=>void pollReplay.current(),500);
+    return ()=>window.clearInterval(timer);
+  },[replay?.clock.state]);
+  function chooseFrame(frame:string){
+    if(replayId.current){void replayCommand({action:'timeframe',timeframe:frame});}
+    else if(!replayPending.current){setTimeframe(frame);void load(frame);}
+  }
+
   return <main>
     <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">История · {zoneLabel}</span><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
     <div className={"workspace" + (sidebarOpen ? "" : " collapsed")}>
@@ -319,7 +391,7 @@ function App() {
       <label>Инструмент<input list="symbols" placeholder="Тикер" value={symbol} onChange={e=>{clearChart();setSymbol(e.target.value);}}/>
         <datalist id="symbols">{instruments.map(x=><option key={x.symbol} value={x.symbol}>{x.base_currency} {x.quote_currency}</option>)}</datalist>
       </label>
-      <label>Таймфрейм<select value={timeframe} onChange={e=>{const next = e.target.value;setTimeframe(next);void load(next);}}>
+      <label>Таймфрейм<select value={timeframe} onChange={e=>chooseFrame(e.target.value)}>
         {(options?.timeframes ?? ['1m','5m','15m','30m','1h','4h','1d','1w','1M']).map(x=><option key={x}>{x}</option>)}
       </select></label>
       <label>Часовой пояс<select value={zone} onChange={e=>changeZone(e.target.value as Zone)}>
@@ -327,7 +399,7 @@ function App() {
       </select></label>
       <label>Начало ({zoneLabel})<input type="datetime-local" value={start} onChange={e=>{clearChart();setStart(e.target.value);}}/></label>
       <label>Конец ({zoneLabel})<input type="datetime-local" value={end} onChange={e=>{clearChart();setEnd(e.target.value);}}/></label>
-      <button disabled={busy} onClick={()=>void load()}>{busy?'Загрузка…':'Загрузить историю'}</button>
+      <button disabled={busy||replayBusy} onClick={()=>void load()}>{busy?'Загрузка…':'Загрузить историю'}</button>
       {busy && <button className="secondary" onClick={()=>{autoPaused.current=true;stopPrefetch();pending.current?.abort();pending.current=null;setBusy(false);setStatus('Загрузка отменена. Можно продолжить кнопкой «Ранее».');}}>Отмена</button>}
       <div className="catalog-status">{catalogStatus}</div>
       {(busy || count>0) && <div className="catalog-status">
@@ -342,11 +414,24 @@ function App() {
       <button className="secondary" onClick={()=>chart.current?.priceScale('right').applyOptions({autoScale:true})}>Автомасштаб цены</button>
     </aside>
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь загруженный участок</button>{hasEarlier && <button className="secondary" disabled={busy} onClick={()=>void loadPage()}>Ранее</button>}</div>
-      <div className="frame-buttons">{frames.map(frame=><button key={frame} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe){setTimeframe(frame);void load(frame);}}}>{frame}</button>)}</div>
+      <div className="frame-buttons">{frames.map(frame=><button key={frame} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}</div>
       <div className="ohlcv">{hover ? <><span>{formatTime(Math.floor(Date.parse(hover.open_time)/1000) as UTCTimestamp,zone,exchange)}</span>{(["open","high","low","close"] as const).map((key,i)=><span key={key}>{["O","H","L","C"][i]} <b>{hover[key].toFixed(precision.current)}</b></span>)}<span>V <b>{hover.volume.toLocaleString("ru-RU",{maximumFractionDigits:8})}</b></span></> : "OHLCV —"}</div>
-      <div className="chart" ref={host}/><div className="status" role="status">{status}</div></section>
+      <div className="chart" ref={host}/>
+      <div className="replay-controls">
+        {!replay ? <button disabled={replayBusy} onClick={()=>void startReplay()}>{replayBusy?'Подготовка Replay…':'Replay'}</button> : <>
+          <button disabled={replayBusy||replay.clock.state==='playing'} onClick={()=>void replayCommand({action:'play'})}>▶</button>
+          <button disabled={replayBusy||replay.clock.state!=='playing'} onClick={()=>void replayCommand({action:'pause'})}>Ⅱ</button>
+          <button disabled={replayBusy} onClick={()=>void replayCommand({action:'stop'})}>■</button>
+          <button disabled={replayBusy||replay.clock.state==='playing'} onClick={()=>void replayCommand({action:'step'})}>Шаг 1m</button>
+          <select aria-label="Скорость Replay" value={replaySpeed} disabled={replayBusy} onChange={e=>void replayCommand({action:'speed',speed:Number(e.target.value)})}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select>
+          <span>{formatTime(Math.floor(Date.parse(replay.clock.current)/1000) as UTCTimestamp,zone,exchange)}</span>
+          <input aria-label="Перемотка Replay" type="range" min={0} max={1000} value={Math.round(1000*(Date.parse(replay.clock.current)-Date.parse(replay.clock.start))/(Date.parse(replay.clock.end)-Date.parse(replay.clock.start)))} disabled={replayBusy||replay.clock.state==='playing'} onChange={e=>void replayCommand({action:'seek',position:new Date(Date.parse(replay.clock.start)+Number(e.target.value)/1000*(Date.parse(replay.clock.end)-Date.parse(replay.clock.start))).toISOString()})}/>
+          <button className="secondary" onClick={()=>{clearChart();}}>Выйти</button>
+        </>}
+        {!replay&&replayBusy&&<button className="secondary" onClick={()=>{clearChart();setStatus('Подготовка Replay отменена.');}}>Отмена</button>}
+      </div><div className="status" role="status">{status}</div></section>
     </div>
-    <footer>Исторические закрытые свечи · Объём торгов · Replay Player ещё не подключён</footer>
+    <footer>Исторические свечи · Replay по закрытым минутам</footer>
   </main>;
 }
 createRoot(document.getElementById('root')!).render(<App/>);
