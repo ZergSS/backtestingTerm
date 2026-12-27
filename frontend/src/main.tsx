@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   createChart, ColorType, CandlestickSeries, HistogramSeries, CrosshairMode,
-  type IChartApi, type ISeriesApi, type UTCTimestamp,
+  type IChartApi, type ISeriesApi, type UTCTimestamp, type Time, TickMarkType, PriceScaleMode,
 } from 'lightweight-charts';
 import './style.css';
 
@@ -29,7 +29,48 @@ function priceFormat(rows: Candle[], tick?: number | null) {
   precision = Math.min(12, precision);
   return {type:'price' as const, precision, minMove: validTick ? tick : 10 ** -precision};
 }
-const dateValue = (date: Date) => date.toISOString().slice(0,16);
+type Zone = 'exchange' | 'utc' | 'msk' | 'local';
+const frames = ['1m','5m','15m','30m','1h','4h','1d','1w','1M'];
+const storageKey = 'backtestingTerm.settings.v1';
+function readSettings(): Record<string, unknown> {
+  try { return JSON.parse(localStorage.getItem(storageKey) || '{}') || {}; }
+  catch { return {}; }
+}
+const saved = readSettings();
+const savedExchange = saved.exchange === 'moex' ? 'moex' : 'bybit';
+const savedMarket = markets[savedExchange].some(x=>x.value===saved.market) ? String(saved.market) : markets[savedExchange][0].value;
+const savedZone: Zone = ['exchange','utc','msk','local'].includes(String(saved.zone)) ? saved.zone as Zone : 'exchange';
+function zoneOffset(zone: Zone, exchange: string) {
+  return zone === 'local' ? null : zone === 'msk' || (zone === 'exchange' && exchange === 'moex') ? 180 : 0;
+}
+function dateValue(date: Date, zone: Zone, exchange: string) {
+  if (!Number.isFinite(+date)) return '';
+  const offset = zoneOffset(zone, exchange) ?? -date.getTimezoneOffset();
+  return new Date(+date + offset * 60000).toISOString().slice(0,16);
+}
+function parseDate(value: string, zone: Zone, exchange: string) {
+  const offset = zoneOffset(zone, exchange);
+  return offset === null ? new Date(value) : new Date(+new Date(value + 'Z') - offset * 60000);
+}
+function timeDate(time: Time) {
+  if (typeof time === 'number') return new Date(time * 1000);
+  if (typeof time === 'string') return new Date(time + 'T00:00:00Z');
+  return new Date(Date.UTC(time.year,time.month-1,time.day));
+}
+function formatTime(time: Time, zone: Zone, exchange: string, kind?: TickMarkType) {
+  const timeZone = zoneOffset(zone,exchange) === null ? undefined : zoneOffset(zone,exchange) === 180 ? 'Europe/Moscow' : 'UTC';
+  const date = timeDate(time);
+  let options: Intl.DateTimeFormatOptions;
+  switch(kind) {
+    case TickMarkType.Year: options={year:'numeric'};break;
+    case TickMarkType.Month: options={month:'short'};break;
+    case TickMarkType.DayOfMonth: options={day:'numeric',month:'short'};break;
+    case TickMarkType.Time: options={hour:'2-digit',minute:'2-digit',hourCycle:'h23'};break;
+    case TickMarkType.TimeWithSeconds: options={hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'};break;
+    default: options={year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'};
+  }
+  return new Intl.DateTimeFormat('ru-RU',{...options,timeZone}).format(date);
+}
 async function get<T>(url: string, signal: AbortSignal): Promise<T> {
   const response = await fetch(url, {signal});
   if (!response.ok) {
@@ -47,19 +88,39 @@ function App() {
   const volumes = useRef<ISeriesApi<'Histogram'> | null>(null);
   const pending = useRef<AbortController | null>(null);
   const [options, setOptions] = useState<Options>();
-  const [exchange, setExchange] = useState('bybit');
-  const [market, setMarket] = useState('linear');
-  const [symbol, setSymbol] = useState('BTCUSDT');
-  const [timeframe, setTimeframe] = useState('15m');
+  const [exchange, setExchange] = useState(savedExchange);
+  const [market, setMarket] = useState(savedMarket);
+  const [symbol, setSymbol] = useState(typeof saved.symbol === 'string' ? saved.symbol : savedExchange === 'moex' ? 'SBER' : 'BTCUSDT');
+  const [timeframe, setTimeframe] = useState(frames.includes(String(saved.timeframe)) ? String(saved.timeframe) : '15m');
   const [instruments, setInstruments] = useState<Instrument[]>([]);
-  const [start, setStart] = useState(() => dateValue(new Date(Date.now() - 86400000 * 2)));
-  const [end, setEnd] = useState(() => dateValue(new Date()));
+  const [zone, setZone] = useState<Zone>(savedZone);
+  const [start, setStart] = useState(() => dateValue(new Date(typeof saved.startUtc === 'string' ? saved.startUtc : Date.now() - 86400000 * 2), savedZone, savedExchange));
+  const [end, setEnd] = useState(() => dateValue(new Date(typeof saved.endUtc === 'string' ? saved.endUtc : Date.now()), savedZone, savedExchange));
   const [status, setStatus] = useState('Выберите инструмент и период');
   const [catalogStatus, setCatalogStatus] = useState('Подключение…');
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState('');
   const [count, setCount] = useState(0);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(saved.sidebarOpen !== false);
+  const [showVolume, setShowVolume] = useState(saved.showVolume !== false);
+  const [showGrid, setShowGrid] = useState(saved.showGrid !== false);
+  const [logScale, setLogScale] = useState(saved.logScale === true);
+  const [hover, setHover] = useState<Candle | null>(null);
+  const latest = useRef<Candle | null>(null);
+  const rowsByTime = useRef(new Map<number,Candle>());
+  const precision = useRef(2);
+  const zoneLabel = zoneOffset(zone,exchange) === null ? 'Local' : zoneOffset(zone,exchange) === 180 ? 'MSK' : 'UTC';
+  function changeZone(next: Zone, nextExchange = exchange) {
+    setStart(dateValue(parseDate(start,zone,exchange),next,nextExchange));
+    setEnd(dateValue(parseDate(end,zone,exchange),next,nextExchange));
+    setZone(next);
+  }
+  useEffect(()=>{
+    try {
+      const from = parseDate(start,zone,exchange), to = parseDate(end,zone,exchange);
+      localStorage.setItem(storageKey,JSON.stringify({exchange,market,symbol,timeframe,zone,sidebarOpen,showVolume,showGrid,logScale,startUtc:Number.isFinite(+from)?from.toISOString():null,endUtc:Number.isFinite(+to)?to.toISOString():null}));
+    } catch { /* storage may be disabled */ }
+  },[exchange,market,symbol,timeframe,zone,sidebarOpen,showVolume,showGrid,logScale,start,end]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -95,21 +156,35 @@ function App() {
       priceFormat:{type:'volume'},priceScaleId:'volume',lastValueVisible:false,priceLineVisible:false,
     });
     instance.priceScale('volume').applyOptions({scaleMargins:{top:0.82,bottom:0}});
+    instance.subscribeCrosshairMove(param=>{
+      setHover(typeof param.time === 'number' ? rowsByTime.current.get(param.time) ?? latest.current : latest.current);
+    });
     return () => {pending.current?.abort();instance.remove();chart.current=null;prices.current=null;volumes.current=null;};
   }, []);
+
+  useEffect(()=>{
+    chart.current?.applyOptions({
+      localization:{timeFormatter:time=>formatTime(time,zone,exchange)},
+      timeScale:{tickMarkFormatter:(time,kind)=>formatTime(time,zone,exchange,kind)},
+      grid:{vertLines:{visible:showGrid},horzLines:{visible:showGrid}},
+      rightPriceScale:{mode:logScale?PriceScaleMode.Logarithmic:PriceScaleMode.Normal,scaleMargins:{top:0.08,bottom:showVolume?0.25:0.08}},
+    });
+    volumes.current?.applyOptions({visible:showVolume});
+  },[zone,exchange,showGrid,showVolume,logScale]);
 
   function clearChart() {
     pending.current?.abort();
     pending.current = null;
     setBusy(false);setLoaded('');setCount(0);
+    rowsByTime.current.clear();latest.current=null;setHover(null);
     prices.current?.setData([]);volumes.current?.setData([]);
     setStatus('Параметры изменены. Загрузите историю.');
   }
   async function load(selectedTimeframe = timeframe) {
-    const from = new Date(start + 'Z');
-    const to = new Date(end + 'Z');
+    const from = parseDate(start,zone,exchange);
+    const to = parseDate(end,zone,exchange);
     if (!symbol.trim() || !Number.isFinite(+from) || !Number.isFinite(+to) || from >= to) {
-      setStatus('Укажите инструмент и корректный период UTC.');return;
+      setStatus('Укажите инструмент и корректный период.');return;
     }
     clearChart();
     const controller = new AbortController();
@@ -121,7 +196,13 @@ function App() {
       if (controller.signal.aborted) return;
       const data = rows.map(row => ({time: Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,open:row.open,high:row.high,low:row.low,close:row.close}));
       const instrument = instruments.find(x => x.symbol === symbol.trim().toUpperCase());
-      prices.current?.applyOptions({priceFormat:priceFormat(rows, instrument?.tick_size)});
+      const format = priceFormat(rows, instrument?.tick_size);
+      precision.current = format.precision;
+      prices.current?.applyOptions({priceFormat:format});
+      rowsByTime.current = new Map(rows.map((row,i)=>[data[i].time,row]));
+      latest.current = rows[rows.length-1] ?? null;
+      setHover(latest.current);
+      chart.current?.priceScale('right').applyOptions({autoScale:true});
       prices.current?.setData(data);
       volumes.current?.setData(rows.map((row,i)=>({time:data[i].time,value:row.volume,color:row.close>=row.open?'#26a69a88':'#ef535088'})));
       chart.current?.timeScale().fitContent();
@@ -136,11 +217,11 @@ function App() {
   }
 
   return <main>
-    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">История · UTC</span><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>{sidebarOpen ? "Скрыть настройки" : "Настройки"}</button></div></header>
+    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">История · {zoneLabel}</span><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>{sidebarOpen ? "Скрыть настройки" : "Настройки"}</button></div></header>
     <div className={"workspace" + (sidebarOpen ? "" : " collapsed")}>
     <aside id="settings-panel" className="toolbar" hidden={!sidebarOpen}>
       <h2>Параметры</h2>
-      <label>Биржа<select value={exchange} onChange={e=>{clearChart();const x=e.target.value;setExchange(x);setMarket(markets[x][0].value);setSymbol(x==='bybit'?'BTCUSDT':'SBER');}}>
+      <label>Биржа<select value={exchange} onChange={e=>{clearChart();const x=e.target.value;changeZone(zone,x);setExchange(x);setMarket(markets[x][0].value);setSymbol(x==='bybit'?'BTCUSDT':'SBER');}}>
         {(options?.exchanges ?? ['bybit','moex']).map(x=><option key={x} value={x}>{x.toUpperCase()}</option>)}
       </select></label>
       <label>Рынок<select value={market} onChange={e=>{clearChart();setMarket(e.target.value);setSymbol('');}}>
@@ -152,13 +233,23 @@ function App() {
       <label>Таймфрейм<select value={timeframe} onChange={e=>{const next = e.target.value;setTimeframe(next);void load(next);}}>
         {(options?.timeframes ?? ['1m','5m','15m','30m','1h','4h','1d','1w','1M']).map(x=><option key={x}>{x}</option>)}
       </select></label>
-      <label>Начало (UTC)<input type="datetime-local" value={start} onChange={e=>{clearChart();setStart(e.target.value);}}/></label>
-      <label>Конец (UTC)<input type="datetime-local" value={end} onChange={e=>{clearChart();setEnd(e.target.value);}}/></label>
+      <label>Часовой пояс<select value={zone} onChange={e=>changeZone(e.target.value as Zone)}>
+        <option value="exchange">Биржа (Exchange)</option><option value="utc">UTC</option><option value="msk">Москва (UTC+3)</option><option value="local">Локальный</option>
+      </select></label>
+      <label>Начало ({zoneLabel})<input type="datetime-local" value={start} onChange={e=>{clearChart();setStart(e.target.value);}}/></label>
+      <label>Конец ({zoneLabel})<input type="datetime-local" value={end} onChange={e=>{clearChart();setEnd(e.target.value);}}/></label>
       <button disabled={busy} onClick={()=>void load()}>{busy?'Загрузка…':'Загрузить историю'}</button>
       {busy && <button className="secondary" onClick={()=>{clearChart();setStatus('Загрузка отменена в интерфейсе.');}}>Отмена</button>}
       <div className="catalog-status">{catalogStatus}</div>
+      <h2 className="settings-heading">График</h2>
+      <label className="check"><input type="checkbox" checked={showVolume} onChange={e=>setShowVolume(e.target.checked)}/>Объёмы</label>
+      <label className="check"><input type="checkbox" checked={showGrid} onChange={e=>setShowGrid(e.target.checked)}/>Сетка</label>
+      <label className="check"><input type="checkbox" checked={logScale} onChange={e=>setLogScale(e.target.checked)}/>Логарифмическая шкала</label>
+      <button className="secondary" onClick={()=>chart.current?.priceScale('right').applyOptions({autoScale:true})}>Автомасштаб цены</button>
     </aside>
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь период</button></div>
+      <div className="frame-buttons">{frames.map(frame=><button key={frame} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe){setTimeframe(frame);void load(frame);}}}>{frame}</button>)}</div>
+      <div className="ohlcv">{hover ? <><span>{formatTime(Math.floor(Date.parse(hover.open_time)/1000) as UTCTimestamp,zone,exchange)}</span>{(["open","high","low","close"] as const).map((key,i)=><span key={key}>{["O","H","L","C"][i]} <b>{hover[key].toFixed(precision.current)}</b></span>)}<span>V <b>{hover.volume.toLocaleString("ru-RU",{maximumFractionDigits:8})}</b></span></> : "OHLCV —"}</div>
       <div className="chart" ref={host}/><div className="status" role="status">{status}</div></section>
     </div>
     <footer>Исторические закрытые свечи · Объём торгов · Replay Player ещё не подключён</footer>
