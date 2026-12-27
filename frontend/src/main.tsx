@@ -157,6 +157,10 @@ function App() {
   const [indicatorVersion,bumpIndicatorVersion]=useState(0);
   const [fibRequest,setFibRequest]=useState(0);
   const [riskOpen,setRiskOpen]=useState(false);
+  const bottomRef=useRef<HTMLDivElement>(null);
+  const [bottomOpen,setBottomOpen]=useState(true);
+  const [bottomHeight,setBottomHeight]=useState(220);
+  const bottomDrag=useRef<{y:number;height:number;pointer:number}|null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(saved.sidebarOpen !== false);
   const [sidebarWidth,setSidebarWidth]=useState(()=>Number.isFinite(Number(saved.sidebarWidth))&&Number(saved.sidebarWidth)>=230?Math.min(900,Number(saved.sidebarWidth)):230);
   const workspaceRef=useRef<HTMLDivElement>(null);
@@ -529,7 +533,7 @@ function App() {
       <label className="check"><input type="checkbox" checked={showGrid} onChange={e=>setShowGrid(e.target.checked)}/>Сетка</label>
       <label className="check"><input type="checkbox" checked={logScale} onChange={e=>setLogScale(e.target.checked)}/>Логарифмическая шкала</label>
       <button className="secondary" onClick={()=>chart.current?.priceScale('right').applyOptions({autoScale:true})}>Автомасштаб цены</button>
-      {replay&&replayId.current&&exchange==='bybit'&&market==='linear'&&symbol.trim().toUpperCase().endsWith('USDT')&&<Trading key={replayId.current} session={replayId.current} prices={prices} playing={replay.clock.state==='playing'} current={replay.clock.current} onActive={setTradingActive}/>}
+      {replay&&replayId.current&&exchange==='bybit'&&market==='linear'&&symbol.trim().toUpperCase().endsWith('USDT')&&<Trading key={replayId.current} session={replayId.current} host={host} bottom={bottomRef} prices={prices} playing={replay.clock.state==='playing'} current={replay.clock.current} onActive={setTradingActive}/>}
     </aside>
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь загруженный участок</button>{hasEarlier && <button className="secondary" disabled={busy} onClick={()=>void loadPage()}>Ранее</button>}</div>
       <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}<Indicators host={host} chart={chart} prices={prices} rows={rowsByTime} version={indicatorVersion} scope={exchange+'|'+market+'|'+symbol+'|'+timeframe+'|'+(replay?'replay':'history')} fib={()=>setFibRequest(v=>v+1)}/></div>
@@ -552,6 +556,16 @@ function App() {
         </>}
         {!replay&&replayBusy&&<button className="secondary" onClick={()=>{clearChart();setStatus('Подготовка Replay отменена.');}}>Отмена</button>}
       </div>}<div className="status" role="status">{status}</div></section>
+    </div>
+    <div className="paper-bottom" hidden={!tradingActive}>
+      <div className="paper-bottom-splitter" role="separator" aria-label="Высота торговой панели" aria-orientation="horizontal" tabIndex={0}
+        onPointerDown={e=>{if(e.button!==0||!bottomOpen)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);bottomDrag.current={y:e.clientY,height:bottomHeight,pointer:e.pointerId};}}
+        onPointerMove={e=>{const d=bottomDrag.current;if(d&&d.pointer===e.pointerId)setBottomHeight(Math.max(100,Math.min(window.innerHeight*.55,d.height+d.y-e.clientY)));}}
+        onPointerUp={()=>{bottomDrag.current=null;}} onPointerCancel={()=>{bottomDrag.current=null;}} onLostPointerCapture={()=>{bottomDrag.current=null;}}
+        onDoubleClick={()=>setBottomHeight(220)}
+        onKeyDown={e=>{if(e.key==='ArrowUp'||e.key==='ArrowDown'){e.preventDefault();setBottomHeight(h=>Math.max(100,Math.min(window.innerHeight*.55,h+(e.key==='ArrowUp'?20:-20))));}}}/>
+      <div className="paper-bottom-heading"><strong>Торговая панель</strong><button className="secondary" onClick={()=>setBottomOpen(x=>!x)}>{bottomOpen?'Свернуть':'Развернуть'}</button></div>
+      <div ref={bottomRef} className="paper-bottom-host" hidden={!bottomOpen} style={{height:bottomHeight,maxHeight:'55dvh'}}/>
     </div>
     <div className="risk-overlay" hidden={!riskOpen} onClick={()=>setRiskOpen(false)}><section className="risk-window" role="dialog" aria-modal={riskOpen?true:undefined} aria-label="Калькулятор риска" onClick={e=>e.stopPropagation()}><div className="risk-heading"><strong>Калькулятор риска · CalcMarj</strong><button className="secondary" onClick={()=>setRiskOpen(false)}>✕</button></div><iframe title="CalcMarj" src="/risk/index.html" sandbox="allow-scripts"/></section></div>
     <footer>Исторические свечи · Replay по закрытым минутам</footer>
