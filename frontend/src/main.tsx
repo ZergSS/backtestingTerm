@@ -238,8 +238,8 @@ function App() {
 
   useEffect(()=>{
     chart.current?.applyOptions({
-      localization:{timeFormatter:time=>formatTime(time,zone,exchange)},
-      timeScale:{secondsVisible:timeframe==='30s',tickMarkFormatter:(time,kind)=>formatTime(time,zone,exchange,kind)},
+      localization:{timeFormatter:(time:Time)=>formatTime(time,zone,exchange)},
+      timeScale:{secondsVisible:timeframe==='30s',tickMarkFormatter:(time:Time,kind:TickMarkType)=>formatTime(time,zone,exchange,kind)},
       grid:{vertLines:{visible:showGrid},horzLines:{visible:showGrid}},
       rightPriceScale:{mode:logScale?PriceScaleMode.Logarithmic:PriceScaleMode.Normal,scaleMargins:{top:0.08,bottom:showVolume?0.25:0.08}},
     });
