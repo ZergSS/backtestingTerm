@@ -174,8 +174,16 @@ async def create_replay(request: Request, body: CreateReplay):
         raise HTTPException(422, "Expected historical start < end <= now")
     if body.end > replay_deadline(body.start):
         raise HTTPException(422, "Replay interval must not exceed three calendar months")
-    if body.start.second or body.start.microsecond:
-        raise HTTPException(422, "Replay start must be minute-aligned")
+    base = Timeframe.S30 if body.timeframe == Timeframe.S30 else Timeframe.M1
+    seconds = 30 if base == Timeframe.S30 else 60
+    if body.start.second % seconds or body.start.microsecond:
+        raise HTTPException(422, "Replay start must align with base interval")
+    if base == Timeframe.S30:
+        if body.exchange != Exchange.BYBIT or body.market != "linear" or not body.symbol.upper().endswith("USDT"):
+            raise HTTPException(422, "30s supports Bybit USDT linear contracts only")
+        today = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        if body.end > today:
+            raise HTTPException(422, "30s replay ends at the last completed UTC day")
     first_end = min(body.end, body.start + timedelta(days=1))
     registry = request.app.state.replays
     try:
@@ -190,7 +198,7 @@ async def create_replay(request: Request, body: CreateReplay):
         async with client:
             provider = MoexProvider(client) if body.exchange == Exchange.MOEX else BybitProvider(client)
             minutes = await until_disconnect(request, request.app.state.history.load(
-                provider, body.exchange, body.market, body.symbol, Timeframe.M1,
+                provider, body.exchange, body.market, body.symbol, base,
                 body.start, first_end,
             ))
         # Include the elapsed part of the opening target bucket, plus a bounded
@@ -202,13 +210,13 @@ async def create_replay(request: Request, body: CreateReplay):
                         transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT]))) as warm_client:
             warm_provider = MoexProvider(warm_client) if body.exchange == Exchange.MOEX else BybitProvider(warm_client)
             prior = await until_disconnect(request, request.app.state.history.load(
-                warm_provider, body.exchange, body.market, body.symbol, Timeframe.M1,
+                warm_provider, body.exchange, body.market, body.symbol, base,
                 warmup, body.start,
             ))
         # Fetch a minute spanning a non-aligned start as part of the replay,
         # not as warmup; normal UI uses minute-aligned dates.
         engine = ReplayEngine(VirtualClock(body.start, body.end, body.speed),
-                              body.exchange, body.timeframe, prior + minutes)
+                              body.exchange, body.timeframe, prior + minutes, base_seconds=seconds)
         engine.initialize_buffer(first_end)
         engine.stream_spec = body
         engine.stream_lock = asyncio.Lock()
@@ -275,7 +283,7 @@ async def extend_replay(request: Request, engine: ReplayEngine):
         async with client:
             provider = MoexProvider(client) if spec.exchange == Exchange.MOEX else BybitProvider(client)
             rows = await until_disconnect(request, request.app.state.history.load(
-                provider, spec.exchange, spec.market, spec.symbol, Timeframe.M1, begin, end,
+                provider, spec.exchange, spec.market, spec.symbol, Timeframe.S30 if engine.base_seconds == 30 else Timeframe.M1, begin, end,
             ))
         engine.append_history(rows, end)
     except ProviderError as exc:
