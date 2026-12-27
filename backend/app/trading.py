@@ -42,7 +42,16 @@ class ProtectionLevels(BaseModel):
     tp_mode: ProtectionMode = "price"
 
 
+class RiskTier(BaseModel):
+    limit: Decimal = Field(gt=0)
+    maintenance_rate: Decimal = Field(ge=0, lt=1)
+    deduction: Decimal = Field(default=D(0), ge=0)
+    max_leverage: Decimal = Field(ge=1)
+
+
 class AccountConfig(BaseModel):
+    use_risk_tiers: bool = False
+    risk_tiers: list[RiskTier] = Field(default_factory=list)
     balance: Decimal = Field(default=D("1000"), gt=0, le=1000000000)
     fee_rate: Decimal = Field(default=D("0.00055"), ge=0, le=D("0.01"))
     maker_fee: Decimal | None = Field(default=None, ge=0, le=D("0.01"))
@@ -102,6 +111,9 @@ class Position:
     order_id: str
     funding_paid: Decimal = D(0)
     entry_liquidity: str = 'taker'
+    trailing_pct: Decimal | None = None
+    trailing_anchor: Decimal | None = None
+    trailing_stop: Decimal | None = None
 
 
 class TradingEngine:
@@ -157,6 +169,21 @@ class TradingEngine:
         self.check_price(tp)
         return sl,tp
 
+    def tier(self, notional):
+        if not self.config.use_risk_tiers:
+            return RiskTier(limit=D("1e30"), maintenance_rate=self.config.maintenance_rate,
+                            max_leverage=self.config.max_leverage)
+        for tier in sorted(self.config.risk_tiers, key=lambda x:x.limit):
+            if notional <= tier.limit:
+                return tier
+        raise ValueError("Position exceeds configured risk tiers")
+
+    def check_risk(self, notional, leverage):
+        tier = self.tier(notional)
+        if leverage > tier.max_leverage or D(1)/leverage <= tier.maintenance_rate+self.fee():
+            raise ValueError("Leverage too high for position risk tier")
+        return tier
+
     def reserved(self):
         return sum((o.request.margin * (1 + o.request.leverage * self.reserve_rate()) for o in self.pending_orders()), D(0))
 
@@ -171,8 +198,7 @@ class TradingEngine:
         self.check_price(request.price)
         if request.sl_mode == 'price': self.check_price(request.stop_loss)
         if request.tp_mode == 'price': self.check_price(request.take_profit)
-        if D(1) / request.leverage <= self.config.maintenance_rate + self.fee():
-            raise ValueError("Leverage too high for configured maintenance margin")
+        self.check_risk(request.margin*request.leverage, request.leverage)
         if len(self.orders) >= 10000:
             raise ValueError("Order history limit reached")
         required = request.margin * (1 + request.leverage * self.reserve_rate())
@@ -248,8 +274,32 @@ class TradingEngine:
 
     def liquidation_price(self, p):
         direction = D(1) if p.side == "long" else D(-1)
-        rate = self.config.maintenance_rate + self.fee()
-        return max(D(0), (direction * p.entry - (p.margin - p.funding_paid) / p.quantity) / (direction - rate))
+        # Isolated-lot tier fixed by entry notional, not account-wide exposure.
+        tier = self.tier(p.entry*p.quantity)
+        rate = tier.maintenance_rate + self.fee()
+        return max(D(0), (direction*p.entry - (p.margin-p.funding_paid+tier.deduction)/p.quantity)/(direction-rate))
+
+    def set_trailing(self, position_id, percent):
+        p = self.positions.get(position_id)
+        if p is None:
+            raise ValueError("Position not found")
+        if percent is not None and (not percent.is_finite() or not D(0)<percent<D(100)):
+            raise ValueError("Trailing distance must be between 0 and 100 percent")
+        p.trailing_pct = percent
+        p.trailing_anchor = (self.mark or p.entry) if percent is not None else None
+        p.trailing_stop = None
+        if percent is not None:
+            self.advance_trailing(p, p.trailing_anchor)
+
+    def advance_trailing(self, p, close):
+        if p.trailing_pct is None:
+            return
+        long = p.side == "long"
+        p.trailing_anchor = max(p.trailing_anchor,close) if long else min(p.trailing_anchor,close)
+        candidate = self.round_price(p.trailing_anchor*(1+(-1 if long else 1)*p.trailing_pct/D(100)),
+                                     ROUND_DOWN if long else ROUND_UP)
+        if candidate > 0:
+            p.trailing_stop = candidate
 
     def breakeven(self, p):
         direction = D(1) if p.side == "long" else D(-1)
@@ -292,6 +342,7 @@ class TradingEngine:
             self.check_price(price)
             quantity = self.quantity_for(r, price)
             self.check_quantity(quantity, price, r.kind)
+            self.check_risk(quantity*price, r.leverage)
         except ValueError as exc:
             order.status, order.reason = 'rejected', str(exc)
             return
@@ -341,6 +392,10 @@ class TradingEngine:
     def _protect(self, p, op, hi, lo, now, same_bar=False, mark_bar=None):
         sl, tp, liq = p.stop_loss, p.take_profit, self.liquidation_price(p)
         long = p.side == "long"
+        trailing = p.trailing_stop
+        reason = 'stop_loss'
+        if trailing is not None and (sl is None or (trailing > sl if long else trailing < sl)):
+            sl, reason = trailing, 'trailing_stop'
         adverse = lo if long else hi
         crossed = lambda level: adverse <= level if long else adverse >= level
         gap = lambda level: min(op, level) if long else max(op, level)
@@ -353,7 +408,7 @@ class TradingEngine:
                     self._close(p, min(mo,liq) if long else max(mo,liq), now, "liquidation")
                     return
             if sl is not None and crossed(sl):
-                self._close(p, sl if same_bar else gap(sl), now, "stop_loss")
+                self._close(p, sl if same_bar else gap(sl), now, reason)
             elif not same_bar and tp is not None and (hi >= tp if long else lo <= tp):
                 self._close(p, max(op,tp) if long else min(op,tp), now, "take_profit")
             return
@@ -361,11 +416,11 @@ class TradingEngine:
         if (op <= liq if long else op >= liq) and not same_bar:
             self._close(p, op, now, "liquidation")
         elif sl is not None and crossed(sl) and (sl > liq if long else sl < liq):
-            self._close(p, sl if same_bar else gap(sl), now, "stop_loss")
+            self._close(p, sl if same_bar else gap(sl), now, reason)
         elif crossed(liq):
             self._close(p, liq if same_bar else gap(liq), now, "liquidation")
         elif sl is not None and crossed(sl):
-            self._close(p, sl if same_bar else gap(sl), now, "stop_loss")
+            self._close(p, sl if same_bar else gap(sl), now, reason)
         elif not same_bar and tp is not None and (hi >= tp if long else lo <= tp):
             self._close(p, max(op, tp) if long else min(op, tp), now, "take_profit")
 
@@ -398,6 +453,8 @@ class TradingEngine:
                 self._close(p, op, candle.close_time, "manual", request[1])
             if p.order_id in self.positions:
                 self._protect(p, op, hi, lo, candle.close_time, mark_bar=mark_bar)
+                if p.order_id in self.positions:
+                    self.advance_trailing(p, close)
         for order in self.pending_orders():
             if candle.open_time < order.created_at:
                 continue
@@ -418,7 +475,7 @@ class TradingEngine:
             pnl = (self.mark - p.entry) * p.quantity * (1 if p.side == "long" else -1) if self.mark is not None else D(0)
             unrealized += pnl
             collateral += max(D(0), p.margin + pnl - p.funding_paid)
-            positions.append({**asdict(p), "liquidation_price": self.liquidation_price(p), "breakeven_price": self.breakeven(p), "unrealized_pnl": pnl,
+            positions.append({**asdict(p), "liquidation_price": self.liquidation_price(p), "breakeven_price": self.breakeven(p), "maintenance_rate": self.tier(p.entry*p.quantity).maintenance_rate, "unrealized_pnl": pnl,
                               "close_pending": p.order_id in self.close_requests})
         pending = self.pending_orders()
         reserved = self.reserved()
