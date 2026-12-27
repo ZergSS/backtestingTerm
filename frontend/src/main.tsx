@@ -8,6 +8,7 @@ import './style.css';
 import { Drawings } from './drawings';
 import { Indicators } from './indicators';
 import { Trading } from './trading';
+import { RiskPreview } from './risk-preview';
 import { Screener } from './screener';
 
 type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number};
@@ -158,6 +159,8 @@ function App() {
   const [indicatorVersion,bumpIndicatorVersion]=useState(0);
   const [fibRequest,setFibRequest]=useState(0);
   const [riskOpen,setRiskOpen]=useState(false);
+  const [riskTab,setRiskTab]=useState<'standalone'|'integrated'>('standalone');
+  const [riskDraft,setRiskDraft]=useState<{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string}|null>(null);
   const [screenerOpen,setScreenerOpen]=useState(false);
   const bottomRef=useRef<HTMLDivElement>(null);
   const [bottomOpen,setBottomOpen]=useState(true);
@@ -555,7 +558,7 @@ function App() {
       <label className="check"><input type="checkbox" checked={showGrid} onChange={e=>setShowGrid(e.target.checked)}/>Сетка</label>
       <label className="check"><input type="checkbox" checked={logScale} onChange={e=>setLogScale(e.target.checked)}/>Логарифмическая шкала</label>
       <button className="secondary" onClick={()=>chart.current?.priceScale('right').applyOptions({autoScale:true})}>Автомасштаб цены</button>
-      {replay&&replayId.current&&((exchange==='moex'&&(market==='shares'||market==='futures'))||(exchange==='bybit'&&(((market==='linear'||market==='spot')&&symbol.trim().toUpperCase().endsWith('USDT'))||(market==='inverse'&&symbol.trim().toUpperCase().endsWith('USD')))))&&<Trading futures={exchange==='moex'&&market==='futures'} moex={exchange==='moex'} spot={market==='spot'||market==='shares'} inverse={market==='inverse'} symbol={symbol.trim()} key={replayId.current} session={replayId.current} host={host} bottom={bottomRef} prices={prices} playing={replay.clock.state==='playing'} current={replay.clock.current} onActive={setTradingActive}/>}
+      {replay&&replayId.current&&((exchange==='moex'&&(market==='shares'||market==='futures'))||(exchange==='bybit'&&(((market==='linear'||market==='spot')&&symbol.trim().toUpperCase().endsWith('USDT'))||(market==='inverse'&&symbol.trim().toUpperCase().endsWith('USD')))))&&<Trading riskDraft={riskDraft?.session===replayId.current?riskDraft:undefined} futures={exchange==='moex'&&market==='futures'} moex={exchange==='moex'} spot={market==='spot'||market==='shares'} inverse={market==='inverse'} symbol={symbol.trim()} key={replayId.current} session={replayId.current} host={host} bottom={bottomRef} prices={prices} playing={replay.clock.state==='playing'} current={replay.clock.current} onActive={setTradingActive}/>}
     </aside>
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь загруженный участок</button>{hasEarlier && <button className="secondary" disabled={busy} onClick={()=>void loadPage()}>Ранее</button>}</div>
       <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}<Indicators host={host} chart={chart} prices={prices} rows={rowsByTime} version={indicatorVersion} scope={exchange+'|'+market+'|'+symbol+'|'+timeframe+'|'+(replay?'replay':'history')} fib={()=>setFibRequest(v=>v+1)}/></div>
@@ -590,7 +593,7 @@ function App() {
       <div ref={bottomRef} className="paper-bottom-host" hidden={!bottomOpen} style={{height:bottomHeight,maxHeight:'55dvh'}}/>
     </div>
     {screenerOpen&&<Screener exchange={exchange} market={market} symbol={symbol} onClose={()=>setScreenerOpen(false)} onSelect={selectScreenerInstrument}/>}
-    <div className="risk-overlay" hidden={!riskOpen} onClick={()=>setRiskOpen(false)}><section className="risk-window" role="dialog" aria-modal={riskOpen?true:undefined} aria-label="Калькулятор риска" onClick={e=>e.stopPropagation()}><div className="risk-heading"><strong>Калькулятор риска · CalcMarj</strong><button className="secondary" onClick={()=>setRiskOpen(false)}>✕</button></div><iframe title="CalcMarj" src="/risk/index.html" sandbox="allow-scripts"/></section></div>
+    <div className="risk-overlay" hidden={!riskOpen} onClick={()=>setRiskOpen(false)}><section className="risk-window" role="dialog" aria-modal={riskOpen?true:undefined} aria-label="Калькулятор риска" onClick={e=>e.stopPropagation()}><div className="risk-heading"><strong>Калькулятор риска · CalcMarj</strong><button className="secondary" onClick={()=>setRiskOpen(false)}>✕</button></div><div className="paper-tabs"><button className={riskTab==='standalone'?'active':'secondary'} onClick={()=>setRiskTab('standalone')}>Автономный CalcMarj</button><button className={riskTab==='integrated'?'active':'secondary'} onClick={()=>setRiskTab('integrated')}>По счёту Replay</button></div><iframe hidden={riskTab!=='standalone'} title="CalcMarj" src="/risk/index.html" sandbox="allow-scripts"/>{riskTab==='integrated'&&riskOpen&&(replay&&replayId.current&&tradingActive&&exchange==='bybit'&&market==='linear'&&symbol.toUpperCase().endsWith('USDT')?<RiskPreview key={replayId.current+'|'+replay.clock.current} session={replayId.current} symbol={symbol} paused={replay.clock.state==='paused'} onApply={order=>{setRiskDraft({...order,session:replayId.current!});setRiskOpen(false);}}/>:<p style={{padding:16}}>Создайте виртуальный счёт Bybit USDT Linear Isolated в Replay.</p>)}</section></div>
     <footer>Исторические свечи · Replay по закрытым минутам</footer>
     {replayDialog && <div className="replay-overlay" onClick={()=>setReplayDialog(false)}>
       <form className="replay-dialog" role="dialog" aria-modal="true" aria-label="Выбрать дату" onClick={e=>e.stopPropagation()} onSubmit={e=>{e.preventDefault();void startReplay();}} onKeyDown={e=>{if(e.key==='Escape')setReplayDialog(false);}}>
