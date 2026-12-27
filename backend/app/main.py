@@ -25,6 +25,7 @@ from app.market_data.loader import HistoryLoader
 from app.models.market import Exchange, Timeframe
 from app.providers.base import ProviderError
 from app.providers.bybit import BybitProvider
+from app.providers.bybit_risk import historical_risk, validate_marks
 from app.providers.moex import MoexProvider
 from app.providers.network import ReliableTransport, RequestPacer
 from app.replay.clock import VirtualClock
@@ -304,6 +305,13 @@ async def extend_replay(request: Request, engine: ReplayEngine):
             rows = await until_disconnect(request, request.app.state.history.load(
                 provider, spec.exchange, spec.market, spec.symbol, Timeframe.S30 if engine.base_seconds == 30 else Timeframe.M1, begin, end,
             ))
+            if engine.trading is not None and engine.trading.config.historical_risk:
+                marks, funding = await until_disconnect(request, historical_risk(provider, spec.symbol.upper(), begin, end))
+                validate_marks(marks, begin, end)
+                if any(t not in marks for t in funding):
+                    raise ProviderError("Missing Mark Price at funding timestamp")
+                engine.trading.risk_marks.update(marks)
+                engine.trading.risk_funding.update(funding)
         engine.append_history(rows, end)
     except ProviderError as exc:
         engine.pause()
@@ -365,7 +373,25 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
         engine.pause()
         limits = await instrument_limits(request, engine)
         config = AccountConfig.model_validate({**body.model_dump(), **limits})
-        return engine.initialize_trading(config)
+        if config.historical_risk:
+            if engine.base_seconds != 60:
+                raise HTTPException(422, "Historical risk requires 1m base replay; use scenario mode for 30s")
+            begin = engine.clock.snapshot().current.replace(second=0, microsecond=0)
+            end = engine.buffered_until
+            try:
+                async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
+                        transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+                    marks, funding = await until_disconnect(request, historical_risk(BybitProvider(client), engine.stream_spec.symbol.upper(), begin, end))
+                validate_marks(marks, begin, end)
+                if any(t not in marks for t in funding):
+                    raise ProviderError("Missing Mark Price at funding timestamp")
+            except ProviderError as exc:
+                raise HTTPException(502, str(exc)) from exc
+        engine.initialize_trading(config)
+        if config.historical_risk:
+            engine.trading.risk_marks.update(marks)
+            engine.trading.risk_funding.update(funding)
+        return engine.trading.snapshot()
 
 
 @app.delete("/api/replay/{session_id}/trading/account")
