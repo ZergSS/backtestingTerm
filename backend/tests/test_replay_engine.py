@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -43,8 +44,11 @@ def test_rewind_and_change_timeframe():
     replay = engine()
     original = replay.seek(START + 3 * MINUTE)
     replay.seek(START + 8 * MINUTE)
-    assert replay.seek(START + 3 * MINUTE) == original
+    rewound = replay.seek(START + 3 * MINUTE)
+    assert rewound.revision == original.revision + 1
+    assert replace(rewound, revision=original.revision) == original
     state = replay.set_timeframe(Timeframe.M1)
+    assert state.revision == rewound.revision + 1
     assert state.clock.current == original.clock.current
     assert len(state.bars) == 3
     assert all(bar.closed for bar in state.bars)
