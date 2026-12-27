@@ -8,6 +8,7 @@ import './style.css';
 import { Drawings } from './drawings';
 import { Indicators } from './indicators';
 import { Trading } from './trading';
+import { Screener } from './screener';
 
 type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number};
 async function replayRequest<T>(url:string, signal:AbortSignal, body?:object):Promise<T>{
@@ -157,6 +158,7 @@ function App() {
   const [indicatorVersion,bumpIndicatorVersion]=useState(0);
   const [fibRequest,setFibRequest]=useState(0);
   const [riskOpen,setRiskOpen]=useState(false);
+  const [screenerOpen,setScreenerOpen]=useState(false);
   const bottomRef=useRef<HTMLDivElement>(null);
   const [bottomOpen,setBottomOpen]=useState(true);
   const [bottomHeight,setBottomHeight]=useState(220);
@@ -381,6 +383,13 @@ function App() {
     void load('1h',{exchange:next,market:nextMarket,symbol:nextSymbol,start:from,end:to});
   }
 
+  function selectScreenerInstrument(next:string,nextMarket:string,nextSymbol:string){
+    if(replayId.current&&!window.confirm('Завершить текущий Replay и открыть выбранный инструмент? Виртуальный счёт и сделки будут удалены.'))return;
+    const now=new Date(),from=dateValue(new Date(+now-30*86400000),zone,next),to=dateValue(now,zone,next);
+    setScreenerOpen(false);setExchange(next);setMarket(nextMarket);setSymbol(nextSymbol);setTimeframe('1h');setStart(from);setEnd(to);
+    void load('1h',{exchange:next,market:nextMarket,symbol:nextSymbol,start:from,end:to});
+  }
+
   function closeReplay(){
     replayPending.current?.abort();replayPending.current=null;
     const id=replayId.current;replayId.current=null;
@@ -504,7 +513,7 @@ function App() {
   }
 
   return <main>
-    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className={riskOpen?"active":"secondary"} aria-expanded={riskOpen} onClick={()=>setRiskOpen(x=>!x)}>Калькулятор риска</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
+    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className={screenerOpen?"active":"secondary"} aria-expanded={screenerOpen} onClick={()=>setScreenerOpen(x=>!x)}>Скринер</button><button className={riskOpen?"active":"secondary"} aria-expanded={riskOpen} onClick={()=>setRiskOpen(x=>!x)}>Калькулятор риска</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
     <div ref={workspaceRef} className={"workspace" + (sidebarOpen ? "" : " collapsed")+(resizing?" resizing":"")} style={{'--sidebar-width':sidebarWidth+'px'} as CSSProperties}>
     {sidebarOpen&&<div className="workspace-splitter" role="separator" aria-label="Ширина правой панели" aria-controls="settings-panel" aria-orientation="vertical" aria-valuemin={230} aria-valuemax={900} aria-valuenow={sidebarWidth} tabIndex={0} title="Перетащите для изменения ширины; двойной клик — сброс"
       onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);resizeDrag.current={pointer:e.pointerId,startX:e.clientX,startWidth:document.getElementById('settings-panel')?.getBoundingClientRect().width??sidebarWidth};setResizing(true);}}
@@ -580,6 +589,7 @@ function App() {
       <div className="paper-bottom-heading"><strong>Торговая панель</strong><button className="secondary" onClick={()=>setBottomOpen(x=>!x)}>{bottomOpen?'Свернуть':'Развернуть'}</button></div>
       <div ref={bottomRef} className="paper-bottom-host" hidden={!bottomOpen} style={{height:bottomHeight,maxHeight:'55dvh'}}/>
     </div>
+    {screenerOpen&&<Screener exchange={exchange} market={market} symbol={symbol} onClose={()=>setScreenerOpen(false)} onSelect={selectScreenerInstrument}/>}
     <div className="risk-overlay" hidden={!riskOpen} onClick={()=>setRiskOpen(false)}><section className="risk-window" role="dialog" aria-modal={riskOpen?true:undefined} aria-label="Калькулятор риска" onClick={e=>e.stopPropagation()}><div className="risk-heading"><strong>Калькулятор риска · CalcMarj</strong><button className="secondary" onClick={()=>setRiskOpen(false)}>✕</button></div><iframe title="CalcMarj" src="/risk/index.html" sandbox="allow-scripts"/></section></div>
     <footer>Исторические свечи · Replay по закрытым минутам</footer>
     {replayDialog && <div className="replay-overlay" onClick={()=>setReplayDialog(false)}>
