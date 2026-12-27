@@ -2,6 +2,7 @@ import asyncio
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from time import monotonic
+import ssl
 
 import httpx
 
@@ -35,6 +36,23 @@ def retry_delay(response, attempt):
     return float(2 ** attempt)
 
 
+def is_tls_failure(error: BaseException) -> bool:
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, ssl.SSLError):
+            return True
+        message = str(error).lower()
+        if any(marker in message for marker in (
+            "certificate_verify_failed", "certificate verify failed",
+            "certificate verification", "self-signed certificate",
+            "ssl:", "tlsv1_alert",
+        )):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
 class ReliableTransport(httpx.AsyncBaseTransport):
     def __init__(self, pacer: RequestPacer, verify=True, attempts=3):
         self.pacer = pacer
@@ -46,8 +64,9 @@ class ReliableTransport(httpx.AsyncBaseTransport):
             await self.pacer.wait()
             try:
                 response = await self.inner.handle_async_request(request)
-            except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError):
-                if attempt + 1 == self.attempts:
+            except (httpx.TimeoutException, httpx.ConnectError,
+                    httpx.ReadError, httpx.RemoteProtocolError) as exc:
+                if attempt + 1 == self.attempts or is_tls_failure(exc):
                     raise
                 await asyncio.sleep(2 ** attempt)
                 continue
