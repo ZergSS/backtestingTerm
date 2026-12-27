@@ -85,8 +85,9 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows,fibReq
   }
   function anchor(x:number,y:number):Anchor|null{
     const time=chart.current?.timeScale().coordinateToTime(x);
-    let price=prices.current?.coordinateToPrice(y);
-    if(typeof time!=='number'||price==null||!Number.isFinite(price))return null;
+    const rawPrice=prices.current?.coordinateToPrice(y);
+    if(typeof time!=='number'||rawPrice==null||!Number.isFinite(rawPrice))return null;
+    let price:number=Number(rawPrice);
     const candle=rows.current.get(time);
     if(magnet&&candle){
       let best=12;
@@ -293,8 +294,7 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows,fibReq
       const shift=(v:Anchor):Anchor=>({time:original.tool==='horizontal'?v.time:v.time+dt,price:original.tool==='vertical'?v.price:v.price+dp});
       let next=d.part==='body'?{...original,a:shift(original.a),b:original.b?shift(original.b):undefined,c:original.c?shift(original.c):undefined}:{...original,[d.part]:a};
       if(isPosition(original.tool)&&next.b&&next.c){
-        if(d.part==='c')next={...next,c:{...next.c,time:next.b.time}};
-        if(d.part==='b')next={...next,c:{...next.c,time:next.b.time}};
+        if(d.part==='c'||d.part==='b')next={...next,c:{...next.c,time:next.b.time}};
         if(!validPosition(next))return;
       }
       d.next=d.before.map(x=>x.id===d.id?next:x);setObjects(d.next);
