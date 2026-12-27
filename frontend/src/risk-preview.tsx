@@ -4,9 +4,9 @@ type Result={margin:string;actual_margin:string;quantity:string;nominal:string;e
 const fmt=(v:unknown)=>v==null?'—':Number(v).toLocaleString('ru-RU',{maximumFractionDigits:10});
 
 export function RiskPreview({session,symbol,market,exchange,paused,onApply}:{session:string;symbol:string;market:string;exchange:string;paused:boolean;onApply:(order:Result['order'])=>void}){
-  const spot=market==='spot'||market==='shares',futures=exchange==='moex'&&market==='futures',inverse=market==='inverse';
+  const spot=market==='spot',futures=exchange==='moex'&&market==='futures',inverse=market==='inverse';
   const currency=exchange==='moex'?'RUB':inverse?symbol.toUpperCase().replace(/USD$/,''):'USDT';
-  const [side,setSide]=useState('long'),[margin,setMargin]=useState(futures?'1':inverse?'0.001':exchange==='moex'?'10000':'10'),[leverage,setLeverage]=useState(spot||futures?'1':'15');
+  const [side,setSide]=useState('long'),[margin,setMargin]=useState(futures?'1':inverse?'0.001':exchange==='moex'?'10000':'10'),[leverage,setLeverage]=useState(spot||futures?'1':exchange==='moex'?'1':'15');
   const [sl,setSl]=useState('2'),[tp,setTp]=useState('4'),[risk,setRisk]=useState('');
   const [result,setResult]=useState<Result|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
   useEffect(()=>{setResult(null);},[session,side,margin,leverage,sl,tp,risk,paused]);
@@ -27,7 +27,7 @@ export function RiskPreview({session,symbol,market,exchange,paused,onApply}:{ses
       <fieldset disabled={busy||!paused} style={{display:'grid',gap:8,border:0,padding:0}}>
         <label>Направление<select value={side} onChange={e=>setSide(e.target.value)}><option value="long">{spot?"BUY":"LONG"}</option>{!spot&&<option value="short">SHORT</option>}</select></label>
         <label>{futures?"Максимум контрактов":(spot?"Максимальная сумма покупки ":"Максимальная маржа ")+currency}<input required type="number" min={futures?1:0.000001} step={futures?1:"any"} value={margin} onChange={e=>setMargin(e.target.value)}/></label>
-        {!spot&&!futures&&<label>Плечо<input required type="number" min="1" max="100" step="1" value={leverage} onChange={e=>setLeverage(e.target.value)}/></label>}
+        {!spot&&!futures&&<label>Плечо<input required type="number" min="1" max={exchange==='moex'?5:100} step="1" value={leverage} onChange={e=>setLeverage(e.target.value)}/></label>}
         <label>SL, % от цены<input required type="number" min="0.000001" max="99.999999" step="any" value={sl} onChange={e=>setSl(e.target.value)}/></label>
         <label>TP, % от цены<input required type="number" min="0.000001" max="99.999999" step="any" value={tp} onChange={e=>setTp(e.target.value)}/></label>
         <label>Лимит риска, % капитала (необязательно)<input type="number" min="0.000001" max="100" step="any" value={risk} onChange={e=>setRisk(e.target.value)} placeholder="Без подбора размера"/></label>
