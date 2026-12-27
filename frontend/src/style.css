@@ -199,3 +199,5 @@ footer { flex: none; font-size: 10px; }
 .trade-modal-window { width:min(1500px,100%); height:86dvh; display:flex; flex-direction:column; min-width:0; background:#111827; border:1px solid #37465b; border-radius:8px; overflow:hidden; }
 .trade-modal-window .paper-bottom-heading { padding:10px 14px; border-bottom:1px solid #293548; flex:none; }
 .trade-modal-window .paper-bottom-host { flex:1; min-height:0; overflow:auto; }
+
+.paper-drag-preview { position:absolute; left:0; right:75px; border-top:2px dashed #e2e8f0; pointer-events:none; z-index:4; }
