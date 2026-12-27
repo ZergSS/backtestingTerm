@@ -61,12 +61,18 @@ class MoexProvider:
                 rows = table["data"]
                 if not rows:
                     return output
+                if block == "securities":
+                    return [dict(zip(table["columns"], row, strict=True)) for row in rows]
                 if rows == previous:
                     raise ProviderError("MOEX pagination did not advance")
                 previous = rows
                 output.extend(dict(zip(table["columns"], row, strict=True)) for row in rows)
-            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-                raise ProviderError("Invalid or unavailable MOEX response") from exc
+            except httpx.HTTPStatusError as exc:
+                raise ProviderError(f"MOEX HTTP {exc.response.status_code}: {exc.request.url.host}") from exc
+            except httpx.RequestError as exc:
+                raise ProviderError(f"MOEX connection error ({type(exc).__name__}): {exc}") from exc
+            except (ValueError, KeyError, TypeError) as exc:
+                raise ProviderError(f"MOEX invalid {block} response ({type(exc).__name__}): {exc}") from exc
         raise ProviderError("MOEX pagination limit exceeded")
 
     async def get_instruments(self, market: str) -> list[Instrument]:
