@@ -1,0 +1,95 @@
+"""Calendar-aligned replay candles built only from available minute bars."""
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from app.models.market import Candle, Exchange, Timeframe
+from app.replay.clock import utc
+
+MINUTES = {
+    Timeframe.M1: 1, Timeframe.M5: 5, Timeframe.M15: 15,
+    Timeframe.M30: 30, Timeframe.H1: 60, Timeframe.H4: 240,
+}
+
+
+def bucket_bounds(value: datetime, exchange: Exchange,
+                  timeframe: Timeframe) -> tuple[datetime, datetime]:
+    zone = ZoneInfo("Europe/Moscow") if exchange == Exchange.MOEX else UTC
+    local = utc(value).astimezone(zone)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    if timeframe in MINUTES:
+        interval = MINUTES[timeframe]
+        minute = local.hour * 60 + local.minute
+        start = midnight + timedelta(minutes=minute // interval * interval)
+        end = start + timedelta(minutes=interval)
+    elif timeframe == Timeframe.D1:
+        start, end = midnight, midnight + timedelta(days=1)
+    elif timeframe == Timeframe.W1:
+        start = midnight - timedelta(days=midnight.weekday())
+        end = start + timedelta(days=7)
+    else:
+        start = midnight.replace(day=1)
+        end = start.replace(year=start.year + (start.month == 12),
+                            month=start.month % 12 + 1)
+    return start.astimezone(UTC), end.astimezone(UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayBar:
+    candle: Candle
+    available_at: datetime
+    closed: bool
+
+
+class TimeframeAggregator:
+    """Single instrument, ordered nonoverlapping minute bars.
+
+    No synthetic bars for gaps. Calendar boundaries are provisional for MOEX
+    until exchange session calendars are implemented.
+    """
+
+    def __init__(self, exchange: Exchange, timeframe: Timeframe):
+        self.exchange = exchange
+        self.timeframe = timeframe
+        self._bars: list[ReplayBar] = []
+        self._last_close: datetime | None = None
+
+    def ingest(self, minute: Candle, as_of: datetime) -> ReplayBar:
+        as_of = utc(as_of)
+        if minute.close_time > as_of:
+            raise ValueError("Future minute candle")
+        if (minute.close_time - minute.open_time != timedelta(minutes=1)
+                or minute.open_time.second or minute.open_time.microsecond):
+            raise ValueError("Expected aligned one-minute candle")
+        if self._last_close is not None and minute.open_time < self._last_close:
+            raise ValueError("Overlapping or unordered minute candle")
+        start, end = bucket_bounds(minute.open_time, self.exchange, self.timeframe)
+        if minute.close_time > end:
+            raise ValueError("Minute crosses target boundary")
+        previous = self._bars[-1] if self._bars else None
+        if previous and previous.candle.open_time == start:
+            old = previous.candle
+            candle = Candle(open_time=start, close_time=end, open=old.open,
+                            high=max(old.high, minute.high), low=min(old.low, minute.low),
+                            close=minute.close, volume=old.volume + minute.volume)
+        else:
+            candle = Candle(open_time=start, close_time=end, open=minute.open,
+                            high=minute.high, low=minute.low, close=minute.close,
+                            volume=minute.volume)
+        bar = ReplayBar(candle, minute.close_time, end <= minute.close_time)
+        if previous and previous.candle.open_time == start:
+            self._bars[-1] = bar
+        else:
+            if previous and not previous.closed:
+                self._bars[-1] = ReplayBar(previous.candle, previous.available_at, True)
+            self._bars.append(bar)
+        self._last_close = minute.close_time
+        return bar
+
+    def snapshot(self, as_of: datetime) -> tuple[ReplayBar, ...]:
+        as_of = utc(as_of)
+        if self._last_close is not None and as_of < self._last_close:
+            raise ValueError("Cannot inspect past state; rebuild aggregator")
+        return tuple(ReplayBar(bar.candle, bar.available_at,
+                               bar.candle.close_time <= as_of)
+                     for bar in self._bars)
