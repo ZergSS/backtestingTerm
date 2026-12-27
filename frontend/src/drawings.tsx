@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type RefObject, type PointerEvent as ReactPointerEvent } from 'react';
 import { type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts';
 
-type Tool = 'cursor'|'horizontal'|'vertical'|'trend'|'ray'|'rectangle'|'measure';
+type Tool = 'cursor'|'horizontal'|'vertical'|'trend'|'ray'|'rectangle'|'measure'|'fib'|'channel';
 type Anchor = {time:number;price:number};
-type Drawing = {id:number;tool:Exclude<Tool,'cursor'>;a:Anchor;b?:Anchor;color:string;width:number;dash:boolean};
+type Drawing = {id:number;tool:Exclude<Tool,'cursor'>;a:Anchor;b?:Anchor;c?:Anchor;color:string;width:number;dash:boolean};
 const tools: {id:Tool;icon:string;label:string}[] = [
   {id:'cursor',icon:'✛',label:'Курсор'},
   {id:'horizontal',icon:'─',label:'Горизонтальная линия'},
@@ -12,6 +12,8 @@ const tools: {id:Tool;icon:string;label:string}[] = [
   {id:'ray',icon:'↦',label:'Горизонтальный луч'},
   {id:'rectangle',icon:'▭',label:'Прямоугольник'},
   {id:'measure',icon:'↔',label:'Линейка'},
+  {id:'fib',icon:'Fib',label:'Уровни Фибоначчи'},
+  {id:'channel',icon:'∥',label:'Параллельный канал'},
 ];
 type XY={x:number;y:number};
 type Props={
@@ -35,20 +37,21 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
   const [objects,setObjects]=useState<Drawing[]>([]);
   const [selected,setSelected]=useState<number|null>(null);
   const [draft,setDraft]=useState<Anchor|null>(null);
+  const [second,setSecond]=useState<Anchor|null>(null);
   const [preview,setPreview]=useState<Anchor|null>(null);
   const [color,setColor]=useState('#eab308');
   const [width,setWidth]=useState(2);
   const [dash,setDash]=useState(false);
   const [locked,setLocked]=useState(false);
   const [magnet,setMagnet]=useState(false);
-  const drag=useRef<{id:number;part:'a'|'b'|'body';origin:Anchor;before:Drawing[];original:Drawing;next:Drawing[];pointer:number}|null>(null);
+  const drag=useRef<{id:number;part:'a'|'b'|'c'|'body';origin:Anchor;before:Drawing[];original:Drawing;next:Drawing[];pointer:number}|null>(null);
   const sequence=useRef(0);
   const undo=useRef<Drawing[][]>([]);
   const scopes=useRef(new Map<string,Drawing[]>());
   const scope=instrument+'|'+mode;
   const currentScope=useRef(scope);
-  const state=useRef({objects,selected,draft,preview,tool,color,width,dash,picking});
-  state.current={objects,selected,draft,preview,tool,color,width,dash,picking};
+  const state=useRef({objects,selected,draft,second,preview,tool,color,width,dash,picking});
+  state.current={objects,selected,draft,second,preview,tool,color,width,dash,picking};
   function commit(next:Drawing[]){
     undo.current.push(objects);if(undo.current.length>50)undo.current.shift();
     scopes.current.set(scope,next);setObjects(next);
@@ -56,11 +59,11 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
   useEffect(()=>{
     drag.current=null;
     currentScope.current=scope;
-    setObjects(scopes.current.get(scope)??[]);setSelected(null);setDraft(null);setPreview(null);
+    setObjects(scopes.current.get(scope)??[]);setSelected(null);setDraft(null);setSecond(null);setPreview(null);
     setTool('cursor');undo.current=[];
   },[scope]);
-  useEffect(()=>{if(picking){setTool('cursor');setDraft(null);setPreview(null);}},[picking]);
-  function cancel(){setTool('cursor');setDraft(null);setPreview(null);}
+  useEffect(()=>{if(picking){setTool('cursor');setDraft(null);setSecond(null);setPreview(null);}},[picking]);
+  function cancel(){setTool('cursor');setDraft(null);setSecond(null);setPreview(null);}
   function remove(){if(selected!==null&&!locked){commit(objects.filter(x=>x.id!==selected));setSelected(null);}}
   function revert(){if(locked)return;const previous=undo.current.pop();if(previous){scopes.current.set(scope,previous);setObjects(previous);setSelected(null);}}
   function style(change:Partial<Pick<Drawing,'color'|'width'|'dash'>>){
@@ -90,6 +93,16 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
     return {w:chart.current?.timeScale().width()??node?.clientWidth??0,
             h:chart.current?.panes()[0]?.getHeight()??node?.clientHeight??0};
   }
+  const fibLevels=[0,.236,.382,.5,.618,.786,1];
+  function channelPoints(d:Drawing){
+    if(!d.b||!d.c||d.a.time===d.b.time)return null;
+    const slope=(d.b.price-d.a.price)/(d.b.time-d.a.time);
+    const offset=d.c.price-(d.a.price+slope*(d.c.time-d.a.time));
+    const a=project(d.a),b=project(d.b);
+    const c=project({...d.a,price:d.a.price+offset}),e=project({...d.b,price:d.b.price+offset});
+    const m=project({...d.a,price:d.a.price+offset/2}),n=project({...d.b,price:d.b.price+offset/2});
+    return a&&b&&c&&e&&m&&n?{a,b,c,e,m,n}:null;
+  }
   function segments(d:Drawing,w:number,h:number):[XY,XY][]{
     const a=project(d.a),b=d.b?project(d.b):null;
     if(d.tool==='horizontal'){
@@ -100,6 +113,16 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
     if(d.tool==='vertical')return [[{x:a.x,y:0},{x:a.x,y:h}]];
     if(d.tool==='ray')return [[a,{x:w,y:a.y}]];
     if(!b)return [];
+    if(d.tool==='fib'&&d.b){
+      return fibLevels.flatMap(level=>{
+        const y=prices.current?.priceToCoordinate(d.a.price+(d.b!.price-d.a.price)*level);
+        return y==null?[]:[[{x:Math.min(a.x,b.x),y},{x:Math.max(a.x,b.x),y}] as [XY,XY]];
+      });
+    }
+    if(d.tool==='channel'){
+      const p=channelPoints(d);
+      return p?[[p.a,p.b],[p.c,p.e],[p.a,p.c],[p.b,p.e]]:[[a,b]];
+    }
     if(d.tool==='rectangle')return [[a,{x:b.x,y:a.y}],[{x:b.x,y:a.y},b],[b,{x:a.x,y:b.y}],[{x:a.x,y:b.y},a]];
     return [[a,b]];
   }
@@ -113,7 +136,7 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
         const {w,h}=dimensions(),dpr=window.devicePixelRatio||1;
         const s=state.current;
         const list=[...s.objects];
-        if(s.draft&&s.preview&&s.tool!=='cursor')list.push({id:-1,tool:s.tool,a:s.draft,b:s.preview,color:s.color,width:s.width,dash:true});
+        if(s.draft&&s.preview&&s.tool!=='cursor')list.push({id:-1,tool:s.tool,a:s.draft,b:s.second??s.preview,c:s.second?s.preview:undefined,color:s.color,width:s.width,dash:true});
         const shapes=list.map(d=>({d,lines:segments(d,w,h)}));
         const signature=JSON.stringify([w,h,dpr,s.selected,shapes]);
         if(signature!==previous){
@@ -144,8 +167,26 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
                 ctx.restore();
               }
             }
+            if(d.tool==='channel'){
+              const p=channelPoints(d);
+              if(p){
+                ctx.save();ctx.globalAlpha=.10;ctx.beginPath();
+                ctx.moveTo(p.a.x,p.a.y);ctx.lineTo(p.b.x,p.b.y);ctx.lineTo(p.e.x,p.e.y);ctx.lineTo(p.c.x,p.c.y);ctx.closePath();ctx.fill();
+                ctx.globalAlpha=.55;ctx.lineWidth=Math.max(1,d.width*.75);ctx.setLineDash([5,4]);
+                ctx.beginPath();ctx.moveTo(p.m.x,p.m.y);ctx.lineTo(p.n.x,p.n.y);ctx.stroke();ctx.restore();
+              }
+            }
+            if(d.tool==='fib'&&d.b&&lines.length){
+              ctx.save();ctx.font='11px system-ui';ctx.setLineDash([]);
+              for(const level of fibLevels){
+                const price=d.a.price+(d.b.price-d.a.price)*level;
+                const y=prices.current?.priceToCoordinate(price);
+                if(y!=null){ctx.globalAlpha=level===.5?.7:1;ctx.fillText((level*100).toFixed(1)+'%  '+Number(price.toPrecision(8)),Math.max(4,Math.min(w-120,lines[0][0].x+4)),y-4);}
+              }
+              ctx.restore();
+            }
             if(d.id===s.selected){
-              ctx.setLineDash([]);for(const point of [project(d.a),d.b&&project(d.b)])if(point){ctx.beginPath();ctx.arc(point.x,point.y,4,0,Math.PI*2);ctx.fill();}
+              ctx.setLineDash([]);for(const point of [project(d.a),d.b&&project(d.b),d.c&&project(d.c)])if(point){ctx.beginPath();ctx.arc(point.x,point.y,4,0,Math.PI*2);ctx.fill();}
             }
             if(d.tool==='measure'&&d.b&&lines.length){
               const b=project(d.b);
@@ -168,7 +209,7 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
     const ordered=[...objects].reverse();
     const active=ordered.find(d=>d.id===selected);
     if(active){
-      for(const part of ['a','b'] as const){
+      for(const part of ['a','b','c'] as const){
         const value=active[part],q=value&&project(value);
         if(q&&Math.hypot(p.x-q.x,p.y-q.y)<=9)return {d:active,part};
       }
@@ -192,8 +233,12 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
       return;
     }
     const a=anchor(p.x,p.y);if(!a)return;
-    if((tool==='trend'||tool==='rectangle'||tool==='measure')&&!draft){setDraft(a);setPreview(a);return;}
-    const d:Drawing={id:++sequence.current,tool,a:draft??a,b:draft?a:undefined,color,width,dash};
+    if((tool==='trend'||tool==='rectangle'||tool==='measure'||tool==='fib'||tool==='channel')&&!draft){setDraft(a);setPreview(a);return;}
+    if(tool==='channel'&&draft&&!second){
+      if(a.time===draft.time)return;
+      setSecond(a);setPreview(a);return;
+    }
+    const d:Drawing={id:++sequence.current,tool,a:draft??a,b:second??(draft?a:undefined),c:second?a:undefined,color,width,dash};
     commit([...objects,d]);setSelected(d.id);cancel();
   }
   function pointerMove(event:ReactPointerEvent<HTMLCanvasElement>){
@@ -202,7 +247,7 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
       const original=d.original;
       const dt=a.time-d.origin.time,dp=a.price-d.origin.price;
       const shift=(v:Anchor):Anchor=>({time:original.tool==='horizontal'?v.time:v.time+dt,price:original.tool==='vertical'?v.price:v.price+dp});
-      const next=d.part==='body'?{...original,a:shift(original.a),b:original.b?shift(original.b):undefined}:{...original,[d.part]:a};
+      const next=d.part==='body'?{...original,a:shift(original.a),b:original.b?shift(original.b):undefined,c:original.c?shift(original.c):undefined}:{...original,[d.part]:a};
       d.next=d.before.map(x=>x.id===d.id?next:x);setObjects(d.next);
     }else if(draft)setPreview(a);
   }
@@ -241,7 +286,7 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
   const active=objects.find(d=>d.id===selected);
   return <>
     <div className="drawing-toolbar" aria-label="Графические инструменты">
-      {tools.map(t=><button key={t.id} title={t.label} aria-label={t.label} aria-pressed={tool===t.id} className={tool===t.id?'active':'secondary'} disabled={picking||!count||(locked&&t.id!=='cursor')} onClick={()=>{setTool(t.id);setDraft(null);setPreview(null);}}>{t.icon}</button>)}
+      {tools.map(t=><button key={t.id} title={t.label} aria-label={t.label} aria-pressed={tool===t.id} className={tool===t.id?'active':'secondary'} disabled={picking||!count||(locked&&t.id!=='cursor')} onClick={()=>{setTool(t.id);setDraft(null);setSecond(null);setPreview(null);}}>{t.icon}</button>)}
       <button className={magnet?'active':'secondary'} title="Магнитная привязка к OHLC" aria-pressed={magnet} onClick={()=>setMagnet(!magnet)}>🧲</button>
       <button className="secondary" title="Отменить действие" disabled={locked||!undo.current.length} onClick={revert}>↶</button>
       <button className="secondary" title="Удалить выбранный объект" disabled={locked||selected===null} onClick={remove}>⌫</button>
@@ -250,7 +295,7 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
     </div>
     <div className="drawing-layer">
       <canvas ref={canvas} className="drawing-canvas" style={{pointerEvents:!picking&&!locked&&tool!=='cursor'?'auto':'none'}} onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={()=>finishDrag()} onPointerCancel={()=>finishDrag(true)} onLostPointerCapture={()=>finishDrag()}/>
-      {tool!=='cursor'&&<div className="drawing-hint">{tools.find(x=>x.id===tool)?.label} · {draft?'Выберите вторую точку':'Выберите точку'} <button className="secondary" onClick={cancel}>Отмена</button></div>}
+      {tool!=='cursor'&&<div className="drawing-hint">{tools.find(x=>x.id===tool)?.label} · {second?'Выберите ширину канала':draft?'Выберите вторую точку':'Выберите точку'} <button className="secondary" onClick={cancel}>Отмена</button></div>}
       {active&&<div className="drawing-style">
         <span>{tools.find(x=>x.id===active.tool)?.label}</span>
         <input aria-label="Цвет линии" type="color" value={active.color} disabled={locked} onChange={e=>{setColor(e.target.value);style({color:e.target.value});}}/>
