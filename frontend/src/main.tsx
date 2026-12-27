@@ -6,6 +6,7 @@ import {
 } from 'lightweight-charts';
 import './style.css';
 import { Drawings } from './drawings';
+import { Indicators } from './indicators';
 
 type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number};
 async function replayRequest<T>(url:string, signal:AbortSignal, body?:object):Promise<T>{
@@ -151,6 +152,8 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState('');
   const [count, setCount] = useState(0);
+  const [indicatorVersion,bumpIndicatorVersion]=useState(0);
+  const [fibRequest,setFibRequest]=useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(saved.sidebarOpen !== false);
   const [showVolume, setShowVolume] = useState(saved.showVolume !== false);
   const [showGrid, setShowGrid] = useState(saved.showGrid !== false);
@@ -266,7 +269,7 @@ function App() {
     pending.current = null;
     history.current = null;setHasEarlier(false);
     setBusy(false);setLoaded('');setCount(0);
-    rowsByTime.current.clear();latest.current=null;setHover(null);
+    rowsByTime.current.clear();bumpIndicatorVersion(v=>v+1);latest.current=null;setHover(null);
     prices.current?.setData([]);volumes.current?.setData([]);
     setStatus('Параметры изменены. Загрузите историю.');
   }
@@ -310,7 +313,7 @@ function App() {
         prices.current?.setData(merged.map(([time,row])=>({time:time as UTCTimestamp,open:row.open,high:row.high,low:row.low,close:row.close})));
         volumes.current?.setData(merged.map(([time,row])=>({time:time as UTCTimestamp,value:row.volume,color:row.close>=row.open?'#26a69a88':'#ef535088'})));
         latest.current=merged[merged.length-1]?.[1]??null;
-        setHover(latest.current);setCount(merged.length);
+        setHover(latest.current);setCount(merged.length);bumpIndicatorVersion(v=>v+1);
         session.cursor=begin;
         setCoverage(Math.min(100,Math.round((session.end-begin)/(session.end-session.from)*100)));
         setHasEarlier(begin>session.from);
@@ -394,7 +397,7 @@ function App() {
     }else if(!delta){
       latest.current=null;replayCursor.current=null;
     }
-    setHover(latest.current);setCount(rowsByTime.current.size);setReplay({...state,bars:[]});
+    setHover(latest.current);setCount(rowsByTime.current.size);if(rows.length||!delta)bumpIndicatorVersion(v=>v+1);setReplay({...state,bars:[]});
     setReplaySpeed(state.clock.speed);setSkipGaps(state.skip_gaps);setTimeframe(state.timeframe);
     if(reset || (!oldSize && rows.length)){
       chart.current?.priceScale('right').applyOptions({autoScale:true});
@@ -508,10 +511,10 @@ function App() {
       <button className="secondary" onClick={()=>chart.current?.priceScale('right').applyOptions({autoScale:true})}>Автомасштаб цены</button>
     </aside>
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь загруженный участок</button>{hasEarlier && <button className="secondary" disabled={busy} onClick={()=>void loadPage()}>Ранее</button>}</div>
-      <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}</div>
+      <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}<Indicators chart={chart} prices={prices} rows={rowsByTime} version={indicatorVersion} scope={exchange+'|'+market+'|'+symbol+'|'+timeframe+'|'+(replay?'replay':'history')} fib={()=>setFibRequest(v=>v+1)}/></div>
       <div className="ohlcv">{hover ? <><span>{formatTime(Math.floor(Date.parse(hover.open_time)/1000) as UTCTimestamp,zone,exchange)}</span>{(["open","high","low","close"] as const).map((key,i)=><span key={key}>{["O","H","L","C"][i]} <b>{hover[key].toFixed(precision.current)}</b></span>)}<span>V <b>{hover.volume.toLocaleString("ru-RU",{maximumFractionDigits:8})}</b></span></> : "OHLCV —"}</div>
       {picking&&<div className="pick-banner">Выберите свечу на графике <button className="secondary" onClick={()=>{cancelPick();setStatus("Выбор свечи отменён.");}}>Отмена</button></div>}
-      <div className="drawing-workspace"><Drawings chart={chart} prices={prices} instrument={exchange+"|"+market+"|"+symbol.trim().toUpperCase()} mode={replay?"replay":"history"} picking={picking||replayBusy} count={count} rows={rowsByTime}/><div className={"chart"+(picking?" picking":"")} ref={host}/></div>
+      <div className="drawing-workspace"><Drawings chart={chart} prices={prices} instrument={exchange+"|"+market+"|"+symbol.trim().toUpperCase()} mode={replay?"replay":"history"} picking={picking||replayBusy} count={count} rows={rowsByTime} fibRequest={fibRequest}/><div className={"chart"+(picking?" picking":"")} ref={host}/></div>
       {(replay||replayBusy)&&<div className="replay-controls">
         {!replay ? <span>Подготовка Replay…</span> : <>
           <button className="secondary" disabled={replayBusy} onClick={openReplayDialog}>Выбрать дату</button>
