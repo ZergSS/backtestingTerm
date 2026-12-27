@@ -17,7 +17,10 @@ def bucket_bounds(value: datetime, exchange: Exchange,
     zone = ZoneInfo("Europe/Moscow") if exchange == Exchange.MOEX else UTC
     local = utc(value).astimezone(zone)
     midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
-    if timeframe in MINUTES:
+    if timeframe == Timeframe.S30:
+        start = local.replace(second=local.second // 30 * 30, microsecond=0)
+        end = start + timedelta(seconds=30)
+    elif timeframe in MINUTES:
         interval = MINUTES[timeframe]
         minute = local.hour * 60 + local.minute
         start = midnight + timedelta(minutes=minute // interval * interval)
@@ -48,7 +51,9 @@ class TimeframeAggregator:
     until exchange session calendars are implemented.
     """
 
-    def __init__(self, exchange: Exchange, timeframe: Timeframe):
+    def __init__(self, exchange: Exchange, timeframe: Timeframe,
+                 base_seconds: int = 60):
+        self.base_seconds = base_seconds
         self.exchange = exchange
         self.timeframe = timeframe
         self._bars: list[ReplayBar] = []
@@ -58,9 +63,9 @@ class TimeframeAggregator:
         as_of = utc(as_of)
         if minute.close_time > as_of:
             raise ValueError("Future minute candle")
-        if (minute.close_time - minute.open_time != timedelta(minutes=1)
-                or minute.open_time.second or minute.open_time.microsecond):
-            raise ValueError("Expected aligned one-minute candle")
+        if (minute.close_time - minute.open_time != timedelta(seconds=self.base_seconds)
+                or minute.open_time.second % self.base_seconds or minute.open_time.microsecond):
+            raise ValueError("Expected aligned base candle")
         if self._last_close is not None and minute.open_time < self._last_close:
             raise ValueError("Overlapping or unordered minute candle")
         start, end = bucket_bounds(minute.open_time, self.exchange, self.timeframe)
