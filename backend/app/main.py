@@ -16,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import Settings
-from app.trading import AccountConfig, OrderRequest, ProtectionLevels
+from app.trading import AccountConfig, OrderRequest, ProtectionLevels, RiskTier
 from pydantic import BaseModel, Field
 from decimal import Decimal
 from app.cache.candles import CandleCache
@@ -372,7 +372,21 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
             raise HTTPException(409, "Account already initialized")
         engine.pause()
         limits = await instrument_limits(request, engine)
-        config = AccountConfig.model_validate({**body.model_dump(), **limits})
+        tiers = []
+        if body.use_risk_tiers:
+            async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
+                    transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+                try:
+                    result = await BybitProvider(client)._get("/v5/market/risk-limit",
+                        {"category":"linear","symbol":engine.stream_spec.symbol.upper()})
+                    tiers = [RiskTier(limit=row["riskLimitValue"], maintenance_rate=row["maintenanceMargin"],
+                        deduction=row.get("mmDeduction") or 0, max_leverage=row["maxLeverage"])
+                        for row in result["list"] if row["symbol"] == engine.stream_spec.symbol.upper()]
+                    if not tiers:
+                        raise ValueError("Empty risk tiers")
+                except (ProviderError, ValueError, KeyError, TypeError) as exc:
+                    raise HTTPException(502, "Current risk tiers unavailable") from exc
+        config = AccountConfig.model_validate({**body.model_dump(), **limits, "risk_tiers":tiers})
         if config.historical_risk:
             if engine.base_seconds != 60:
                 raise HTTPException(422, "Historical risk requires 1m base replay; use scenario mode for 30s")
@@ -565,6 +579,25 @@ async def position_breakeven(request: Request, session_id: str, position_id: str
             raise HTTPException(422, "Pause replay before moving stop")
         try:
             account.set_breakeven(position_id)
+            return account.snapshot()
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+
+class TrailingRequest(BaseModel):
+    percent: Decimal | None = Field(default=None, gt=0, lt=100)
+
+
+@app.patch("/api/replay/{session_id}/trading/positions/{position_id}/trailing")
+async def update_trailing(request: Request, session_id: str, position_id: str, body: TrailingRequest):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        account = active_account(engine)
+        state = engine.snapshot()
+        if state.clock.state != "paused":
+            raise HTTPException(422, "Pause replay before changing trailing stop")
+        try:
+            account.set_trailing(position_id, body.percent)
             return account.snapshot()
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
