@@ -10,7 +10,7 @@ import certifi
 import httpx
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -19,6 +19,7 @@ from app.config import Settings
 from app.trading import AccountConfig, OrderRequest, ProtectionLevels, RiskTier
 from app.risk_preview import RiskPreviewRequest, preview
 from app.statistics import report
+from app.statistics_export import export_csv
 from pydantic import BaseModel, Field
 from decimal import Decimal
 from app.cache.candles import CandleCache
@@ -480,6 +481,31 @@ async def trading_statistics(request: Request, session_id: str):
             result["curve"].append(curve[-1])
         result["sample_count"] = len(curve)
         return result
+
+
+@app.get("/api/replay/{session_id}/trading/export/{kind}")
+async def trading_export(request: Request, session_id: str, kind: str):
+    if kind not in ("trades", "equity", "statistics"):
+        raise HTTPException(422, "Unsupported export kind")
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        account = active_account(engine)
+        state = engine.snapshot()
+        spec = engine.stream_spec
+        currency = ("RUB" if engine.exchange == Exchange.MOEX else
+                    spec.symbol.upper()[:-3] if spec.market == "inverse" else "USDT")
+        metadata = dict(exchange=engine.exchange.value, market=spec.market,
+                        symbol=spec.symbol, currency=currency, as_of=state.clock.current)
+        trades = [dict(t) for t in account.trades]
+        points = tuple(engine.equity_history)
+        initial = account.config.balance
+    # Serialize a consistent snapshot outside the replay lock.
+    payload = await asyncio.to_thread(export_csv, kind, trades, points, initial, metadata,
+                                      252 if engine.exchange == Exchange.MOEX else 365,
+                                      "Europe/Moscow" if engine.exchange == Exchange.MOEX else "UTC")
+    return Response(payload, media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{kind}.csv"',
+                             "Cache-Control": "no-store"})
 
 
 @app.post("/api/replay/{session_id}/trading/risk-preview")
