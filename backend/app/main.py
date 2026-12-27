@@ -172,8 +172,9 @@ async def until_disconnect(request: Request, operation):
 async def create_replay(request: Request, body: CreateReplay):
     if not body.start < body.end <= datetime.now(UTC):
         raise HTTPException(422, "Expected historical start < end <= now")
-    if body.end - body.start > timedelta(days=7):
-        raise HTTPException(422, "Replay is currently limited to seven days")
+    if body.start.second or body.start.microsecond:
+        raise HTTPException(422, "Replay start must be minute-aligned")
+    first_end = min(body.end, body.start + timedelta(days=1))
     registry = request.app.state.replays
     try:
         registry.reserve()
@@ -188,10 +189,8 @@ async def create_replay(request: Request, body: CreateReplay):
             provider = MoexProvider(client) if body.exchange == Exchange.MOEX else BybitProvider(client)
             minutes = await until_disconnect(request, request.app.state.history.load(
                 provider, body.exchange, body.market, body.symbol, Timeframe.M1,
-                body.start, body.end,
+                body.start, first_end,
             ))
-        if not minutes:
-            raise HTTPException(422, "No minute candles in replay interval")
         # Include the elapsed part of the opening target bucket, plus a bounded
         # minute warmup for the chart. Never publish minutes after virtual time.
         bucket_start, _ = bucket_bounds(body.start, body.exchange, body.timeframe)
@@ -208,6 +207,9 @@ async def create_replay(request: Request, body: CreateReplay):
         # not as warmup; normal UI uses minute-aligned dates.
         engine = ReplayEngine(VirtualClock(body.start, body.end, body.speed),
                               body.exchange, body.timeframe, prior + minutes)
+        engine.initialize_buffer(first_end)
+        engine.stream_spec = body
+        engine.stream_lock = asyncio.Lock()
         state = engine.snapshot()
         return {"id": registry.add(engine), "state": state}
     except ValueError as exc:
@@ -227,13 +229,26 @@ def replay_engine(request: Request, session_id: str):
 
 @app.get("/api/replay/{session_id}")
 async def replay_state(request: Request, session_id: str):
-    return replay_engine(request, session_id).snapshot()
+    engine = replay_engine(request, session_id)
+    async with engine.stream_lock:
+        state = engine.snapshot()
+        if (state.clock.state == "playing" and
+                engine.buffered_until - state.clock.current <= timedelta(hours=4)):
+            await extend_replay(request, engine)
+            state = engine.snapshot()
+        return state
 
 
 @app.post("/api/replay/{session_id}/command")
 async def replay_command(request: Request, session_id: str, body: ReplayCommand):
     try:
-        return apply_command(replay_engine(request, session_id), body)
+        engine = replay_engine(request, session_id)
+        async with engine.stream_lock:
+            if body.action in ("step", "step_bar", "play"):
+                state = engine.snapshot()
+                if engine.buffered_until - state.clock.current <= timedelta(hours=4):
+                    await extend_replay(request, engine)
+            return apply_command(engine, body)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -242,3 +257,25 @@ async def replay_command(request: Request, session_id: str, body: ReplayCommand)
 async def delete_replay(request: Request, session_id: str):
     request.app.state.replays.delete(session_id)
     return {"deleted": True}
+
+
+async def extend_replay(request: Request, engine: ReplayEngine):
+    """Fetch one verified day, including empty trading intervals."""
+    begin = engine.buffered_until
+    end = min(engine.clock.end, begin + timedelta(days=1))
+    if begin >= end:
+        return
+    spec = engine.stream_spec
+    client = (moex_client(request) if spec.exchange == Exchange.MOEX else
+              httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
+                  transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])))
+    try:
+        async with client:
+            provider = MoexProvider(client) if spec.exchange == Exchange.MOEX else BybitProvider(client)
+            rows = await until_disconnect(request, request.app.state.history.load(
+                provider, spec.exchange, spec.market, spec.symbol, Timeframe.M1, begin, end,
+            ))
+        engine.append_history(rows, end)
+    except ProviderError as exc:
+        engine.pause()
+        raise HTTPException(502, str(exc)) from exc
