@@ -1,0 +1,95 @@
+"""Read-only scenario preview for isolated USDT linear replay."""
+from decimal import Decimal as D
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from app.trading import TradingEngine, OrderRequest
+
+
+class RiskPreviewRequest(BaseModel):
+    side: Literal["long", "short"]
+    margin: D = Field(gt=0, le=1000000000)
+    leverage: int = Field(ge=1, le=100)
+    stop_pct: D = Field(gt=0, lt=100)
+    target_pct: D = Field(gt=0, lt=100)
+    risk_pct: D | None = Field(default=None, gt=0, le=100)
+
+
+def preview(account, body, now):
+    if type(account) is not TradingEngine or account.config.margin_mode != "isolated":
+        raise ValueError("Integrated preview supports USDT linear isolated accounts only")
+    if account.mark is None or account.mark <= 0:
+        raise ValueError("No current replay price")
+    state = account.snapshot()
+    available = account.available()
+    equity = state["equity"]
+    # A fresh engine uses the very same sizing, tick rounding, fee,
+    # protection and liquidation methods without mutating the live account.
+    def simulate(margin):
+        model = TradingEngine(account.config, now, account.mark)
+        model.cash = available
+        request = OrderRequest(side=body.side, margin=margin, leverage=body.leverage,
+                               stop_loss=body.stop_pct, take_profit=body.target_pct,
+                               sl_mode="price_pct", tp_mode="price_pct")
+        order = model.submit(request, now)
+        model._open(order, account.mark, now)
+        if order.status != "filled":
+            raise ValueError(order.reason)
+        p = model.positions[order.id]
+        liq = model.liquidation_price(p)
+        if (p.stop_loss <= liq if p.side == "long" else p.stop_loss >= liq):
+            raise ValueError("Stop loss lies at or beyond modeled liquidation")
+        # Use the actual close path, including taker slippage and maker TP.
+        from copy import deepcopy
+        stop, target = deepcopy(model), deepcopy(model)
+        stop._close(stop.positions[order.id], p.stop_loss, now, "stop_loss")
+        target._close(target.positions[order.id], p.take_profit, now, "take_profit")
+        loss = -stop.trades[-1]["net_pnl"]
+        profit = target.trades[-1]["net_pnl"]
+        return dict(margin=margin, actual_margin=p.margin, quantity=p.quantity,
+                    nominal=p.entry*p.quantity, entry=p.entry, entry_fee=p.entry_fee,
+                    stop_loss=p.stop_loss, take_profit=p.take_profit,
+                    liquidation_price=liq or None, breakeven_price=model.breakeven(p),
+                    loss=loss, profit=profit, risk_pct=loss/equity*100 if equity>0 else None,
+                    reward_risk=profit/loss if loss>0 else None,
+                    required=p.margin+p.entry_fee, available=available, equity=equity,
+                    order=request.model_dump())
+
+    if body.risk_pct is None:
+        return simulate(body.margin)
+    if equity<=0 or available<=0:
+        raise ValueError("No available risk capital")
+    # Discrete quantity search. Reject rather than return an unverified size.
+    budget=equity*body.risk_pct/100
+    step=account.config.quantity_step
+    entry=account.slipped(account.mark,body.side=="long")
+    cap=min(body.margin,available/(1+body.leverage*account.reserve_rate()))
+    upper=int(cap*body.leverage/entry/step)
+    if account.config.max_market_quantity is not None:
+        upper=min(upper,int(account.config.max_market_quantity/step))
+    elif account.config.max_quantity is not None:
+        upper=min(upper,int(account.config.max_quantity/step))
+    from decimal import ROUND_CEILING
+    lower=max(1,int((max(account.config.min_quantity,account.config.min_notional/entry)/step).to_integral_value(rounding=ROUND_CEILING)))
+    best=None
+    while lower<=upper:
+        mid=(lower+upper)//2
+        # Slight upward rounding protects against decimal division losing a step.
+        margin=(D(mid)*step*entry/body.leverage).next_plus()
+        if margin>cap:
+            upper=mid-1
+            continue
+        try:
+            result=simulate(margin)
+        except ValueError:
+            upper=mid-1
+            continue
+        if result["loss"]<=budget:
+            best=result
+            lower=mid+1
+        else:
+            upper=mid-1
+    if best is None:
+        raise ValueError("No valid order found within risk budget and margin cap")
+    return best
