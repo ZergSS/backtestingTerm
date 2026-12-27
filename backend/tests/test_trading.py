@@ -122,3 +122,49 @@ def test_historical_mark_liquidates_without_trade_price_crossing():
     assert account.position is not None
     account.on_candle(second)
     assert account.trades[-1]["reason"] == "liquidation"
+
+
+def test_cross_collateral_survives_isolated_liquidation():
+    account = TradingEngine(AccountConfig(margin_mode="cross", fee_rate=D("0")), START)
+    account.submit(OrderRequest(side="long", margin=D("100"), leverage=10), START)
+    account.on_candle(bar(0, hi=101, lo=99))
+    account.on_candle(bar(1, op=100, hi=101, lo=80, close=80))
+    assert account.position is not None
+    assert account.snapshot()["equity"] == D("800")
+    assert account.snapshot()["available"] == D("700")
+    assert account.snapshot()["position"]["liquidation_price"] is None
+
+
+def test_cross_liquidation_cancels_pending_and_preserves_accounting():
+    account = TradingEngine(AccountConfig(margin_mode="cross", fee_rate=D("0")), START)
+    account.submit(OrderRequest(side="long", margin=D("100"), leverage=20), START)
+    account.on_candle(bar(0, hi=101, lo=99))
+    pending = account.submit(OrderRequest(side="long", kind="limit", price=D("40"),
+                                          margin=D("10")), START+timedelta(minutes=1))
+    account.on_candle(bar(1, op=100, hi=101, lo=40, close=45))
+    assert not account.positions
+    assert pending.status == "cancelled"
+    assert account.trades[-1]["reason"] == "cross_liquidation"
+    assert account.cash >= 0
+    assert account.cash == account.config.balance + account.snapshot()["realized_pnl"]
+
+
+def test_cross_opposite_positions_share_equity():
+    account = TradingEngine(AccountConfig(margin_mode="cross", fee_rate=D("0")), START)
+    for side in ("long", "short"):
+        account.submit(OrderRequest(side=side, margin=D("100"), leverage=10), START)
+    account.on_candle(bar(0, hi=101, lo=99))
+    account.on_candle(bar(1, op=100, hi=150, lo=50, close=70))
+    assert len(account.positions) == 2
+    assert account.snapshot()["equity"] == D("1000")
+    assert account.snapshot()["maintenance_margin"] == D("7")
+
+
+def test_cross_gap_deficit_is_recorded():
+    account = TradingEngine(AccountConfig(margin_mode="cross", fee_rate=D("0")), START)
+    account.submit(OrderRequest(side="short", margin=D("100"), leverage=10), START)
+    account.on_candle(bar(0, hi=101, lo=99))
+    account.on_candle(bar(1, op=250, hi=260, lo=240, close=250))
+    assert account.cash == 0
+    assert account.trades[-1]["bankruptcy_adjustment"] == D("500")
+    assert account.snapshot()["realized_pnl"] == -account.config.balance
