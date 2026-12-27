@@ -103,7 +103,7 @@ class MoexProvider:
                 raise ValueError("Invalid futures specification")
             return dict(quantity_step=Decimal(1), min_quantity=Decimal(1),
                         price_step=tick, tick_value=value, contract_margin=margin,
-                        max_leverage=Decimal(1), leverage_step=Decimal(1), min_notional=Decimal(0))
+                        max_leverage=Decimal(5), leverage_step=Decimal(1), min_notional=Decimal(0))
         except (StopIteration, KeyError, ValueError, TypeError, InvalidOperation) as exc:
             raise ProviderError("Current RFUD futures GO/tick specification unavailable") from exc
 
