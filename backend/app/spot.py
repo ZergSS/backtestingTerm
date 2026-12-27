@@ -113,8 +113,9 @@ class SpotEngine(TradingEngine):
         fee = price*qty*self.fee(maker)
         proceeds = price*qty-fee
         self.cash += proceeds
+        self.update_excursion(p,price)
         self.trades.append({**asdict(p),"quantity":qty,"margin":cost,"entry_fee":entry_fee,
-                            "exit":price,"closed_at":now,"exit_fee":fee,"gross_pnl":price*qty-cost,
+                            "mae":p.mae_per_unit*qty,"mfe":p.mfe_per_unit*qty,"exit":price,"closed_at":now,"exit_fee":fee,"gross_pnl":price*qty-cost,
                             "net_pnl":proceeds-cost-entry_fee,"reason":reason})
         self.close_requests.pop(p.order_id,None)
         if qty == p.quantity:
