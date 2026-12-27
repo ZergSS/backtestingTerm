@@ -34,8 +34,9 @@ def windows(exchange: Exchange, timeframe: Timeframe,
 
 
 class HistoryLoader:
-    def __init__(self, cache: CandleCache, concurrency: int = 2):
+    def __init__(self, cache: CandleCache, concurrency: int = 2, disk=None):
         self.cache = cache
+        self.disk = disk
         self.limits = {exchange: asyncio.Semaphore(concurrency) for exchange in Exchange}
         self.locks = {}
         self.generation = 0
@@ -52,6 +53,11 @@ class HistoryLoader:
                 cached = self.cache.get(key)
                 if cached is not None:
                     return cached
+                if closed and self.disk is not None:
+                    cached = self.disk.get(key)
+                    if cached is not None:
+                        self.cache.put(key, cached)
+                        return cached
                 exchange, market, symbol, timeframe, begin, end = key
                 generation = self.generation
                 async with self.limits[exchange]:
@@ -67,6 +73,8 @@ class HistoryLoader:
                 result = tuple(unique[t] for t in sorted(unique))
                 if closed and generation == self.generation:
                     self.cache.put(key, result)
+                    if self.disk is not None:
+                        self.disk.put(key, result)
                 return result
         finally:
             _, users = self.locks[key]
@@ -78,6 +86,8 @@ class HistoryLoader:
     def clear(self):
         self.generation += 1
         self.cache.clear()
+        if self.disk is not None:
+            self.disk.clear()
 
     async def load(self, provider: MarketDataProvider, exchange: Exchange,
                    market: str, symbol: str, timeframe: Timeframe,
