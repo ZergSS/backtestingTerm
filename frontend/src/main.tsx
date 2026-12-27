@@ -43,6 +43,7 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState('');
   const [count, setCount] = useState(0);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -117,8 +118,10 @@ function App() {
   }
 
   return <main>
-    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><span className="badge">История · UTC</span></header>
-    <section className="toolbar">
+    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">История · UTC</span><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>{sidebarOpen ? "Скрыть настройки" : "Настройки"}</button></div></header>
+    <div className={"workspace" + (sidebarOpen ? "" : " collapsed")}>
+    <aside id="settings-panel" className="toolbar" hidden={!sidebarOpen}>
+      <h2>Параметры</h2>
       <label>Биржа<select value={exchange} onChange={e=>{clearChart();const x=e.target.value;setExchange(x);setMarket(markets[x][0].value);setSymbol(x==='bybit'?'BTCUSDT':'SBER');}}>
         {(options?.exchanges ?? ['bybit','moex']).map(x=><option key={x} value={x}>{x.toUpperCase()}</option>)}
       </select></label>
@@ -135,10 +138,11 @@ function App() {
       <label>Конец (UTC)<input type="datetime-local" value={end} onChange={e=>{clearChart();setEnd(e.target.value);}}/></label>
       <button disabled={busy} onClick={load}>{busy?'Загрузка…':'Загрузить историю'}</button>
       {busy && <button className="secondary" onClick={()=>{clearChart();setStatus('Загрузка отменена в интерфейсе.');}}>Отмена</button>}
-    </section>
-    <div className="status" role="status"><span>{status}</span><span>{catalogStatus}</span></div>
+      <div className="catalog-status">{catalogStatus}</div>
+    </aside>
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь период</button></div>
-      <div className="chart" ref={host}/></section>
+      <div className="chart" ref={host}/><div className="status" role="status">{status}</div></section>
+    </div>
     <footer>Исторические закрытые свечи · Объём торгов · Replay Player ещё не подключён</footer>
   </main>;
 }
