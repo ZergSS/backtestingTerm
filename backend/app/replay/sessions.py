@@ -20,7 +20,7 @@ class CreateReplay(BaseModel):
 
 
 class ReplayCommand(BaseModel):
-    action: Literal["play", "pause", "stop", "step", "seek", "speed", "timeframe"]
+    action: Literal["play", "pause", "stop", "step", "step_bar", "seek", "speed", "timeframe"]
     position: AwareDatetime | None = None
     speed: float | None = Field(default=None, ge=0.1, le=3600)
     timeframe: Timeframe | None = None
@@ -80,6 +80,8 @@ def apply_command(engine: ReplayEngine, command: ReplayCommand):
             return engine.pause()
         case "stop":
             return engine.stop()
+        case "step_bar":
+            return engine.step_bar()
         case "step":
             return engine.step()
     raise ValueError("Unsupported command")
