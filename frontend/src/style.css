@@ -43,3 +43,7 @@ footer { flex: none; font-size: 10px; }
 .settings-heading { border-top:1px solid #293548; padding-top:9px; }
 .toolbar .check { flex-direction:row; align-items:center; gap:8px; }
 .toolbar .check input { width:auto; min-height:0; accent-color:#26a69a; }
+
+.replay-controls { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:6px 9px; border-top:1px solid #293548; flex:none; }
+.replay-controls input[type=range] { flex:1; min-width:90px; accent-color:#26a69a; }
+.replay-controls span { font-variant-numeric:tabular-nums; color:#b9c4d5; }
