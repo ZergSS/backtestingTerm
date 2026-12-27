@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import Settings
 from app.cache.candles import CandleCache
+from app.cache.parquet import ParquetCache
 from app.market_data.loader import HistoryLoader
 from app.models.market import Exchange, Timeframe
 from app.providers.base import ProviderError
@@ -25,7 +26,10 @@ from app.providers.moex import MoexProvider
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.db = create_async_engine(Settings().database_url, pool_pre_ping=True)
-    app.state.history = HistoryLoader(CandleCache())
+    directory = os.getenv("HISTORY_CACHE_DIR")
+    app.state.history = HistoryLoader(
+        CandleCache(), disk=ParquetCache(directory) if directory else None,
+    )
     try:
         yield
     finally:
@@ -125,10 +129,14 @@ async def moex_candles(
 
 @app.get("/api/market/cache")
 async def cache_stats(request: Request):
-    return request.app.state.history.cache.stats()
+    return history_stats(request.app.state.history)
 
 
 @app.delete("/api/market/cache")
 async def cache_clear(request: Request):
     request.app.state.history.clear()
-    return request.app.state.history.cache.stats()
+    return history_stats(request.app.state.history)
+
+
+def history_stats(history):
+    return {**history.cache.stats(), "disk": history.disk.stats() if history.disk else None}
