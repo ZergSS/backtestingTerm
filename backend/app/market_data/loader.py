@@ -18,13 +18,17 @@ def windows(exchange: Exchange, timeframe: Timeframe,
     offset = timedelta(hours=3) if exchange == Exchange.MOEX else timedelta()
     local = start + offset
     # Monday boundaries preserve weekly candles. Month candles use month boundaries.
-    if timeframe == Timeframe.MONTH:
+    if timeframe == Timeframe.S30:
+        cursor = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif timeframe == Timeframe.MONTH:
         cursor = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     else:
         cursor = local.replace(hour=0, minute=0, second=0, microsecond=0)
         cursor -= timedelta(days=cursor.weekday())
     while cursor - offset < end:
-        if timeframe == Timeframe.MONTH:
+        if timeframe == Timeframe.S30:
+            next_cursor = cursor + timedelta(days=1)
+        elif timeframe == Timeframe.MONTH:
             next_cursor = cursor.replace(year=cursor.year + (cursor.month == 12),
                                          month=cursor.month % 12 + 1)
         else:
