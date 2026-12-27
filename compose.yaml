@@ -15,6 +15,7 @@ services:
   backend:
     build: ./backend
     environment:
+      MOEX_CA_BUNDLE: ${MOEX_CA_BUNDLE:-}
       POSTGRES_HOST: postgres
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -22,6 +23,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    volumes:
+      - ./certs:/run/moex-certs:ro
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8005}:8000"
   frontend:
