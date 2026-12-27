@@ -79,7 +79,8 @@ class MoexProvider:
         rows = await self._rows(self._path(market) + "/securities.json", "securities", {})
         return [Instrument(exchange=Exchange.MOEX, market=market,
                            symbol=row["SECID"], base_currency="",
-                           quote_currency=row.get("CURRENCYID") or "")
+                           quote_currency=row.get("CURRENCYID") or "",
+                           tick_size=row.get("MINSTEP") or None)
                 for row in rows]
 
     async def get_candles(self, market: str, symbol: str, timeframe: Timeframe,
