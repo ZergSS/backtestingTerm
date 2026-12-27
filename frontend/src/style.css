@@ -47,3 +47,11 @@ footer { flex: none; font-size: 10px; }
 .replay-controls { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:6px 9px; border-top:1px solid #293548; flex:none; }
 .replay-controls input[type=range] { flex:1; min-width:90px; accent-color:#26a69a; }
 .replay-controls span { font-variant-numeric:tabular-nums; color:#b9c4d5; }
+
+.replay-overlay { position:fixed; inset:0; z-index:100; background:#0008; display:grid; place-items:center; padding:16px; }
+.replay-dialog { width:min(340px,100%); background:#111827; border:1px solid #37465b; border-radius:10px; padding:18px; display:flex; flex-direction:column; gap:16px; box-shadow:0 12px 40px #0008; }
+.replay-dialog-title,.replay-dialog-actions { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.replay-dialog-title strong { font-size:17px; }
+.replay-dialog-actions { justify-content:flex-end; }
+.replay-dialog input,.replay-dialog select { width:100%; }
+.replay-dialog [role=alert] { color:#ef5350; }
