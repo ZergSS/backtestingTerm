@@ -155,6 +155,18 @@ class TradingEngine:
         order.status = "cancelled"
         self.active_orders.pop(order.id, None)
 
+    def amend_order(self, order_id, price, now):
+        order = self.active_orders.get(order_id)
+        if order is None or order.request.kind == "market":
+            raise ValueError("Pending limit/stop order required")
+        if not price.is_finite() or price <= 0:
+            raise ValueError("Invalid order price")
+        r = OrderRequest.model_validate({**order.request.model_dump(), "price": price})
+        sl, tp = resolve_protection(r, r.side, price, r.leverage, r.margin, r.margin * r.leverage / price)
+        self._validate_levels(r.side, price, sl, tp)
+        order.request = r
+        order.created_at = now
+
     def request_close(self, now, position_id=None, fraction=D(1)):
         p = self.positions.get(position_id) if position_id else self.position
         if p is None or not D(0) < fraction <= D(1):
