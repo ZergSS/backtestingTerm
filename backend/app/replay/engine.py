@@ -27,7 +27,10 @@ class ReplayEngine:
     """
 
     def __init__(self, clock: VirtualClock, exchange: Exchange,
-                 timeframe: Timeframe, minutes: Iterable[Candle]):
+                 timeframe: Timeframe, minutes: Iterable[Candle], base_seconds: int = 60):
+        self.base_seconds = base_seconds
+        if timeframe == Timeframe.S30 and base_seconds != 30:
+            raise ValueError("30s requires a session started in 30s mode")
         self.clock = clock
         self.exchange = exchange
         self.timeframe = timeframe
@@ -35,15 +38,15 @@ class ReplayEngine:
         self._closes = tuple(row.close_time for row in self._minutes)
         previous = None
         for row in self._minutes:
-            if (row.close_time - row.open_time != timedelta(minutes=1)
-                    or row.open_time.second or row.open_time.microsecond):
+            if (row.close_time - row.open_time != timedelta(seconds=self.base_seconds)
+                    or row.open_time.second % self.base_seconds or row.open_time.microsecond):
                 raise ValueError("Expected aligned one-minute history")
             if previous is not None and row.open_time < previous:
                 raise ValueError("Duplicate or overlapping minute history")
             previous = row.close_time
         self._cursor = 0
         self.buffered_until = clock.end
-        self._aggregator = TimeframeAggregator(exchange, timeframe)
+        self._aggregator = TimeframeAggregator(exchange, timeframe, self.base_seconds)
 
     def initialize_buffer(self, until: datetime):
         self.clock.initialize_limit(until)
@@ -56,8 +59,8 @@ class ReplayEngine:
         previous = self.buffered_until
         for row in rows:
             if (row.open_time < previous or row.close_time > until
-                    or row.close_time - row.open_time != timedelta(minutes=1)
-                    or row.open_time.second or row.open_time.microsecond):
+                    or row.close_time - row.open_time != timedelta(seconds=self.base_seconds)
+                    or row.open_time.second % self.base_seconds or row.open_time.microsecond):
                 raise ValueError("Invalid appended minute history")
             previous = row.close_time
         self._minutes += rows
@@ -67,7 +70,7 @@ class ReplayEngine:
 
     def _reset(self):
         self._cursor = 0
-        self._aggregator = TimeframeAggregator(self.exchange, self.timeframe)
+        self._aggregator = TimeframeAggregator(self.exchange, self.timeframe, self.base_seconds)
 
     def _sync(self, clock: ClockSnapshot) -> ReplaySnapshot:
         target = bisect_right(self._closes, clock.current)
@@ -127,6 +130,8 @@ class ReplayEngine:
         return self._sync(self.clock.set_speed(speed))
 
     def set_timeframe(self, timeframe: Timeframe) -> ReplaySnapshot:
+        if timeframe == Timeframe.S30 and self.base_seconds != 30:
+            raise ValueError("Restart replay in 30s mode to use archived trades")
         self.timeframe = timeframe
         self._reset()
         return self.snapshot()
