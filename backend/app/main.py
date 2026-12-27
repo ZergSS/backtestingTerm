@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import Settings
 from app.trading import AccountConfig, OrderRequest, ProtectionLevels, RiskTier
+from app.risk_preview import RiskPreviewRequest, preview
 from pydantic import BaseModel, Field
 from decimal import Decimal
 from app.cache.candles import CandleCache
@@ -458,6 +459,20 @@ async def trading_state(request: Request, session_id: str):
         account = active_account(engine)
         engine.snapshot()
         return account.snapshot()
+
+
+@app.post("/api/replay/{session_id}/trading/risk-preview")
+async def risk_preview(request: Request, session_id: str, body: RiskPreviewRequest):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        account = active_account(engine)
+        state = engine.snapshot()
+        if state.clock.state != "paused":
+            raise HTTPException(422, "Pause replay before calculating risk")
+        try:
+            return preview(account, body, state.clock.current)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
 
 @app.post("/api/replay/{session_id}/trading/orders")
