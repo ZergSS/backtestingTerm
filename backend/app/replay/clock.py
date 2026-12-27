@@ -42,6 +42,7 @@ class VirtualClock:
         self._source = source
         self._speed = self._validate_speed(speed)
         self._position = self.start
+        self._limit = self.end
         self._anchor = source()
         self._state = ClockState.PAUSED
 
@@ -54,13 +55,32 @@ class VirtualClock:
     def _sample(self, now: float) -> datetime:
         if self._state == ClockState.PLAYING:
             seconds = max(0.0, now - self._anchor) * self._speed
-            remaining = (self.end - self._position).total_seconds()
+            remaining = (self._limit - self._position).total_seconds()
             if seconds >= remaining:
-                self._position = self.end
-                self._state = ClockState.FINISHED
+                self._position = self._limit
+                if self._limit == self.end:
+                    self._state = ClockState.FINISHED
             else:
                 return self._position + timedelta(seconds=seconds)
         return self._position
+
+    def set_limit(self, limit: datetime):
+        """Freeze at available history boundary, discarding buffering wall time."""
+        limit = utc(limit)
+        if not self._limit <= limit <= self.end:
+            raise ValueError("Invalid buffer extension")
+        now = self._source()
+        self._position = self._sample(now)
+        self._anchor = now
+        self._limit = limit
+
+    def initialize_limit(self, limit: datetime):
+        limit = utc(limit)
+        if self._state != ClockState.PAUSED or self._position != self.start:
+            raise RuntimeError("Initialize buffer before playback")
+        if not self.start <= limit <= self.end:
+            raise ValueError("Invalid buffer limit")
+        self._limit = limit
 
     def snapshot(self) -> ClockSnapshot:
         current = self._sample(self._source())
@@ -99,7 +119,7 @@ class VirtualClock:
     def seek(self, position: datetime) -> ClockSnapshot:
         """Explicit seek pauses; engine must rebuild event/strategy state separately."""
         position = utc(position)
-        if not self.start <= position <= self.end:
+        if not self.start <= position <= self._limit:
             raise ValueError("Position outside replay interval")
         self._position = position
         self._anchor = self._source()
@@ -113,4 +133,4 @@ class VirtualClock:
         snapshot = self.snapshot()
         if snapshot.state == ClockState.PLAYING:
             raise RuntimeError("Pause before stepping")
-        return self.seek(snapshot.current + min(delta, self.end - snapshot.current))
+        return self.seek(snapshot.current + min(delta, self._limit - snapshot.current))
