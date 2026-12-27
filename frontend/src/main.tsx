@@ -7,12 +7,28 @@ import {
 import './style.css';
 
 type Options = { exchanges: string[]; timeframes: string[] };
-type Instrument = { symbol: string; base_currency: string; quote_currency: string };
+type Instrument = { symbol: string; base_currency: string; quote_currency: string; tick_size?: number | null };
 type Candle = { open_time: string; close_time: string; open: number; high: number; low: number; close: number; volume: number };
 const markets: Record<string, {value:string; label:string}[]> = {
   bybit: [{value:'linear',label:'USDT / USDC контракты'},{value:'spot',label:'Спот'},{value:'inverse',label:'Инверсные контракты'}],
   moex: [{value:'shares',label:'Акции / фонды TQBR'},{value:'futures',label:'Фьючерсы RFUD'}],
 };
+function decimals(value: number): number {
+  const [mantissa, exponent = '0'] = String(value).toLowerCase().split('e');
+  return Math.max(0, (mantissa.split('.')[1]?.length ?? 0) - Number(exponent));
+}
+function priceFormat(rows: Candle[], tick?: number | null) {
+  let precision = 2;
+  for (const row of rows) {
+    for (const value of [row.open, row.high, row.low, row.close]) {
+      if (Number.isFinite(value)) precision = Math.max(precision, decimals(value));
+    }
+  }
+  const validTick = typeof tick === 'number' && Number.isFinite(tick) && tick > 0;
+  if (validTick) precision = Math.max(precision, decimals(tick));
+  precision = Math.min(12, precision);
+  return {type:'price' as const, precision, minMove: validTick ? tick : 10 ** -precision};
+}
 const dateValue = (date: Date) => date.toISOString().slice(0,16);
 async function get<T>(url: string, signal: AbortSignal): Promise<T> {
   const response = await fetch(url, {signal});
@@ -104,6 +120,8 @@ function App() {
       const rows = await get<Candle[]>('/api/market/' + exchange + '/candles?' + params, controller.signal);
       if (controller.signal.aborted) return;
       const data = rows.map(row => ({time: Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,open:row.open,high:row.high,low:row.low,close:row.close}));
+      const instrument = instruments.find(x => x.symbol === symbol.trim().toUpperCase());
+      prices.current?.applyOptions({priceFormat:priceFormat(rows, instrument?.tick_size)});
       prices.current?.setData(data);
       volumes.current?.setData(rows.map((row,i)=>({time:data[i].time,value:row.volume,color:row.close>=row.open?'#26a69a88':'#ef535088'})));
       chart.current?.timeScale().fitContent();
