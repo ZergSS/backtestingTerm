@@ -50,6 +50,8 @@ class RiskTier(BaseModel):
 
 
 class AccountConfig(BaseModel):
+    contract_margin: Decimal | None = Field(default=None, gt=0)
+    tick_value: Decimal | None = Field(default=None, gt=0)
     margin_mode: Literal['isolated', 'cross'] = 'isolated'
     use_risk_tiers: bool = False
     risk_tiers: list[RiskTier] = Field(default_factory=list)
