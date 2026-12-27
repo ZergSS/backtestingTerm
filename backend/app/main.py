@@ -329,6 +329,33 @@ def trading_replay(request: Request, session_id: str):
     return engine
 
 
+async def instrument_limits(request, engine):
+    async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
+            transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+        try:
+            result = await BybitProvider(client)._get("/v5/market/instruments-info",
+                {"category": "linear", "symbol": engine.stream_spec.symbol.upper()})
+            row = next(r for r in result["list"] if r["symbol"] == engine.stream_spec.symbol.upper())
+            lot, price, leverage = row["lotSizeFilter"], row["priceFilter"], row["leverageFilter"]
+            def positive(value):
+                n = Decimal(str(value))
+                return n if n.is_finite() and n > 0 else None
+            return dict(quantity_step=positive(lot["qtyStep"]), min_quantity=positive(lot["minOrderQty"]),
+                min_notional=positive(lot.get("minNotionalValue") or 0) or Decimal(0),
+                max_quantity=positive(lot["maxOrderQty"]),
+                max_market_quantity=positive(lot.get("maxMktOrderQty") or lot["maxOrderQty"]),
+                price_step=positive(price["tickSize"]), min_price=positive(price["minPrice"]),
+                max_price=positive(price["maxPrice"]), max_leverage=positive(leverage["maxLeverage"]),
+                leverage_step=positive(leverage["leverageStep"]))
+        except (ProviderError, KeyError, ValueError, ArithmeticError, StopIteration, TypeError) as exc:
+            raise HTTPException(502, "Current instrument specification unavailable") from exc
+
+
+@app.get("/api/replay/{session_id}/trading/specification")
+async def trading_specification(request: Request, session_id: str):
+    return await instrument_limits(request, trading_replay(request, session_id))
+
+
 @app.post("/api/replay/{session_id}/trading/account")
 async def create_trading_account(request: Request, session_id: str, body: AccountConfig):
     engine = trading_replay(request, session_id)
@@ -336,7 +363,9 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
         if engine.trading is not None:
             raise HTTPException(409, "Account already initialized")
         engine.pause()
-        return engine.initialize_trading(body)
+        limits = await instrument_limits(request, engine)
+        config = AccountConfig.model_validate({**body.model_dump(), **limits})
+        return engine.initialize_trading(config)
 
 
 @app.delete("/api/replay/{session_id}/trading/account")
@@ -498,3 +527,18 @@ async def technical_scan(request: Request, exchange: Exchange, market: str, body
                     result[symbol] = {"error": str(exc)}
             return {"as_of": end, "timeframe": body.timeframe, "rows": result}
         return await until_disconnect(request, scan())
+
+
+@app.post("/api/replay/{session_id}/trading/positions/{position_id}/breakeven")
+async def position_breakeven(request: Request, session_id: str, position_id: str):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        account = active_account(engine)
+        state = engine.snapshot()
+        if state.clock.state != "paused":
+            raise HTTPException(422, "Pause replay before moving stop")
+        try:
+            account.set_breakeven(position_id)
+            return account.snapshot()
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
