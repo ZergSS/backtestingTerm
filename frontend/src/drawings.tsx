@@ -25,6 +25,7 @@ type Props={
   mode:string;
   picking:boolean;
   count:number;
+  timeframe:string;
   fibRequest:number;
   rows:RefObject<Map<number,{open:number;high:number;low:number;close:number}>>;
 };
@@ -39,8 +40,64 @@ const distance=(p:XY,a:XY,b:XY)=>{
   return Math.hypot(p.x-a.x-t*dx,p.y-a.y-t*dy);
 };
 
-export function Drawings({chart,prices,instrument,mode,picking,count,rows,fibRequest}:Props){
+export function Drawings({chart,prices,instrument,mode,picking,count,rows,fibRequest,timeframe}:Props){
   const canvas=useRef<HTMLCanvasElement>(null);
+  const frameRef=useRef(timeframe);frameRef.current=timeframe;
+  // Extrapolate time coordinates only; never append future candles.
+  const intervals:Record<string,number>={'30s':30,'1m':60,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400,'1w':604800,'1M':2592000};
+  function edge(right:boolean){
+    const scale=chart.current?.timeScale();
+    if(!scale||!rows.current.size)return null;
+    let time=right?-Infinity:Infinity;
+    for(const t of rows.current.keys())time=right?Math.max(time,t):Math.min(time,t);
+    const x=scale.timeToCoordinate(time as UTCTimestamp);
+    const logical=x==null?null:scale.coordinateToLogical(x);
+    return logical==null?null:{time,logical:Number(logical)};
+  }
+  function shiftTime(time:number,bars:number){
+    if(frameRef.current==='1M'){
+      const d=new Date(time*1000);d.setUTCMonth(d.getUTCMonth()+bars);
+      return d.getTime()/1000;
+    }
+    return time+bars*(intervals[frameRef.current]??60);
+  }
+  function barDistance(time:number,base:number){
+    if(frameRef.current==='1M'){
+      const a=new Date(time*1000),b=new Date(base*1000);
+      return (a.getUTCFullYear()-b.getUTCFullYear())*12+a.getUTCMonth()-b.getUTCMonth();
+    }
+    return (time-base)/(intervals[frameRef.current]??60);
+  }
+  function timeAt(x:number):number|null{
+    const scale=chart.current?.timeScale();
+    if(!scale)return null;
+    const direct=scale.coordinateToTime(x);
+    if(typeof direct==='number')return direct;
+    const logical=scale.coordinateToLogical(x),last=edge(true),first=edge(false);
+    if(logical==null||!last||!first)return null;
+    const base=Number(logical)>last.logical?last:Number(logical)<first.logical?first:null;
+    return base?shiftTime(base.time,Math.round(Number(logical)-base.logical)):null;
+  }
+  function coordinateAt(time:number):number|null{
+    const scale=chart.current?.timeScale();
+    if(!scale)return null;
+    const direct=scale.timeToCoordinate(time as UTCTimestamp);
+    if(direct!=null)return direct;
+    const first=edge(false),last=edge(true);
+    if(!first||!last)return null;
+    if(time<first.time||time>last.time){
+      const base=time>last.time?last:first;
+      return scale.logicalToCoordinate((base.logical+barDistance(time,base.time)) as Parameters<typeof scale.logicalToCoordinate>[0]);
+    }
+    // A timeframe switch or a market closure can leave an anchor between bars.
+    let before=first.time,after=last.time;
+    for(const t of rows.current.keys()){
+      if(t<=time&&t>before)before=t;
+      if(t>=time&&t<after)after=t;
+    }
+    const a=scale.timeToCoordinate(before as UTCTimestamp),b=scale.timeToCoordinate(after as UTCTimestamp);
+    return a==null||b==null?null:before===after?a:a+(b-a)*(time-before)/(after-before);
+  }
   const [tool,setTool]=useState<Tool>('cursor');
   const [objects,setObjects]=useState<Drawing[]>([]);
   const [selected,setSelected]=useState<number|null>(null);
@@ -79,12 +136,12 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows,fibReq
     if(selected!==null&&!locked)commit(objects.map(x=>x.id===selected?{...x,...change}:x));
   }
   function project(a:Anchor):XY|null{
-    const x=chart.current?.timeScale().timeToCoordinate(a.time as UTCTimestamp);
+    const x=coordinateAt(a.time);
     const y=prices.current?.priceToCoordinate(a.price);
     return x==null||y==null?null:{x,y};
   }
   function anchor(x:number,y:number):Anchor|null{
-    const time=chart.current?.timeScale().coordinateToTime(x);
+    const time=timeAt(x);
     const rawPrice=prices.current?.coordinateToPrice(y);
     if(typeof time!=='number'||rawPrice==null||!Number.isFinite(rawPrice))return null;
     let price:number=Number(rawPrice);
