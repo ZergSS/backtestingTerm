@@ -27,10 +27,12 @@ class CreateReplay(BaseModel):
     start: AwareDatetime
     end: AwareDatetime
     speed: float = Field(default=60, ge=0.1, le=3600)
+    skip_gaps: bool = False
 
 
 class ReplayCommand(BaseModel):
-    action: Literal["play", "pause", "stop", "step", "step_bar", "seek", "speed", "timeframe"]
+    action: Literal["play", "pause", "stop", "step", "step_bar", "seek", "speed", "timeframe", "skip_gaps"]
+    enabled: bool | None = None
     position: AwareDatetime | None = None
     speed: float | None = Field(default=None, ge=0.1, le=3600)
     timeframe: Timeframe | None = None
@@ -72,6 +74,10 @@ class SessionRegistry:
 
 def apply_command(engine: ReplayEngine, command: ReplayCommand):
     match command.action:
+        case "skip_gaps":
+            if command.enabled is None:
+                raise ValueError("enabled required")
+            return engine.set_skip_gaps(command.enabled)
         case "seek":
             if command.position is None:
                 raise ValueError("position required")
