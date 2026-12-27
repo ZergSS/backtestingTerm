@@ -156,6 +156,7 @@ function App() {
   const [count, setCount] = useState(0);
   const [indicatorVersion,bumpIndicatorVersion]=useState(0);
   const [fibRequest,setFibRequest]=useState(0);
+  const [riskOpen,setRiskOpen]=useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(saved.sidebarOpen !== false);
   const [sidebarWidth,setSidebarWidth]=useState(()=>Number.isFinite(Number(saved.sidebarWidth))&&Number(saved.sidebarWidth)>=230?Math.min(900,Number(saved.sidebarWidth)):230);
   const workspaceRef=useRef<HTMLDivElement>(null);
@@ -486,7 +487,7 @@ function App() {
   }
 
   return <main>
-    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
+    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className={riskOpen?"active":"secondary"} aria-expanded={riskOpen} onClick={()=>setRiskOpen(x=>!x)}>Калькулятор риска</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
     <div ref={workspaceRef} className={"workspace" + (sidebarOpen ? "" : " collapsed")+(resizing?" resizing":"")} style={{'--sidebar-width':sidebarWidth+'px'} as CSSProperties}>
     {sidebarOpen&&<div className="workspace-splitter" role="separator" aria-label="Ширина правой панели" aria-controls="settings-panel" aria-orientation="vertical" aria-valuemin={230} aria-valuemax={900} aria-valuenow={sidebarWidth} tabIndex={0} title="Перетащите для изменения ширины; двойной клик — сброс"
       onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);resizeDrag.current={pointer:e.pointerId,startX:e.clientX,startWidth:document.getElementById('settings-panel')?.getBoundingClientRect().width??sidebarWidth};setResizing(true);}}
@@ -552,6 +553,7 @@ function App() {
         {!replay&&replayBusy&&<button className="secondary" onClick={()=>{clearChart();setStatus('Подготовка Replay отменена.');}}>Отмена</button>}
       </div>}<div className="status" role="status">{status}</div></section>
     </div>
+    <div className="risk-overlay" hidden={!riskOpen} onClick={()=>setRiskOpen(false)}><section className="risk-window" role="dialog" aria-modal={riskOpen?true:undefined} aria-label="Калькулятор риска" onClick={e=>e.stopPropagation()}><div className="risk-heading"><strong>Калькулятор риска · CalcMarj</strong><button className="secondary" onClick={()=>setRiskOpen(false)}>✕</button></div><iframe title="CalcMarj" src="/risk/index.html" sandbox="allow-scripts"/></section></div>
     <footer>Исторические свечи · Replay по закрытым минутам</footer>
     {replayDialog && <div className="replay-overlay" onClick={()=>setReplayDialog(false)}>
       <form className="replay-dialog" role="dialog" aria-modal="true" aria-label="Выбрать дату" onClick={e=>e.stopPropagation()} onSubmit={e=>{e.preventDefault();void startReplay();}} onKeyDown={e=>{if(e.key==='Escape')setReplayDialog(false);}}>
