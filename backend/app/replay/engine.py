@@ -18,6 +18,7 @@ class ReplaySnapshot:
     buffered_until: datetime | None = None
     skip_gaps: bool = False
     skipped_seconds: float = 0.0
+    revision: int = 0
 
 
 class ReplayEngine:
@@ -31,6 +32,8 @@ class ReplayEngine:
     def __init__(self, clock: VirtualClock, exchange: Exchange,
                  timeframe: Timeframe, minutes: Iterable[Candle], base_seconds: int = 60):
         self.base_seconds = base_seconds
+        self.revision = 0
+        self.snapshot_limit: int | None = None
         self.skip_gaps = False
         self.skipped_seconds = 0.0
         if timeframe == Timeframe.S30 and base_seconds != 30:
@@ -73,6 +76,7 @@ class ReplayEngine:
         self.buffered_until = until
 
     def _reset(self):
+        self.revision += 1
         self._cursor = 0
         self._aggregator = TimeframeAggregator(self.exchange, self.timeframe, self.base_seconds)
 
@@ -85,8 +89,8 @@ class ReplayEngine:
             self._aggregator.ingest(row, row.close_time)
             self._cursor += 1
         return ReplaySnapshot(clock, self.timeframe,
-                              self._aggregator.snapshot(clock.current), self._cursor,
-                              self.buffered_until, self.skip_gaps, self.skipped_seconds)
+                              self._aggregator.snapshot(clock.current, self.snapshot_limit), self._cursor,
+                              self.buffered_until, self.skip_gaps, self.skipped_seconds, self.revision)
 
     def snapshot(self) -> ReplaySnapshot:
         state = self.clock.snapshot()
