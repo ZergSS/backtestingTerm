@@ -443,3 +443,20 @@ async def amend_paper_order(request: Request, session_id: str, order_id: str, bo
             return account.snapshot()
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+
+
+from app.screener import bybit_snapshot, moex_snapshot
+
+
+@app.get("/api/market/{exchange}/screener")
+async def market_screener(request: Request, exchange: Exchange, market: str):
+    try:
+        client = (moex_client(request) if exchange == Exchange.MOEX else
+                  httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
+                      transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])))
+        async with client:
+            return await until_disconnect(request, moex_snapshot(client, market) if exchange == Exchange.MOEX else bybit_snapshot(client, market))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except ProviderError as exc:
+        raise HTTPException(502, str(exc)) from exc
