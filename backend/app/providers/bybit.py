@@ -4,6 +4,7 @@ import httpx
 
 from app.models.market import Candle, Exchange, Timeframe
 from app.providers.base import Instrument, ProviderError
+from app.providers.bybit_trades import archive_candles
 
 INTERVALS = {
     Timeframe.M1: "1", Timeframe.M5: "5", Timeframe.M15: "15",
@@ -77,6 +78,8 @@ class BybitProvider:
             raise ValueError("Unsupported market or empty symbol")
         if start.utcoffset() is None or end.utcoffset() is None or start >= end:
             raise ValueError("Expected timezone-aware start < end")
+        if timeframe == Timeframe.S30:
+            return await archive_candles(symbol.upper(), market, start, end)
         end = min(end, datetime.now(UTC))
         lower = int(start.timestamp() * 1000)
         upper = int(end.timestamp() * 1000) - 1
