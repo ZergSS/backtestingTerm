@@ -363,7 +363,10 @@ function App() {
     latest.current=rows[rows.length-1]??null;
     setHover(latest.current);setCount(rows.length);setReplay(state);
     setReplaySpeed(state.clock.speed);setTimeframe(state.timeframe);
-    if(reset || (!oldSize && rows.length))chart.current?.timeScale().fitContent();
+    if(reset || (!oldSize && rows.length)){
+      chart.current?.priceScale('right').applyOptions({autoScale:true});
+      chart.current?.timeScale().fitContent();
+    }
     if(followReplay && rows.length)chart.current?.timeScale().scrollToRealTime();
     setStatus('Replay · '+state.clock.state+' · минут обработано: '+state.processed_minutes+' · буфер до '+formatTime(Math.floor(Date.parse(state.buffered_until)/1000) as UTCTimestamp,zone,exchange));
   }
@@ -478,7 +481,7 @@ function App() {
           <select aria-label="Скорость Replay" value={replaySpeed} disabled={replayBusy} onChange={e=>void replayCommand({action:'speed',speed:Number(e.target.value)})}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select>
           <span>{formatTime(Math.floor(Date.parse(replay.clock.current)/1000) as UTCTimestamp,zone,exchange)}</span>
           <input aria-label="Перемотка в пределах загруженной истории" type="range" min={0} max={1000} value={Math.round(1000*(Date.parse(replay.clock.current)-Date.parse(replay.clock.start))/(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start)))} disabled={replayBusy||replay.clock.state==='playing'} onChange={e=>void replayCommand({action:'seek',position:new Date(Date.parse(replay.clock.start)+Number(e.target.value)/1000*(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start))).toISOString()})}/>
-          <label className="replay-follow"><input type="checkbox" checked={followReplay} onChange={e=>{setFollowReplay(e.target.checked);if(e.target.checked)chart.current?.timeScale().scrollToRealTime();}}/>Следить</label>
+          <label className="replay-follow"><input type="checkbox" checked={followReplay} onChange={e=>{setFollowReplay(e.target.checked);if(e.target.checked){chart.current?.priceScale('right').applyOptions({autoScale:true});chart.current?.timeScale().scrollToRealTime();}}}/>Следить</label>
           <button className="secondary" title="Выйти из симулятора" aria-label="Выйти из симулятора" onClick={()=>void load()}>✕</button>
         </>}
         {!replay&&replayBusy&&<button className="secondary" onClick={()=>{clearChart();setStatus('Подготовка Replay отменена.');}}>Отмена</button>}
