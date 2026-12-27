@@ -14,7 +14,7 @@ const favoriteKey='backtestingTerm.screener.favorites.v1';
 function readFavorites():string[]{try{const v=JSON.parse(localStorage.getItem(favoriteKey)||'[]');return Array.isArray(v)?v.filter(x=>typeof x==='string'):[];}catch{return [];}}
 function fmt(v:number|null,compact=false){if(v==null)return '—';return v.toLocaleString('ru-RU',compact?{notation:'compact',maximumFractionDigits:2}:{maximumFractionDigits:10});}
 const columnKey='backtestingTerm.screener.columns.v2';
-function readColumns():string[]{try{const v=JSON.parse(localStorage.getItem(columnKey)||'null');if(Array.isArray(v))return v.filter(x=>typeof x==='string');}catch{}return columns.map(c=>c.key).concat('sparkline');}
+function readColumns():string[]{try{const v=JSON.parse(localStorage.getItem(columnKey)||'null');if(Array.isArray(v))return v.filter(x=>typeof x==='string');}catch{}return [...columns.map(c=>c.key),'sparkline'];}
 function Sparkline({values}:{values:number[]}){
   if(values.length<2)return <span>—</span>;
   const lo=Math.min(...values),hi=Math.max(...values),range=hi-lo;
