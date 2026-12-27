@@ -21,11 +21,19 @@ function previewLevel(value:string,mode:ProtectionMode,entry:number,leverage:num
   const distance=mode==='price_pct'?entry*n/100:mode==='margin_pct'?entry*n/(100*leverage):n/quantity;
   return mode==='price'?n:entry+(side==='long'?1:-1)*(target?1:-1)*distance;
 }
-type Specification={contract_margin?:number;tick_value?:number;price_step:number;quantity_step:number;min_quantity:number;min_notional:number;max_quantity:number;max_market_quantity:number;max_leverage:number;leverage_step:number};
+type Specification={min_price?:string|number|null;max_price?:string|number|null;contract_margin?:number;tick_value?:number;price_step:string|number;quantity_step:number;min_quantity:number;min_notional:number;max_quantity:number;max_market_quantity:number;max_leverage:number;leverage_step:number};
 type Position={trailing_pct:string|null;trailing_stop:string|null;maintenance_rate:string|null;breakeven_price:string|null;order_id:string;side:string;entry:string;quantity:string;margin:string;leverage:number;stop_loss:string|null;take_profit:string|null;liquidation_price:string|null;unrealized_pnl:string;close_pending:boolean};
 type Order={id:string;status:string;reason:string;request:{side:string;kind:string;margin:string;leverage:number;price:string|null}};
 type Trade={order_id:string;side:string;entry:string;exit:string;quantity:string;net_pnl:string;reason:string;closed_at:string};
 type Account={guarantee_margin?:string;margin_shortfall?:string;variation_margin?:string;equity_usd?:string|null;margin_mode:'isolated'|'cross'|'spot'|'guarantee';base_balance?:string;base_available?:string;base_reserved?:string;average_entry?:string|null;maintenance_margin:string|null;mark_price?:string|null;cash:string;equity:string;available:string;reserved:string;mark:string|null;realized_pnl:string;unrealized_pnl:string;positions:Position[];pending_orders:Order[];orders:Order[];trades:Trade[];trade_count:number};
+// Quantize chart-generated prices to the decimal precision of the exchange tick.
+function tickPrice(value:number,tickValue:string|number|undefined){
+  const tick=Number(tickValue);
+  if(!Number.isFinite(tick)||tick<=0||!Number.isFinite(value))return String(value);
+  const [mantissa,exponent='0']=String(tickValue).toLowerCase().split('e');
+  const digits=Math.max(0,Math.min(100,(mantissa.split('.')[1]?.length??0)-Number(exponent)));
+  return (Math.round(value/tick)*tick).toFixed(digits);
+}
 const fmt=(n:string|number|null|undefined,digits=4)=>n==null?'—':Number(n).toLocaleString('ru-RU',{maximumFractionDigits:digits});
 type Props={riskDraft?:{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string};futures?:boolean;moex?:boolean;spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
 export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=false,symbol="",session,host,bottom,prices,playing,current,onActive}:Props){
@@ -53,8 +61,8 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
   const [price,setPrice]=useState('');
   const [sl,setSl]=useState('');
   const [tp,setTp]=useState('');
-  const [slMode,setSlMode]=useState<ProtectionMode>('price');
-  const [tpMode,setTpMode]=useState<ProtectionMode>('price');
+  const [slMode,setSlMode]=useState<ProtectionMode>('price_pct');
+  const [tpMode,setTpMode]=useState<ProtectionMode>('price_pct');
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const [tab,setTab]=useState('positions');
@@ -79,7 +87,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
   async function request(path='',method='GET',body?:object,signal?:AbortSignal){
     const response=await fetch(url+path,{method,signal,headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined});
     const result=await response.json().catch(()=>null);
-    if(!response.ok)throw Error(typeof result?.detail==='string'?result.detail:'HTTP '+response.status);
+    if(!response.ok)throw Error(typeof result?.detail==='string'?result.detail:Array.isArray(result?.detail)?result.detail.map((d:{loc?:string[];msg?:string})=>(d.loc?.join('.')??'')+': '+(d.msg??'Некорректное значение')).join('; '):'HTTP '+response.status);
     return result;
   }
   useEffect(()=>{
@@ -161,7 +169,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
   function finishHandle(h:Handle,cancel=false){
     const d=dragRef.current;dragRef.current=null;setDragged(null);
     if(cancel||!d||playing||d.key!==handleKey(h)||d.price===h.price)return;
-    const tick=Number(spec?.price_step);const value=String(tick>0?Number((Math.round(d.price/tick)*tick).toPrecision(14)):d.price);
+    const value=tickPrice(d.price,spec?.price_step);
     if(h.kind==='order')void action('/orders/'+h.id,'PATCH',{price:value});
     else if(h.position&&(h.kind==='sl'||h.kind==='tp'))void changeProtection(h.position,h.kind,value);
   }
@@ -185,8 +193,8 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
       </div>;
     })}
     {menu&&<div className="paper-context" style={{left:menu.x,top:menu.y}}><strong>{fmt(menu.price,10)} {priceCurrency}</strong><button className="secondary" onClick={()=>setMenu(null)}>Закрыть меню</button>
-      {(['long','short'] as const).map(s=><button key={s} onClick={()=>{setSide(s);setKind((s==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'limit':'stop');setPrice(String(spec&&Number(spec.price_step)>0?Number((Math.round(menu.price/Number(spec.price_step))*Number(spec.price_step)).toPrecision(14)):menu.price));setExpanded(true);setMenu(null);}}>Подготовить {spot?(s==="long"?"BUY":"SELL"):s.toUpperCase()}</button>)}
-      {account.positions.map(p=><button key={p.order_id} className="secondary" onClick={()=>{const k=(p.side==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'sl':'tp';void changeProtection(p,k,String(menu.price));setMenu(null);}}>{p.side.toUpperCase()} {p.order_id.slice(0,4)} · {(p.side==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'SL':'TP'}</button>)}
+      {(['long','short'] as const).map(s=><button key={s} onClick={()=>{setSide(s);setKind((s==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'limit':'stop');setPrice(tickPrice(menu.price,spec?.price_step));setExpanded(true);setMenu(null);}}>Подготовить {spot?(s==="long"?"BUY":"SELL"):s.toUpperCase()}</button>)}
+      {account.positions.map(p=><button key={p.order_id} className="secondary" onClick={()=>{const k=(p.side==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'sl':'tp';void changeProtection(p,k,tickPrice(menu.price,spec?.price_step));setMenu(null);}}>{p.side.toUpperCase()} {p.order_id.slice(0,4)} · {(p.side==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'SL':'TP'}</button>)}
     </div>}
   </div>,host.current):null;
   const notional=futures?Number(margin)*Number(spec?.contract_margin??0):inverse?Number(margin)*Number(leverage)*Number(kind==='market'?account?.mark:price):spot?(side==='short'?Number(margin)*Number(kind==='market'?account?.mark:price):Number(margin)):Number(margin)*Number(leverage);
@@ -227,7 +235,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
         <form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/orders','POST',{side,kind,margin,leverage:spot||futures?1:Number(leverage),price:kind==='market'?null:price,stop_loss:spot&&side==='short'?null:sl||null,take_profit:spot&&side==='short'?null:tp||null,sl_mode:slMode,tp_mode:tpMode});}}>
           <div className="paper-side"><button type="button" className={side==='long'?'paper-long':'secondary'} onClick={()=>setSide('long')}>{spot?'BUY':'LONG'}</button><button type="button" className={side==='short'?'paper-short':'secondary'} onClick={()=>setSide('short')}>{spot?'SELL':'SHORT'}</button></div>
           <label>Тип ордера<select value={kind} onChange={e=>setKind(e.target.value)}><option value="market">Market</option><option value="limit">Limit</option><option value="stop">Stop</option></select></label>
-          {kind!=='market'&&<label>Цена<input required type="number" min="0.000000000001" step={spec?.price_step??"any"} value={price} onChange={e=>setPrice(e.target.value)}/></label>}
+          {kind!=='market'&&<label>Цена<input required type="number" min={spec?.min_price??spec?.price_step??"0.000000000001"} max={spec?.max_price??undefined} step="any" value={price} onChange={e=>setPrice(e.target.value)}/><small>Шаг цены: {spec?.price_step??'—'}. <button type="button" className="secondary" disabled={!price||!spec} onClick={()=>setPrice(tickPrice(Number(price),spec?.price_step))}>Округлить к шагу</button></small></label>}
           <label>{futures?"Количество контрактов":spot?(side==="short"?"Количество актива":"Сумма покупки "+currency):"Маржа "+currency}<input required type="number" min={futures?1:spot&&side==="short"?Number(spec?.min_quantity??0.00000001):inverse?0.00000001:0.01} step={futures?1:moex&&side==="short"?Number(spec?.quantity_step??1):"any"} value={margin} onChange={e=>setMargin(e.target.value)}/></label>
           {!spot&&!futures&&<label>Плечо<input required type="number" min="1" max={Math.min(100,Number(spec?.max_leverage??100))} step="1" value={leverage} onChange={e=>setLeverage(e.target.value)}/></label>}
           {moex&&!futures&&<small>Размер лота: {spec?.quantity_step??'—'} акций. {side==='long'&&reference>0&&spec? 'Расчётное количество лотов: '+Math.floor(Number(margin)/reference/Number(spec.quantity_step)):''}</small>}
@@ -241,7 +249,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
         </form>
         <button className="secondary" disabled={busy} onClick={()=>{if(window.confirm('Удалить виртуальный счёт и историю сделок?'))void action('/account','DELETE',undefined,true);}}>Сбросить счёт</button>
       </>}
-      {error&&<small role="alert">{error}</small>}
+      {error&&<small role="alert">{error.replace(/^Error: /,'')}</small>}
     </>}
   </section>{chartControls}{account&&portal&&createPortal(<div className="paper-bottom-content">        <div className="paper-tabs">{[['positions','Позиции'],['orders','Ордера'],['trades','Сделки'],['statistics','Статистика']].map(([id,label])=><button key={id} className={tab===id?'active':'secondary'} onClick={()=>setTab(id)}>{label}</button>)}</div>
         {tab==='positions'&&<><label>Доля закрытия<select value={fraction} onChange={e=>setFraction(e.target.value)}><option value="1">100%</option><option value=".5">50%</option><option value=".25">25%</option></select></label>{account.positions.map(p=><article key={p.order_id} className="paper-item"><strong>{spot?"BUY":futures?p.side.toUpperCase():p.side.toUpperCase()+" · "+p.leverage+"×"}</strong><span>Вход {fmt(p.entry,10)} · Кол-во {fmt(p.quantity,8)}</span><span>{spot?"Себестоимость":futures?"ГО":"Маржа"} {fmt(p.margin,inverse?10:4)} {currency} · PnL {fmt(p.unrealized_pnl,inverse?10:4)}</span><span>SL {fmt(p.stop_loss,10)} · TP {fmt(p.take_profit,10)}</span><span>{futures?"Сценарное ГО":spot?"Без ликвидации":account.margin_mode==="cross"?"Общая ликвидация":"Ликвидация ≈ "+fmt(p.liquidation_price,10)} · BE {fmt(p.breakeven_price,10)}</span><span>{!spot&&!futures&&<>MMR {fmt(Number(p.maintenance_rate)*100,4)}% · </>}TS {fmt(p.trailing_pct)}% / {fmt(p.trailing_stop,10)}</span><button className="secondary" disabled={busy||playing} onClick={()=>{const v=window.prompt("Trailing Stop: расстояние в % от цены. Пустое поле — отключить.",p.trailing_pct??"1");if(v===null)return;const value=v.trim().replace(",",".");if(value&&(!Number.isFinite(Number(value))||Number(value)<=0||Number(value)>=100)){setError("Введите процент между 0 и 100");return;}void action("/positions/"+p.order_id+"/trailing","PATCH",{percent:value||null});}}>Trailing Stop</button><button className="secondary" disabled={busy||p.close_pending} onClick={()=>void action('/close','POST',{position_id:p.order_id,fraction})}>{p.close_pending?'Закрытие ожидается':'Закрыть'}</button><button className="secondary" disabled={busy||playing} onClick={()=>{setEditing(p.order_id);setEditSL(p.stop_loss??'');setEditTP(p.take_profit??'');setEditSLMode('price');setEditTPMode('price');}}>Изменить SL/TP</button>{editing===p.order_id&&<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/positions/'+p.order_id,'PATCH',{stop_loss:editSL||null,take_profit:editTP||null,sl_mode:editSLMode,tp_mode:editTPMode});setEditing(null);}}><ProtectionInput currency={currency} priceCurrency={priceCurrency} label="SL" value={editSL} mode={editSLMode} onValue={setEditSL} onMode={setEditSLMode}/><ProtectionInput currency={currency} priceCurrency={priceCurrency} label="TP" value={editTP} mode={editTPMode} onValue={setEditTP} onMode={setEditTPMode}/><small>От цены входа позиции, до расходов.</small><button>Применить</button></form>}</article>)}{!account.positions.length&&<small>Нет открытых позиций</small>}</>}
