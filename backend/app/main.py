@@ -332,7 +332,7 @@ def calculate_ichimoku(body: IchimokuRequest):
 def trading_replay(request: Request, session_id: str):
     engine = replay_engine(request, session_id)
     spec = engine.stream_spec
-    if spec.exchange == Exchange.MOEX and spec.market == "shares":
+    if spec.exchange == Exchange.MOEX and spec.market in ("shares", "futures"):
         return engine
     if spec.exchange != Exchange.BYBIT or not ((spec.market in ("linear","spot") and spec.symbol.upper().endswith("USDT")) or (spec.market == "inverse" and spec.symbol.upper().endswith("USD"))):
         raise HTTPException(422, "Paper trading supports Bybit USDT linear/spot and USD inverse perpetual markets")
@@ -343,7 +343,10 @@ async def instrument_limits(request, engine):
     if engine.stream_spec.exchange == Exchange.MOEX:
         async with moex_client(request) as client:
             try:
-                return await MoexProvider(client).share_limits(engine.stream_spec.symbol)
+                provider = MoexProvider(client)
+                if engine.stream_spec.market == "futures":
+                    return await provider.futures_limits(engine.stream_spec.symbol)
+                return await provider.share_limits(engine.stream_spec.symbol)
             except ProviderError as exc:
                 raise HTTPException(502, str(exc)) from exc
     async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
@@ -395,6 +398,8 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
             raise HTTPException(422, "Spot does not support derivatives risk settings")
         if engine.stream_spec.market == "inverse" and (body.historical_risk or body.use_risk_tiers or body.margin_mode != "isolated" or body.funding_rate):
             raise HTTPException(422, "Inverse MVP supports isolated margin without funding or exchange risk tiers")
+        if engine.stream_spec.market == "futures" and (body.historical_risk or body.use_risk_tiers or body.margin_mode != "isolated" or body.funding_rate):
+            raise HTTPException(422, "MOEX futures use scenario guarantee margin")
         tiers = []
         if body.use_risk_tiers:
             async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
