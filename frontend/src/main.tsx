@@ -89,7 +89,7 @@ function App() {
     prices.current?.setData([]);volumes.current?.setData([]);
     setStatus('Параметры изменены. Загрузите историю.');
   }
-  async function load() {
+  async function load(selectedTimeframe = timeframe) {
     const from = new Date(start + 'Z');
     const to = new Date(end + 'Z');
     if (!symbol.trim() || !Number.isFinite(+from) || !Number.isFinite(+to) || from >= to) {
@@ -99,7 +99,7 @@ function App() {
     const controller = new AbortController();
     pending.current = controller;
     setBusy(true);setStatus('Загрузка исторических данных…');
-    const params = new URLSearchParams({market,symbol:symbol.trim().toUpperCase(),timeframe,start:from.toISOString(),end:to.toISOString()});
+    const params = new URLSearchParams({market,symbol:symbol.trim().toUpperCase(),timeframe:selectedTimeframe,start:from.toISOString(),end:to.toISOString()});
     try {
       const rows = await get<Candle[]>('/api/market/' + exchange + '/candles?' + params, controller.signal);
       if (controller.signal.aborted) return;
@@ -108,7 +108,7 @@ function App() {
       volumes.current?.setData(rows.map((row,i)=>({time:data[i].time,value:row.volume,color:row.close>=row.open?'#26a69a88':'#ef535088'})));
       chart.current?.timeScale().fitContent();
       setCount(rows.length);
-      setLoaded(exchange.toUpperCase()+' · '+market+' · '+symbol.trim().toUpperCase()+' · '+timeframe);
+      setLoaded(exchange.toUpperCase()+' · '+market+' · '+symbol.trim().toUpperCase()+' · '+selectedTimeframe);
       setStatus(rows.length ? 'История загружена' : 'За выбранный период данных нет.');
     } catch (error) {
       if (!controller.signal.aborted) setStatus('Ошибка загрузки: '+errorText(error));
@@ -131,12 +131,12 @@ function App() {
       <label>Инструмент<input list="symbols" placeholder="Тикер" value={symbol} onChange={e=>{clearChart();setSymbol(e.target.value);}}/>
         <datalist id="symbols">{instruments.map(x=><option key={x.symbol} value={x.symbol}>{x.base_currency} {x.quote_currency}</option>)}</datalist>
       </label>
-      <label>Таймфрейм<select value={timeframe} onChange={e=>{clearChart();setTimeframe(e.target.value);}}>
+      <label>Таймфрейм<select value={timeframe} onChange={e=>{const next = e.target.value;setTimeframe(next);void load(next);}}>
         {(options?.timeframes ?? ['1m','5m','15m','30m','1h','4h','1d','1w','1M']).map(x=><option key={x}>{x}</option>)}
       </select></label>
       <label>Начало (UTC)<input type="datetime-local" value={start} onChange={e=>{clearChart();setStart(e.target.value);}}/></label>
       <label>Конец (UTC)<input type="datetime-local" value={end} onChange={e=>{clearChart();setEnd(e.target.value);}}/></label>
-      <button disabled={busy} onClick={load}>{busy?'Загрузка…':'Загрузить историю'}</button>
+      <button disabled={busy} onClick={()=>void load()}>{busy?'Загрузка…':'Загрузить историю'}</button>
       {busy && <button className="secondary" onClick={()=>{clearChart();setStatus('Загрузка отменена в интерфейсе.');}}>Отмена</button>}
       <div className="catalog-status">{catalogStatus}</div>
     </aside>
