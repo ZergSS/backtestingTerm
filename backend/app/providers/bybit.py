@@ -11,6 +11,7 @@ INTERVALS = {
     Timeframe.D1: "D", Timeframe.W1: "W", Timeframe.MONTH: "M",
 }
 MARKETS = {"spot", "linear", "inverse"}
+KLINE_PAGE_SIZE = 1000
 
 
 def candle_end(start: datetime, timeframe: Timeframe) -> datetime:
@@ -79,13 +80,11 @@ class BybitProvider:
         lower = int(start.timestamp() * 1000)
         upper = int(end.timestamp() * 1000) - 1
         candles = {}
-        for _ in range(100):
-            if upper < lower:
-                break
+        while upper >= lower:
             result = await self._get("/v5/market/kline", {
                 "category": market, "symbol": symbol.upper(),
                 "interval": INTERVALS[timeframe], "start": lower,
-                "end": upper, "limit": 1000,
+                "end": upper, "limit": KLINE_PAGE_SIZE,
             })
             rows = result["list"]
             if not rows:
@@ -103,8 +102,6 @@ class BybitProvider:
             if oldest > upper:
                 raise ProviderError("Bybit candle pagination did not advance")
             upper = oldest - 1
-            if len(rows) < 1000:
+            if len(rows) < KLINE_PAGE_SIZE:
                 break
-        else:
-            raise ProviderError("Bybit candle pagination limit exceeded")
         return [candles[key] for key in sorted(candles)]
