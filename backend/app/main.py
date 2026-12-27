@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
+from dataclasses import replace
 import os
 import ssl
 
@@ -217,6 +218,7 @@ async def create_replay(request: Request, body: CreateReplay):
         # not as warmup; normal UI uses minute-aligned dates.
         engine = ReplayEngine(VirtualClock(body.start, body.end, body.speed),
                               body.exchange, body.timeframe, prior + minutes, base_seconds=seconds)
+        engine.snapshot_limit = 5000
         engine.initialize_buffer(first_end)
         engine.set_skip_gaps(body.skip_gaps)
         engine.stream_spec = body
@@ -239,7 +241,8 @@ def replay_engine(request: Request, session_id: str):
 
 
 @app.get("/api/replay/{session_id}")
-async def replay_state(request: Request, session_id: str):
+async def replay_state(request: Request, session_id: str,
+                       revision: int | None = None, last_open: datetime | None = None):
     engine = replay_engine(request, session_id)
     async with engine.stream_lock:
         state = engine.snapshot()
@@ -247,7 +250,19 @@ async def replay_state(request: Request, session_id: str):
                 engine.buffered_until - state.clock.current <= timedelta(hours=4)):
             await extend_replay(request, engine)
             state = engine.snapshot()
-        return state
+        return replay_delta(state, revision, last_open)
+
+
+def replay_delta(state, revision, last_open):
+    # A client cursor is explicit, so aborted polls cannot lose updates.
+    if revision != state.revision or last_open is None or last_open.utcoffset() is None:
+        return {"state": state, "reset": True}
+    if not state.bars or not any(bar.candle.open_time == last_open for bar in state.bars):
+        return {"state": state, "reset": True}
+    # Include the last known bar: its OHLCV may still be forming.
+    return {"state": replace(state, bars=tuple(
+        bar for bar in state.bars if bar.candle.open_time >= last_open
+    )), "reset": False}
 
 
 @app.post("/api/replay/{session_id}/command")
