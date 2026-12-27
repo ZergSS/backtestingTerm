@@ -185,3 +185,27 @@ def test_reject_fractional_tick_with_price_details():
     with pytest.raises(ValueError,match="tick size"):
         account.submit(OrderRequest(side="short",kind="stop",margin=D(5),
                                     price=D("0.058120000001")),START)
+
+
+@pytest.mark.parametrize("side,exit_price", [("long", 110), ("short", 90)])
+@pytest.mark.parametrize("mode", ["isolated", "cross"])
+def test_moex_share_margin_round_trip(side, exit_price, mode):
+    account = TradingEngine(AccountConfig(balance=D(100000), fee_rate=D(0),
+        quantity_step=D(10), min_quantity=D(10), price_step=D(".01"),
+        max_leverage=D(5), margin_mode=mode), START, D(100))
+    order = account.submit(OrderRequest(side=side, margin=D(1250), leverage=2), START)
+    account.on_candle(bar(0, hi=101, lo=99))
+    assert order.status == "filled"
+    assert account.position.quantity == D(20)
+    assert account.position.margin == D(1000)
+    account.request_close(START+timedelta(minutes=1))
+    account.on_candle(bar(1, op=exit_price, hi=exit_price+1,
+                          lo=exit_price-1, close=exit_price))
+    assert account.position is None
+    assert account.cash == D(100200)
+
+
+def test_moex_scenario_leverage_limit():
+    account = TradingEngine(AccountConfig(max_leverage=D(5)), START, D(100))
+    with pytest.raises(ValueError, match="Leverage"):
+        account.submit(OrderRequest(side="short", margin=D(1000), leverage=6), START)
