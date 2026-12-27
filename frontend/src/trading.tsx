@@ -26,16 +26,16 @@ type Order={id:string;status:string;reason:string;request:{side:string;kind:stri
 type Trade={order_id:string;side:string;entry:string;exit:string;quantity:string;net_pnl:string;reason:string;closed_at:string};
 type Account={equity_usd?:string|null;margin_mode:'isolated'|'cross'|'spot';base_balance?:string;base_available?:string;base_reserved?:string;average_entry?:string|null;maintenance_margin:string|null;mark_price?:string|null;cash:string;equity:string;available:string;reserved:string;mark:string|null;realized_pnl:string;unrealized_pnl:string;positions:Position[];pending_orders:Order[];orders:Order[];trades:Trade[];trade_count:number};
 const fmt=(n:string|number|null|undefined,digits=4)=>n==null?'—':Number(n).toLocaleString('ru-RU',{maximumFractionDigits:digits});
-type Props={spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
-export function Trading({spot=false,inverse=false,symbol="",session,host,bottom,prices,playing,current,onActive}:Props){
-  const currency=inverse?symbol.toUpperCase().replace(/USD$/,''):'USDT';
-  const priceCurrency=inverse?'USD':'USDT';
+type Props={moex?:boolean;spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
+export function Trading({moex=false,spot=false,inverse=false,symbol="",session,host,bottom,prices,playing,current,onActive}:Props){
+  const currency=moex?'RUB':inverse?symbol.toUpperCase().replace(/USD$/,''):'USDT';
+  const priceCurrency=moex?'RUB':inverse?'USD':'USDT';
   const [portal,setPortal]=useState<HTMLDivElement|null>(null);
   useEffect(()=>{setPortal(bottom.current);},[bottom]);
   const [account,setAccount]=useState<Account|null>(null);
-  const [balance,setBalance]=useState(inverse?'0.01':'1000');
-  const [fee,setFee]=useState(spot?'0.1':'0.055');
-  const [makerFee,setMakerFee]=useState(spot?'0.1':'0.02');
+  const [balance,setBalance]=useState(moex?'100000':inverse?'0.01':'1000');
+  const [fee,setFee]=useState(moex?'0.05':spot?'0.1':'0.055');
+  const [makerFee,setMakerFee]=useState(moex?'0.05':spot?'0.1':'0.02');
   const [spec,setSpec]=useState<Specification|null>(null);
   const [specError,setSpecError]=useState('');
   const [specRetry,setSpecRetry]=useState(0);
@@ -47,7 +47,7 @@ export function Trading({spot=false,inverse=false,symbol="",session,host,bottom,
   const [historicalRisk,setHistoricalRisk]=useState(false);
   const [side,setSide]=useState('long');
   const [kind,setKind]=useState('market');
-  const [margin,setMargin]=useState(inverse?'0.001':'10');
+  const [margin,setMargin]=useState(moex?'10000':inverse?'0.001':'10');
   const [leverage,setLeverage]=useState('15');
   const [price,setPrice]=useState('');
   const [sl,setSl]=useState('');
@@ -183,9 +183,10 @@ export function Trading({spot=false,inverse=false,symbol="",session,host,bottom,
   </div>,host.current):null;
   const notional=inverse?Number(margin)*Number(leverage)*Number(kind==='market'?account?.mark:price):spot?(side==='short'?Number(margin)*Number(kind==='market'?account?.mark:price):Number(margin)):Number(margin)*Number(leverage);
   const reference=Number(kind==='market'?account?.mark:price);
-  const qty=reference>0?(inverse?notional:notional/reference):0;
-  const slPreview=previewLevel(sl,slMode,reference,Number(leverage),qty,side,false,inverse);
-  const tpPreview=previewLevel(tp,tpMode,reference,Number(leverage),qty,side,true,inverse);
+  const rawQty=reference>0?(inverse?notional:notional/reference):0;
+  const qty=moex&&spec?Math.floor(rawQty/Number(spec.quantity_step))*Number(spec.quantity_step):rawQty;
+  const slPreview=previewLevel(sl,slMode,reference,spot?1:Number(leverage),qty,side,false,inverse);
+  const tpPreview=previewLevel(tp,tpMode,reference,spot?1:Number(leverage),qty,side,true,inverse);
   return <><section className="paper-panel">
     <div className="paper-heading"><h2>Торговый симулятор</h2><button className="secondary" onClick={()=>setExpanded(!expanded)}>{expanded?'−':'+'}</button></div>
     {expanded&&<>
@@ -201,18 +202,19 @@ export function Trading({spot=false,inverse=false,symbol="",session,host,bottom,
         <label>Проскальзывание, bps<input required type="number" min="0" max="100" step="any" value={slippage} onChange={e=>setSlippage(e.target.value)}/></label>
         {!spot&&!inverse&&<><label>Источник Funding и ликвидации<select value={historicalRisk?'history':'scenario'} onChange={e=>setHistoricalRisk(e.target.value==='history')}><option value="scenario">Сценарный</option><option value="history">Исторический (база 1m)</option></select></label>
         {historicalRisk?<small>Mark Price 1m и исторические ставки Bybit. Для базы 30s недоступно.</small>:<label>Funding за 8 часов, % (сценарий)<input required type="number" min="-1" max="1" step="any" value={funding} onChange={e=>setFunding(e.target.value)}/></label>}</>}
-        {spec?<small>Текущая спецификация Bybit: шаг цены {spec.price_step}, шаг количества {spec.quantity_step}, минимум {spec.min_quantity}, номинал от {spec.min_notional} {priceCurrency}{!spot&&", плечо до "+spec.max_leverage+"×"}.</small>:<small>{specError||'Получение спецификации…'}</small>}
+        {spec?<small>Текущая спецификация {moex?'MOEX':'Bybit'}: шаг цены {spec.price_step}, шаг количества {spec.quantity_step}, минимум {spec.min_quantity}, номинал от {spec.min_notional} {priceCurrency}{!spot&&", плечо до "+spec.max_leverage+"×"}.</small>:<small>{specError||'Получение спецификации…'}</small>}
         {specError&&<button type="button" className="secondary" onClick={()=>setSpecRetry(v=>v+1)}>Повторить запрос</button>}
         <button disabled={busy||!spec}>Создать виртуальный счёт</button>
         <small>Параметры модели, не исторические тарифы биржи.</small>
       </form>:<>
-        <dl className="paper-summary"><dt>Режим маржи</dt><dd>{spot?"Spot":account.margin_mode==="cross"?"Cross":"Isolated"}</dd>{account.margin_mode==="cross"&&<><dt>Поддерж. маржа + комиссия</dt><dd>{fmt(account.maintenance_margin)}</dd></>}{spot&&<><dt>Актив</dt><dd>{fmt(account.base_balance,10)}</dd><dt>Доступный актив</dt><dd>{fmt(account.base_available,10)}</dd><dt>Резерв актива</dt><dd>{fmt(account.base_reserved,10)}</dd><dt>Средняя цена</dt><dd>{fmt(account.average_entry,10)}</dd></>}<dt>Капитал</dt><dd>{fmt(account.equity,inverse?10:4)} {currency}</dd>{inverse&&<><dt>Капитал USD</dt><dd>{fmt(account.equity_usd,2)}</dd></>}<dt>Доступно</dt><dd>{fmt(account.available,inverse?10:4)}</dd><dt>Резерв заявок</dt><dd>{fmt(account.reserved,inverse?10:4)}</dd><dt>Реализ. PnL</dt><dd>{fmt(account.realized_pnl,inverse?10:4)}</dd><dt>Нереализ. PnL</dt><dd>{fmt(account.unrealized_pnl,inverse?10:4)}</dd><dt>Последняя цена</dt><dd>{fmt(account.mark,10)}</dd>{account.mark_price!=null&&<><dt>Mark Price</dt><dd>{fmt(account.mark_price,10)}</dd></>}</dl>
+        <dl className="paper-summary"><dt>Режим маржи</dt><dd>{moex?"MOEX акции":spot?"Spot":account.margin_mode==="cross"?"Cross":"Isolated"}</dd>{account.margin_mode==="cross"&&<><dt>Поддерж. маржа + комиссия</dt><dd>{fmt(account.maintenance_margin)}</dd></>}{spot&&<><dt>{moex?"Акции":"Актив"}</dt><dd>{fmt(account.base_balance,10)}</dd><dt>{moex?"Доступные акции":"Доступный актив"}</dt><dd>{fmt(account.base_available,10)}</dd><dt>{moex?"Резерв акций":"Резерв актива"}</dt><dd>{fmt(account.base_reserved,10)}</dd><dt>Средняя цена</dt><dd>{fmt(account.average_entry,10)}</dd></>}<dt>Капитал</dt><dd>{fmt(account.equity,inverse?10:4)} {currency}</dd>{inverse&&<><dt>Капитал USD</dt><dd>{fmt(account.equity_usd,2)}</dd></>}<dt>Доступно</dt><dd>{fmt(account.available,inverse?10:4)}</dd><dt>Резерв заявок</dt><dd>{fmt(account.reserved,inverse?10:4)}</dd><dt>Реализ. PnL</dt><dd>{fmt(account.realized_pnl,inverse?10:4)}</dd><dt>Нереализ. PnL</dt><dd>{fmt(account.unrealized_pnl,inverse?10:4)}</dd><dt>Последняя цена</dt><dd>{fmt(account.mark,10)}</dd>{account.mark_price!=null&&<><dt>Mark Price</dt><dd>{fmt(account.mark_price,10)}</dd></>}</dl>
         <form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/orders','POST',{side,kind,margin,leverage:spot?1:Number(leverage),price:kind==='market'?null:price,stop_loss:spot&&side==='short'?null:sl||null,take_profit:spot&&side==='short'?null:tp||null,sl_mode:slMode,tp_mode:tpMode});}}>
           <div className="paper-side"><button type="button" className={side==='long'?'paper-long':'secondary'} onClick={()=>setSide('long')}>{spot?'BUY':'LONG'}</button><button type="button" className={side==='short'?'paper-short':'secondary'} onClick={()=>setSide('short')}>{spot?'SELL':'SHORT'}</button></div>
           <label>Тип ордера<select value={kind} onChange={e=>setKind(e.target.value)}><option value="market">Market</option><option value="limit">Limit</option><option value="stop">Stop</option></select></label>
           {kind!=='market'&&<label>Цена<input required type="number" min="0.000000000001" step={spec?.price_step??"any"} value={price} onChange={e=>setPrice(e.target.value)}/></label>}
-          <label>{spot?(side==="short"?"Количество актива":"Сумма покупки USDT"):"Маржа "+currency}<input required type="number" min={spot&&side==="short"?Number(spec?.min_quantity??0.00000001):inverse?0.00000001:0.01} step="any" value={margin} onChange={e=>setMargin(e.target.value)}/></label>
+          <label>{spot?(side==="short"?"Количество актива":"Сумма покупки "+currency):"Маржа "+currency}<input required type="number" min={spot&&side==="short"?Number(spec?.min_quantity??0.00000001):inverse?0.00000001:0.01} step={moex&&side==="short"?Number(spec?.quantity_step??1):"any"} value={margin} onChange={e=>setMargin(e.target.value)}/></label>
           {!spot&&<label>Плечо<input required type="number" min="1" max={Math.min(100,Number(spec?.max_leverage??100))} step="1" value={leverage} onChange={e=>setLeverage(e.target.value)}/></label>}
+          {moex&&<small>Размер лота: {spec?.quantity_step??'—'} акций. {side==='long'&&reference>0&&spec? 'Расчётное количество лотов: '+Math.floor(Number(margin)/reference/Number(spec.quantity_step)):''}</small>}
           <div>Размер заявки: {fmt(notional)} {priceCurrency}</div>
           {(!spot||side!=="short")&&<><ProtectionInput currency={currency} priceCurrency={priceCurrency} label="Stop Loss" value={sl} mode={slMode} onValue={setSl} onMode={setSlMode}/>
           {slPreview!==null&&<small>SL ≈ {fmt(slPreview,10)} {priceCurrency}</small>}
