@@ -2,6 +2,7 @@
 from decimal import Decimal as D
 from dataclasses import dataclass
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 
 @dataclass(frozen=True)
@@ -13,6 +14,33 @@ class EquityPoint:
 
 def ratio(a,b):
     return a/b if b else None
+
+
+def daily_ratios(points, annual_periods=365, timezone="UTC"):
+    """Zero risk-free rate; last observed equity per local day.
+    Exclude first and last observed dates (possibly incomplete sessions).
+    No synthetic returns for days without observations.
+    """
+    zone = ZoneInfo(timezone)
+    daily = {}
+    for p in points:
+        daily[p.time.astimezone(zone).date()] = p.equity
+    values = list(daily.values())[:-1]
+    returns = [(b/a)-1 for a,b in zip(values, values[1:]) if a>0 and b>0]
+    count = len(returns)
+    result = dict(sharpe_ratio=None, sortino_ratio=None, daily_return_count=count,
+                  annual_periods=annual_periods, risk_free_rate=D(0))
+    if count<2 or any(v<=0 for v in values):
+        return result
+    mean = sum(returns,D(0))/count
+    variance = sum(((r-mean)**2 for r in returns),D(0))/(count-1)
+    downside = sum((min(r,D(0))**2 for r in returns),D(0))/count
+    scale = D(annual_periods).sqrt()
+    if variance>0:
+        result["sharpe_ratio"]=mean/variance.sqrt()*scale
+    if downside>0:
+        result["sortino_ratio"]=mean/downside.sqrt()*scale
+    return result
 
 
 def trade_statistics(trades):
@@ -32,7 +60,13 @@ def trade_statistics(trades):
         max_loss=max(max_loss,loss_run)
     durations=[D(str((t["closed_at"]-t["opened_at"]).total_seconds()))
                for t in trades if t.get("opened_at") is not None and t.get("closed_at") is not None]
-    return dict(trade_count=count,wins=len(wins),losses=len(losses),
+    maes=[t["mae"] for t in trades if t.get("mae") is not None]
+    mfes=[t["mfe"] for t in trades if t.get("mfe") is not None]
+    return dict(average_mae=ratio(sum(maes,D(0)),len(maes)),
+                average_mfe=ratio(sum(mfes,D(0)),len(mfes)),
+                maximum_mae=max(maes,default=None), maximum_mfe=max(mfes,default=None),
+                excursion_count=len(maes),
+                trade_count=count,wins=len(wins),losses=len(losses),
                 breakeven=count-len(wins)-len(losses),
                 net_profit=sum(values,D(0)),gross_profit=gross_profit,gross_loss=gross_loss,
                 profit_factor=ratio(gross_profit,gross_loss),win_rate=ratio(D(len(wins))*100,count),
@@ -59,7 +93,7 @@ def equity_statistics(points):
     return dict(max_drawdown=max_dd,max_drawdown_pct=max_dd_pct,curve=curve)
 
 
-def report(trades,points,initial_balance):
+def report(trades,points,initial_balance,annual_periods=365,timezone='UTC'):
     overall=trade_statistics(trades)
     risk=equity_statistics(points)
     final_equity=points[-1].equity if points else initial_balance
@@ -68,4 +102,4 @@ def report(trades,points,initial_balance):
                 initial_balance=initial_balance,final_equity=final_equity,
                 return_pct=ratio((final_equity-initial_balance)*100,initial_balance),
                 recovery_factor=ratio(final_equity-initial_balance,risk["max_drawdown"]),
-                **risk)
+                **daily_ratios(points,annual_periods,timezone), **risk)
