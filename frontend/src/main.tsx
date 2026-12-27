@@ -101,6 +101,13 @@ function App() {
   const [replay,setReplay]=useState<ReplayState|null>(null);
   const [replayBusy,setReplayBusy]=useState(false);
   const [replaySpeed,setReplaySpeed]=useState(60);
+  const [replayDialog,setReplayDialog]=useState(false);
+  const [replayDate,setReplayDate]=useState('');
+  const [replayError,setReplayError]=useState('');
+  function openReplayDialog(){
+    setReplayDate(replay?dateValue(new Date(replay.clock.current),zone,exchange):start);
+    setReplayError('');setReplayDialog(true);
+  }
   const replayTick=useRef<number|null|undefined>(null);
   const [hasEarlier,setHasEarlier] = useState(false);
   const [elapsed,setElapsed] = useState(0);
@@ -341,10 +348,11 @@ function App() {
     setStatus('Replay · '+state.clock.state+' · минут обработано: '+state.processed_minutes);
   }
   async function startReplay(){
-    const from=parseDate(start,zone,exchange),to=parseDate(end,zone,exchange);
+    const from=parseDate(replayDate,zone,exchange),to=new Date(Math.min(Date.now(),+from+7*86400000));
     if(!symbol.trim()||!Number.isFinite(+from)||!Number.isFinite(+to)||from>=to||+to>Date.now()||+to-+from>7*86400000){
-      setStatus('Replay: выберите исторический период до 7 дней.');return;
+      setReplayError('Выберите инструмент и дату в прошлом.');return;
     }
+    setReplayDialog(false);
     clearChart();
     const controller=new AbortController();replayPending.current=controller;setReplayBusy(true);
     replayTick.current=instruments.find(x=>x.symbol===symbol.trim().toUpperCase())?.tick_size;
@@ -384,7 +392,7 @@ function App() {
   }
 
   return <main>
-    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">История · {zoneLabel}</span><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
+    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
     <div className={"workspace" + (sidebarOpen ? "" : " collapsed")}>
     <aside id="settings-panel" className="toolbar" hidden={!sidebarOpen}>
       <h2>Параметры</h2>
@@ -423,8 +431,9 @@ function App() {
       <div className="frame-buttons">{frames.map(frame=><button key={frame} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}</div>
       <div className="ohlcv">{hover ? <><span>{formatTime(Math.floor(Date.parse(hover.open_time)/1000) as UTCTimestamp,zone,exchange)}</span>{(["open","high","low","close"] as const).map((key,i)=><span key={key}>{["O","H","L","C"][i]} <b>{hover[key].toFixed(precision.current)}</b></span>)}<span>V <b>{hover.volume.toLocaleString("ru-RU",{maximumFractionDigits:8})}</b></span></> : "OHLCV —"}</div>
       <div className="chart" ref={host}/>
-      <div className="replay-controls">
-        {!replay ? <button disabled={replayBusy} onClick={()=>void startReplay()}>{replayBusy?'Подготовка Replay…':'Replay'}</button> : <>
+      {(replay||replayBusy)&&<div className="replay-controls">
+        {!replay ? <span>Подготовка Replay…</span> : <>
+          <button className="secondary" disabled={replayBusy} onClick={openReplayDialog}>Выбрать дату</button>
           <button disabled={replayBusy||replay.clock.state==='playing'} onClick={()=>void replayCommand({action:'play'})}>▶</button>
           <button disabled={replayBusy||replay.clock.state!=='playing'} onClick={()=>void replayCommand({action:'pause'})}>Ⅱ</button>
           <button disabled={replayBusy} onClick={()=>void replayCommand({action:'stop'})}>■</button>
@@ -435,9 +444,19 @@ function App() {
           <button className="secondary" onClick={()=>{clearChart();}}>Выйти</button>
         </>}
         {!replay&&replayBusy&&<button className="secondary" onClick={()=>{clearChart();setStatus('Подготовка Replay отменена.');}}>Отмена</button>}
-      </div><div className="status" role="status">{status}</div></section>
+      </div>}<div className="status" role="status">{status}</div></section>
     </div>
     <footer>Исторические свечи · Replay по закрытым минутам</footer>
+    {replayDialog && <div className="replay-overlay" onClick={()=>setReplayDialog(false)}>
+      <form className="replay-dialog" role="dialog" aria-modal="true" aria-label="Выбрать дату" onClick={e=>e.stopPropagation()} onSubmit={e=>{e.preventDefault();void startReplay();}} onKeyDown={e=>{if(e.key==='Escape')setReplayDialog(false);}}>
+        <div className="replay-dialog-title"><strong>Выбрать дату</strong><button type="button" className="secondary" aria-label="Закрыть" onClick={()=>setReplayDialog(false)}>×</button></div>
+        <label>Дата и время ({zoneLabel})<input autoFocus required type="datetime-local" value={replayDate} max={dateValue(new Date(),zone,exchange)} onChange={e=>{setReplayDate(e.target.value);setReplayError('');}}/></label>
+        <label>Скорость<select value={replaySpeed} onChange={e=>setReplaySpeed(Number(e.target.value))}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select></label>
+        <span className="catalog-status">Сеанс до 7 дней от выбранной даты. Запуск по кнопке ▶.</span>
+        {replayError&&<span role="alert">{replayError}</span>}
+        <div className="replay-dialog-actions"><button type="button" className="secondary" onClick={()=>setReplayDialog(false)}>Отмена</button><button type="submit">Выбрать</button></div>
+      </form>
+    </div>}
   </main>;
 }
 createRoot(document.getElementById('root')!).render(<App/>);
