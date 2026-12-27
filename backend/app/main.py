@@ -305,3 +305,14 @@ async def extend_replay(request: Request, engine: ReplayEngine):
     except ProviderError as exc:
         engine.pause()
         raise HTTPException(502, str(exc)) from exc
+
+
+from app.indicators import IchimokuRequest, ichimoku
+
+
+@app.post("/api/indicators/ichimoku")
+def calculate_ichimoku(body: IchimokuRequest):
+    try:
+        return ichimoku(body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
