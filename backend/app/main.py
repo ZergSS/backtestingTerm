@@ -397,8 +397,10 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
             raise HTTPException(409, "Account already initialized")
         engine.pause()
         limits = await instrument_limits(request, engine)
-        if engine.stream_spec.market in ("spot", "shares") and (body.historical_risk or body.use_risk_tiers or body.margin_mode != "isolated" or body.funding_rate):
+        if engine.stream_spec.market == "spot" and (body.historical_risk or body.use_risk_tiers or body.margin_mode != "isolated" or body.funding_rate):
             raise HTTPException(422, "Spot does not support derivatives risk settings")
+        if engine.stream_spec.market == "shares" and (body.historical_risk or body.use_risk_tiers or body.funding_rate):
+            raise HTTPException(422, "MOEX shares use scenario margin without Bybit funding or risk tiers")
         if engine.stream_spec.market == "inverse" and (body.historical_risk or body.use_risk_tiers or body.margin_mode != "isolated" or body.funding_rate):
             raise HTTPException(422, "Inverse MVP supports isolated margin without funding or exchange risk tiers")
         if engine.stream_spec.market == "futures" and (body.historical_risk or body.use_risk_tiers or body.margin_mode != "isolated" or body.funding_rate):
