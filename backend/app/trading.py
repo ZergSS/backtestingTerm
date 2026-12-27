@@ -11,6 +11,35 @@ from app.models.market import Candle
 
 D = Decimal
 Side = Literal["long", "short"]
+ProtectionMode = Literal["price", "price_pct", "margin_pct", "pnl"]
+
+
+def protection_price(value, mode, side, entry, leverage, margin, quantity, target):
+    if value is None or mode == "price":
+        return value
+    direction = (1 if side == "long" else -1) * (1 if target else -1)
+    if mode == "price_pct":
+        distance = entry * value / D(100)
+    elif mode == "margin_pct":
+        distance = entry * value / (D(100) * leverage)
+    else:
+        distance = value / quantity
+    price = entry + direction * distance
+    if price <= 0:
+        raise ValueError("Protection price must be positive")
+    return price
+
+
+def resolve_protection(body, side, entry, leverage, margin, quantity):
+    return (protection_price(body.stop_loss, body.sl_mode, side, entry, leverage, margin, quantity, False),
+            protection_price(body.take_profit, body.tp_mode, side, entry, leverage, margin, quantity, True))
+
+
+class ProtectionLevels(BaseModel):
+    stop_loss: Decimal | None = Field(default=None, gt=0)
+    take_profit: Decimal | None = Field(default=None, gt=0)
+    sl_mode: ProtectionMode = "price"
+    tp_mode: ProtectionMode = "price"
 
 
 class AccountConfig(BaseModel):
@@ -24,7 +53,7 @@ class AccountConfig(BaseModel):
     funding_rate: Decimal = Field(default=D("0"), ge=D("-0.01"), le=D("0.01"))
 
 
-class OrderRequest(BaseModel):
+class OrderRequest(ProtectionLevels):
     side: Side
     kind: Literal["market", "limit", "stop"] = "market"
     margin: Decimal = Field(gt=0, le=1000000000)
@@ -103,7 +132,8 @@ class TradingEngine:
             raise ValueError("Insufficient available balance")
         reference = request.price if request.kind != "market" else self.mark
         if reference is not None:
-            self._validate_levels(request.side, reference, request.stop_loss, request.take_profit)
+            sl, tp = resolve_protection(request, request.side, reference, request.leverage, request.margin, request.margin * request.leverage / reference)
+            self._validate_levels(request.side, reference, sl, tp)
         order = Order(uuid4().hex, request, now)
         self.orders.append(order)
         self.active_orders[order.id] = order
@@ -133,10 +163,12 @@ class TradingEngine:
             raise ValueError('Close quantity below quantity step')
         self.close_requests[p.order_id] = (now, fraction)
 
-    def update_levels(self, position_id, sl, tp):
+    def update_levels(self, position_id, sl, tp, sl_mode='price', tp_mode='price'):
         p = self.positions.get(position_id)
         if p is None:
             raise ValueError("Position not found")
+        body = ProtectionLevels(stop_loss=sl, take_profit=tp, sl_mode=sl_mode, tp_mode=tp_mode)
+        sl, tp = resolve_protection(body, p.side, p.entry, p.leverage, p.margin, p.quantity)
         self._validate_levels(p.side, self.mark if self.mark is not None else p.entry, sl, tp)
         p.stop_loss, p.take_profit = sl, tp
 
@@ -169,24 +201,25 @@ class TradingEngine:
         r = order.request
         if r.kind != 'limit':
             price = self.slipped(price, r.side == 'long')
-        try:
-            self._validate_levels(r.side, price, r.stop_loss, r.take_profit)
-        except ValueError:
-            order.status, order.reason = "rejected", "Gap invalidated SL/TP"
-            return
         quantity = (r.margin * r.leverage / price / self.config.quantity_step).to_integral_value(rounding=ROUND_DOWN) * self.config.quantity_step
         notional = quantity * price
         if quantity < self.config.min_quantity or notional < self.config.min_notional or quantity <= 0:
             order.status, order.reason = 'rejected', 'Below configured minimum quantity/notional'
             return
         margin = notional / r.leverage
+        try:
+            sl, tp = resolve_protection(r, r.side, price, r.leverage, margin, quantity)
+            self._validate_levels(r.side, price, sl, tp)
+        except ValueError as exc:
+            order.status, order.reason = "rejected", str(exc)
+            return
         fee = notional * self.config.fee_rate
         if margin + fee > self.cash:
             order.status, order.reason = "rejected", "Insufficient balance"
             return
         self.cash -= margin + fee
         self.positions[order.id] = Position(r.side, price, quantity, margin, r.leverage,
-                                 fee, now, r.stop_loss, r.take_profit, order.id)
+                                 fee, now, sl, tp, order.id)
         order.status = "filled"
 
     def _close(self, p, price, now, reason, fraction=D(1)):
