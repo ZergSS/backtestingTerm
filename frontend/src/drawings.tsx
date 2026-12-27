@@ -130,6 +130,20 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
               ctx.globalAlpha=1;
             }
             ctx.beginPath();for(const [a,b] of lines){ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);}ctx.stroke();
+            // Rectangle midpoint is anchored at the arithmetic mean price,
+            // including when the chart uses a logarithmic price scale.
+            if(d.tool==='rectangle'&&d.b&&lines.length){
+              const a=project(d.a),b=project(d.b);
+              const y=prices.current?.priceToCoordinate((d.a.price+d.b.price)/2);
+              if(a&&b&&y!=null){
+                ctx.save();
+                ctx.globalAlpha=.55;
+                ctx.lineWidth=Math.max(1,d.width*.75);
+                ctx.setLineDash([5,4]);
+                ctx.beginPath();ctx.moveTo(a.x,y);ctx.lineTo(b.x,y);ctx.stroke();
+                ctx.restore();
+              }
+            }
             if(d.id===s.selected){
               ctx.setLineDash([]);for(const point of [project(d.a),d.b&&project(d.b)])if(point){ctx.beginPath();ctx.arc(point.x,point.y,4,0,Math.PI*2);ctx.fill();}
             }
