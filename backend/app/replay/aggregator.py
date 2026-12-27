@@ -91,10 +91,10 @@ class TimeframeAggregator:
         self._last_close = minute.close_time
         return bar
 
-    def snapshot(self, as_of: datetime) -> tuple[ReplayBar, ...]:
+    def snapshot(self, as_of: datetime, limit: int | None = None) -> tuple[ReplayBar, ...]:
         as_of = utc(as_of)
         if self._last_close is not None and as_of < self._last_close:
             raise ValueError("Cannot inspect past state; rebuild aggregator")
         return tuple(ReplayBar(bar.candle, bar.available_at,
                                bar.candle.close_time <= as_of)
-                     for bar in self._bars)
+                     for bar in (self._bars if limit is None else self._bars[-limit:]))
