@@ -6,6 +6,7 @@ from collections.abc import Iterable
 
 from app.models.market import Candle, Exchange, Timeframe
 from app.trading import TradingEngine, AccountConfig
+from app.statistics import EquityPoint
 from app.spot import SpotEngine
 from app.moex_futures import MoexFuturesEngine
 from app.inverse import InverseEngine
@@ -38,6 +39,7 @@ class ReplayEngine:
                  timeframe: Timeframe, minutes: Iterable[Candle], base_seconds: int = 60):
         self.trading: TradingEngine | None = None
         self.trade_cursor = 0
+        self.equity_history: list[EquityPoint] = []
         self.base_seconds = base_seconds
         self.revision = 0
         self.snapshot_limit: int | None = None
@@ -92,6 +94,7 @@ class ReplayEngine:
         if self.trading is not None:
             while self.trade_cursor < target:
                 self.trading.on_candle(self._minutes[self.trade_cursor])
+                self.record_equity(self._minutes[self.trade_cursor].close_time)
                 self.trade_cursor += 1
         if target < self._cursor:
             self._reset()
@@ -138,12 +141,22 @@ class ReplayEngine:
             raise ValueError("Backward seek disabled while trading account is active")
         return self._sync(self.clock.seek(position))
 
+    def record_equity(self, time):
+        account = self.trading
+        if account is None:
+            return
+        state = account.snapshot()
+        balance = account.cash + sum((p.margin for p in account.positions.values()), Decimal(0))
+        self.equity_history.append(EquityPoint(time, state['equity'], balance))
+
     def initialize_trading(self, config: AccountConfig):
         state = self.snapshot()
         self.trade_cursor = bisect_right(self._closes, state.clock.current)
         mark = Decimal(str(self._minutes[self.trade_cursor - 1].close)) if self.trade_cursor else None
         model = {'spot': SpotEngine, 'shares': SpotEngine, 'futures': MoexFuturesEngine, 'inverse': InverseEngine}.get(getattr(getattr(self,'stream_spec',None),'market',None), TradingEngine)
         self.trading = model(config, state.clock.current, mark)
+        self.equity_history = []
+        self.record_equity(state.clock.current)
         return self.trading.snapshot()
 
     def step(self, delta: timedelta = timedelta(minutes=1)) -> ReplaySnapshot:
