@@ -26,7 +26,7 @@ from app.providers.network import ReliableTransport, RequestPacer
 from app.replay.clock import VirtualClock
 from app.replay.aggregator import bucket_bounds
 from app.replay.engine import ReplayEngine
-from app.replay.sessions import CreateReplay, ReplayCommand, SessionRegistry, apply_command
+from app.replay.sessions import CreateReplay, ReplayCommand, SessionRegistry, apply_command, replay_deadline
 
 
 @asynccontextmanager
@@ -172,6 +172,8 @@ async def until_disconnect(request: Request, operation):
 async def create_replay(request: Request, body: CreateReplay):
     if not body.start < body.end <= datetime.now(UTC):
         raise HTTPException(422, "Expected historical start < end <= now")
+    if body.end > replay_deadline(body.start):
+        raise HTTPException(422, "Replay interval must not exceed three calendar months")
     if body.start.second or body.start.microsecond:
         raise HTTPException(422, "Replay start must be minute-aligned")
     first_end = min(body.end, body.start + timedelta(days=1))
