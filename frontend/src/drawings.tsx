@@ -335,7 +335,7 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows,fibReq
   const active=objects.find(d=>d.id===selected);
   return <>
     <div className="drawing-toolbar" aria-label="Графические инструменты">
-      {tools.map(t=><button key={t.id} title={t.label} aria-label={t.label} aria-pressed={tool===t.id} className={tool===t.id?'active':'secondary'} disabled={picking||!count||(locked&&t.id!=='cursor')} onClick={()=>{setTool(t.id);setDraft(null);setSecond(null);setPreview(null);}}>{t.icon}</button>)}
+      {tools.filter(t=>t.id!=='fib').map(t=><button key={t.id} title={t.label} aria-label={t.label} aria-pressed={tool===t.id} className={tool===t.id?'active':'secondary'} disabled={picking||!count||(locked&&t.id!=='cursor')} onClick={()=>{setTool(t.id);setDraft(null);setSecond(null);setPreview(null);}}>{t.icon}</button>)}
       <button className={magnet?'active':'secondary'} title="Магнитная привязка к OHLC" aria-pressed={magnet} onClick={()=>setMagnet(!magnet)}>🧲</button>
       <button className="secondary" title="Отменить действие" disabled={locked||!undo.current.length} onClick={revert}>↶</button>
       <button className="secondary" title="Удалить выбранный объект" disabled={locked||selected===null} onClick={remove}>⌫</button>
