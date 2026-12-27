@@ -122,7 +122,7 @@ export function Trading({session,host,bottom,prices,playing,current,onActive}:Pr
       if(playing||pending.current)return;
       const rect=node!.getBoundingClientRect();
       const p=prices.current?.coordinateToPrice(e.clientY-rect.top);
-      if(p==null||p<=0)return;
+      if(p==null||p<=0||!Number.isFinite(p))return;
       e.preventDefault();setMenu({x:Math.min(e.clientX-rect.left,Math.max(0,rect.width-220)),y:Math.min(e.clientY-rect.top,Math.max(0,rect.height-220)),price:p});
     }
     node.addEventListener('contextmenu',context);return()=>node.removeEventListener('contextmenu',context);
@@ -149,11 +149,11 @@ export function Trading({session,host,bottom,prices,playing,current,onActive}:Pr
     {handles.map(h=>{
       const key=handleKey(h),y=coords[key];if(y===undefined)return null;
       return <div key={key} className="paper-chart-tag" style={{top:y,borderColor:h.color,color:h.color}}>
-        <button type="button" className="paper-tag-grip" disabled={playing||busy||h.kind==='entry'} title={h.kind==='entry'?'Цена входа':'Перетащите для изменения цены (Replay на паузе)'}
+        <button type="button" className="paper-tag-grip" disabled={playing||busy||h.kind==='entry'} title={h.kind==='entry'?'Цена входа':'Перетащите метку для изменения цены (Replay на паузе)'}
           onPointerDown={e=>{if(e.button!==0||playing||busy||h.kind==='entry')return;e.preventDefault();e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId);dragRef.current={key,price:h.price,pointer:e.pointerId};setDragged({key,price:h.price});}}
           onPointerMove={e=>{const d=dragRef.current,rect=host.current?.getBoundingClientRect();if(!d||d.pointer!==e.pointerId||!rect)return;const value=prices.current?.coordinateToPrice(e.clientY-rect.top);if(value!=null&&value>0&&Number.isFinite(value)){d.price=value;setDragged({key,price:value});}}}
           onPointerUp={()=>finishHandle(h)} onPointerCancel={()=>finishHandle(h,true)} onLostPointerCapture={()=>finishHandle(h,true)}>{handleText(h)}</button>
-        {h.kind==='entry'&&h.position&&<><button disabled={playing||busy} title="SL по цене входа (без расходов)" onClick={()=>void changeProtection(h.position!,'sl',h.position!.entry)}>BE</button><button disabled={busy||h.position.close_pending} title="Закрыть позицию" onClick={()=>{if(window.confirm('Закрыть позицию на следующей базовой свече?'))void action('/close','POST',{position_id:h.id,fraction:1});}}>×</button></>}
+        {h.kind==='entry'&&h.position&&<><button disabled={playing||busy} title="SL по цене входа (без расходов, не чистый безубыток)" onClick={()=>void changeProtection(h.position!,'sl',h.position!.entry)}>BE</button><button disabled={busy||h.position.close_pending} title="Закрыть позицию" onClick={()=>{if(window.confirm('Закрыть позицию на следующей базовой свече?'))void action('/close','POST',{position_id:h.id,fraction:1});}}>×</button></>}
         {h.kind!=='entry'&&<button disabled={busy||playing} title="Удалить" onClick={()=>{if(h.kind==='order')void action('/orders/'+h.id,'DELETE');else if(h.position)void changeProtection(h.position,h.kind,null);}}>×</button>}
       </div>;
     })}
