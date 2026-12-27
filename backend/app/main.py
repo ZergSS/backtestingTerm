@@ -24,6 +24,7 @@ from app.providers.bybit import BybitProvider
 from app.providers.moex import MoexProvider
 from app.providers.network import ReliableTransport, RequestPacer
 from app.replay.clock import VirtualClock
+from app.replay.aggregator import bucket_bounds
 from app.replay.engine import ReplayEngine
 from app.replay.sessions import CreateReplay, ReplayCommand, SessionRegistry, apply_command
 
@@ -191,8 +192,22 @@ async def create_replay(request: Request, body: CreateReplay):
             ))
         if not minutes:
             raise HTTPException(422, "No minute candles in replay interval")
+        # Include the elapsed part of the opening target bucket, plus a bounded
+        # minute warmup for the chart. Never publish minutes after virtual time.
+        bucket_start, _ = bucket_bounds(body.start, body.exchange, body.timeframe)
+        warmup = min(bucket_start, body.start - timedelta(days=2))
+        async with (moex_client(request) if body.exchange == Exchange.MOEX else
+                    httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
+                        transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT]))) as warm_client:
+            warm_provider = MoexProvider(warm_client) if body.exchange == Exchange.MOEX else BybitProvider(warm_client)
+            prior = await until_disconnect(request, request.app.state.history.load(
+                warm_provider, body.exchange, body.market, body.symbol, Timeframe.M1,
+                warmup, body.start,
+            ))
+        # Fetch a minute spanning a non-aligned start as part of the replay,
+        # not as warmup; normal UI uses minute-aligned dates.
         engine = ReplayEngine(VirtualClock(body.start, body.end, body.speed),
-                              body.exchange, body.timeframe, minutes)
+                              body.exchange, body.timeframe, prior + minutes)
         state = engine.snapshot()
         return {"id": registry.add(engine), "state": state}
     except ValueError as exc:
