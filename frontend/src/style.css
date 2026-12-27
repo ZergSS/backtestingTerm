@@ -99,3 +99,12 @@ footer { flex: none; font-size: 10px; }
 .paper-item span,.paper-panel small { color:#aab8ca; }
 .paper-panel small[role=alert] { color:#ef5350; }
 .paper-tabs button { font-size:10px; padding:4px 2px; }
+
+@media (min-width:761px) {
+  .workspace:not(.collapsed) { grid-template-columns:minmax(0,1fr) 8px clamp(230px,var(--sidebar-width,230px),min(900px,calc(100% - 368px))); grid-template-areas:"chart splitter settings"; gap:0; }
+}
+.workspace-splitter { grid-area:splitter; position:relative; cursor:col-resize; touch-action:none; outline:none; z-index:6; }
+.workspace-splitter::after { content:""; position:absolute; top:0; bottom:0; left:3px; width:2px; background:#37465b; border-radius:2px; }
+.workspace-splitter:hover::after,.workspace-splitter:focus-visible::after,.workspace.resizing .workspace-splitter::after { background:#26a69a; width:3px; }
+.workspace.resizing,.workspace.resizing * { cursor:col-resize !important; user-select:none !important; }
+@media (max-width:760px) { .workspace-splitter { display:none; } }
