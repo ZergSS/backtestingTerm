@@ -6,7 +6,7 @@ import {
 } from 'lightweight-charts';
 import './style.css';
 
-type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string};
+type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number};
 async function replayRequest<T>(url:string, signal:AbortSignal, body?:object):Promise<T>{
   const response=await fetch(url,{signal,method:body?'POST':'GET',headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined});
   if(!response.ok){const error=await response.json().catch(()=>null);throw new Error(typeof error?.detail==='string'?error.detail:'HTTP '+response.status);}
@@ -102,6 +102,7 @@ function App() {
   const [replay,setReplay]=useState<ReplayState|null>(null);
   const [replayBusy,setReplayBusy]=useState(false);
   const [replaySpeed,setReplaySpeed]=useState(60);
+  const [skipGaps,setSkipGaps]=useState(false);
   const [replayDialog,setReplayDialog]=useState(false);
   const [replayDate,setReplayDate]=useState('');
   const [replayError,setReplayError]=useState('');
@@ -364,13 +365,13 @@ function App() {
     volumes.current?.setData(rows.map(row=>({time:Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,value:row.volume,color:row.close>=row.open?'#26a69a88':'#ef535088'})));
     latest.current=rows[rows.length-1]??null;
     setHover(latest.current);setCount(rows.length);setReplay(state);
-    setReplaySpeed(state.clock.speed);setTimeframe(state.timeframe);
+    setReplaySpeed(state.clock.speed);setSkipGaps(state.skip_gaps);setTimeframe(state.timeframe);
     if(reset || (!oldSize && rows.length)){
       chart.current?.priceScale('right').applyOptions({autoScale:true});
       chart.current?.timeScale().fitContent();
     }
     if(followReplay && rows.length)chart.current?.timeScale().scrollToRealTime();
-    setStatus('Replay · '+state.clock.state+' · минут обработано: '+state.processed_minutes+' · буфер до '+formatTime(Math.floor(Date.parse(state.buffered_until)/1000) as UTCTimestamp,zone,exchange));
+    setStatus('Replay · '+state.clock.state+' · базовых свечей: '+state.processed_minutes+' · буфер до '+formatTime(Math.floor(Date.parse(state.buffered_until)/1000) as UTCTimestamp,zone,exchange)+' · пропущено: '+Math.floor(state.skipped_seconds/60)+' мин.');
   }
   async function startReplay(){
     cancelPick();setFollowReplay(true);
@@ -393,7 +394,7 @@ function App() {
     replayTick.current=instruments.find(x=>x.symbol===symbol.trim().toUpperCase())?.tick_size;
     setStatus('Подготовка минутных данных Replay…');
     try{
-      const result=await replayRequest<{id:string;state:ReplayState}>('/api/replay',controller.signal,{exchange,market,symbol:symbol.trim().toUpperCase(),timeframe,start:from.toISOString(),end:to.toISOString(),speed:replaySpeed});
+      const result=await replayRequest<{id:string;state:ReplayState}>('/api/replay',controller.signal,{exchange,market,symbol:symbol.trim().toUpperCase(),timeframe,start:from.toISOString(),end:to.toISOString(),speed:replaySpeed,skip_gaps:skipGaps});
       if(controller.signal.aborted){void fetch('/api/replay/'+result.id,{method:'DELETE'}).catch(()=>{});return;}
       replayBase30s.current=timeframe==='30s';replayId.current=result.id;setLoaded('Replay · '+symbol.toUpperCase());showReplay(result.state,true);
     }catch(error){if(!controller.signal.aborted)setStatus('Replay: '+errorText(error));}
@@ -483,6 +484,7 @@ function App() {
           <select aria-label="Скорость Replay" value={replaySpeed} disabled={replayBusy} onChange={e=>void replayCommand({action:'speed',speed:Number(e.target.value)})}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select>
           <span>{formatTime(Math.floor(Date.parse(replay.clock.current)/1000) as UTCTimestamp,zone,exchange)}</span>
           <input aria-label="Перемотка в пределах загруженной истории" type="range" min={0} max={1000} value={Math.round(1000*(Date.parse(replay.clock.current)-Date.parse(replay.clock.start))/(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start)))} disabled={replayBusy||replay.clock.state==='playing'} onChange={e=>void replayCommand({action:'seek',position:new Date(Date.parse(replay.clock.start)+Number(e.target.value)/1000*(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start))).toISOString()})}/>
+          <label className="replay-follow" title="Пропуск интервалов от 5 минут без свечей в загруженной истории"><input type="checkbox" checked={replay.skip_gaps} disabled={replayBusy} onChange={e=>void replayCommand({action:'skip_gaps',enabled:e.target.checked})}/>Пропускать паузы</label>
           <label className="replay-follow"><input type="checkbox" checked={followReplay} onChange={e=>{setFollowReplay(e.target.checked);if(e.target.checked){chart.current?.priceScale('right').applyOptions({autoScale:true});chart.current?.timeScale().scrollToRealTime();}}}/>Следить</label>
           <button className="secondary" title="Выйти из симулятора" aria-label="Выйти из симулятора" onClick={()=>void load()}>✕</button>
         </>}
@@ -495,6 +497,7 @@ function App() {
         <div className="replay-dialog-title"><strong>Выбрать дату</strong><button type="button" className="secondary" aria-label="Закрыть" onClick={()=>setReplayDialog(false)}>×</button></div>
         <label>Дата и время ({zoneLabel})<input autoFocus required type="datetime-local" value={replayDate} max={dateValue(new Date(),zone,exchange)} onChange={e=>{setReplayDate(e.target.value);setReplayError('');}}/></label>
         <label>Скорость<select value={replaySpeed} onChange={e=>setReplaySpeed(Number(e.target.value))}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select></label>
+        <label className="replay-follow"><input type="checkbox" checked={skipGaps} onChange={e=>setSkipGaps(e.target.checked)}/>Пропускать интервалы без свечей</label>
         <span className="catalog-status">До трёх календарных месяцев от выбранной даты. История подгружается по мере воспроизведения.</span>
         {replayError&&<span role="alert">{replayError}</span>}
         {!replay&&count>0&&<button type="button" className="secondary" onClick={beginPick}>Выбрать свечу на графике</button>}
