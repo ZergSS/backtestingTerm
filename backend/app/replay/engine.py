@@ -16,6 +16,8 @@ class ReplaySnapshot:
     bars: tuple[ReplayBar, ...]
     processed_minutes: int
     buffered_until: datetime | None = None
+    skip_gaps: bool = False
+    skipped_seconds: float = 0.0
 
 
 class ReplayEngine:
@@ -29,6 +31,8 @@ class ReplayEngine:
     def __init__(self, clock: VirtualClock, exchange: Exchange,
                  timeframe: Timeframe, minutes: Iterable[Candle], base_seconds: int = 60):
         self.base_seconds = base_seconds
+        self.skip_gaps = False
+        self.skipped_seconds = 0.0
         if timeframe == Timeframe.S30 and base_seconds != 30:
             raise ValueError("30s requires a session started in 30s mode")
         self.clock = clock
@@ -40,7 +44,7 @@ class ReplayEngine:
         for row in self._minutes:
             if (row.close_time - row.open_time != timedelta(seconds=self.base_seconds)
                     or row.open_time.second % self.base_seconds or row.open_time.microsecond):
-                raise ValueError("Expected aligned one-minute history")
+                raise ValueError("Expected aligned base candle history")
             if previous is not None and row.open_time < previous:
                 raise ValueError("Duplicate or overlapping minute history")
             previous = row.close_time
@@ -82,18 +86,34 @@ class ReplayEngine:
             self._cursor += 1
         return ReplaySnapshot(clock, self.timeframe,
                               self._aggregator.snapshot(clock.current), self._cursor,
-                              self.buffered_until)
+                              self.buffered_until, self.skip_gaps, self.skipped_seconds)
 
     def snapshot(self) -> ReplaySnapshot:
-        return self._sync(self.clock.snapshot())
+        state = self.clock.snapshot()
+        if self.skip_gaps and state.state == ClockState.PLAYING:
+            index = bisect_right(self._closes, state.current)
+            target = (self._minutes[index].open_time if index < len(self._minutes)
+                      else self.buffered_until)
+            if target - state.current >= timedelta(minutes=5):
+                advanced = self.clock.jump_gap(target, state.current)
+                if advanced.current == target:
+                    self.skipped_seconds += (target - state.current).total_seconds()
+                state = advanced
+        return self._sync(state)
+
+    def set_skip_gaps(self, enabled: bool) -> ReplaySnapshot:
+        self.skip_gaps = enabled
+        return self.snapshot()
 
     def play(self) -> ReplaySnapshot:
-        return self._sync(self.clock.play())
+        self.clock.play()
+        return self.snapshot()
 
     def pause(self) -> ReplaySnapshot:
         return self._sync(self.clock.pause())
 
     def stop(self) -> ReplaySnapshot:
+        self.skipped_seconds = 0.0
         return self._sync(self.clock.stop())
 
     def seek(self, position: datetime) -> ReplaySnapshot:
