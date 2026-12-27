@@ -59,6 +59,7 @@ class AccountConfig(BaseModel):
     quantity_step: Decimal = Field(default=D("0.001"), gt=0)
     min_quantity: Decimal = Field(default=D("0.001"), gt=0)
     min_notional: Decimal = Field(default=D("0"), ge=0)
+    historical_risk: bool = False
     funding_rate: Decimal = Field(default=D("0"), ge=D("-0.01"), le=D("0.01"))
 
 
@@ -110,6 +111,9 @@ class TradingEngine:
         self.config = config
         self.cash = config.balance
         self.mark = mark
+        self.mark_price = None
+        self.risk_marks = {}
+        self.risk_funding = {}
         self.positions: dict[str, Position] = {}
         self.orders: list[Order] = []
         self.active_orders: dict[str, Order] = {}
@@ -334,12 +338,25 @@ class TradingEngine:
             p.entry_fee -= entry_fee
             p.funding_paid -= funding
 
-    def _protect(self, p, op, hi, lo, now, same_bar=False):
+    def _protect(self, p, op, hi, lo, now, same_bar=False, mark_bar=None):
         sl, tp, liq = p.stop_loss, p.take_profit, self.liquidation_price(p)
         long = p.side == "long"
         adverse = lo if long else hi
         crossed = lambda level: adverse <= level if long else adverse >= level
         gap = lambda level: min(op, level) if long else max(op, level)
+        if self.config.historical_risk:
+            # OHLC cannot resolve ordering across trade and mark streams.
+            # Conservative priority: liquidation before trade-based protection.
+            if mark_bar is not None:
+                mo,mh,ml,mc = mark_bar
+                if (ml <= liq if long else mh >= liq):
+                    self._close(p, min(mo,liq) if long else max(mo,liq), now, "liquidation")
+                    return
+            if sl is not None and crossed(sl):
+                self._close(p, sl if same_bar else gap(sl), now, "stop_loss")
+            elif not same_bar and tp is not None and (hi >= tp if long else lo <= tp):
+                self._close(p, max(op,tp) if long else min(op,tp), now, "take_profit")
+            return
         # Liquidation at the open wins. Otherwise the nearer adverse level wins.
         if (op <= liq if long else op >= liq) and not same_bar:
             self._close(p, op, now, "liquidation")
@@ -361,16 +378,26 @@ class TradingEngine:
         if min(op, hi, lo, close) <= 0:
             return
         self.mark = close
+        mark_bar = None
+        if self.config.historical_risk:
+            mark_bar = self.risk_marks.get(candle.close_time)
+            if mark_bar is not None:
+                self.mark_price = mark_bar[3]
         # Constant scenario funding at UTC 00/08/16; not exchange history.
         for p in list(self.positions.values()):
             boundaries = int(candle.close_time.timestamp()) // 28800 - int(max(previous, p.opened_at).timestamp()) // 28800
-            if boundaries > 0:
+            if self.config.historical_risk:
+                for timestamp, rate in self.risk_funding.items():
+                    if max(previous,p.opened_at) < timestamp <= candle.close_time:
+                        funding_mark = self.risk_marks[timestamp][3]
+                        p.funding_paid += funding_mark*p.quantity*rate*(1 if p.side=="long" else -1)
+            elif boundaries > 0:
                 p.funding_paid += close * p.quantity * self.config.funding_rate * boundaries * (1 if p.side == "long" else -1)
             request = self.close_requests.get(p.order_id)
             if request and candle.open_time >= request[0]:
                 self._close(p, op, candle.close_time, "manual", request[1])
             if p.order_id in self.positions:
-                self._protect(p, op, hi, lo, candle.close_time)
+                self._protect(p, op, hi, lo, candle.close_time, mark_bar=mark_bar)
         for order in self.pending_orders():
             if candle.open_time < order.created_at:
                 continue
@@ -381,7 +408,7 @@ class TradingEngine:
                 self.active_orders.pop(order.id, None)
                 p = self.positions.get(order.id)
                 if p:
-                    self._protect(p, op, hi, lo, candle.close_time, same_bar=True)
+                    self._protect(p, op, hi, lo, candle.close_time, same_bar=True, mark_bar=mark_bar)
 
     def snapshot(self):
         positions = []
@@ -398,7 +425,7 @@ class TradingEngine:
         return {"initial_balance": self.config.balance, "cash": self.cash,
                 "available": self.cash - reserved, "reserved": reserved,
                 "equity": self.cash + collateral, "config": self.config.model_dump(),
-                "unrealized_pnl": unrealized, "mark": self.mark,
+                "unrealized_pnl": unrealized, "mark": self.mark, "mark_price": self.mark_price,
                 "position": positions[0] if positions else None, "positions": positions,
                 "pending": asdict(pending[0]) if pending else None,
                 "pending_orders": [asdict(o) for o in pending],
