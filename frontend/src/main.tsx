@@ -87,6 +87,9 @@ function App() {
   const prices = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volumes = useRef<ISeriesApi<'Histogram'> | null>(null);
   const pending = useRef<AbortController | null>(null);
+  const history = useRef<{from:number; cursor:number; span:number; exchange:string; market:string; symbol:string; timeframe:string; tick?:number|null} | null>(null);
+  const earlier = useRef<()=>void>(()=>{});
+  const [hasEarlier,setHasEarlier] = useState(false);
   const [options, setOptions] = useState<Options>();
   const [exchange, setExchange] = useState(savedExchange);
   const [market, setMarket] = useState(savedMarket);
@@ -159,6 +162,9 @@ function App() {
     instance.subscribeCrosshairMove(param=>{
       setHover(typeof param.time === 'number' ? rowsByTime.current.get(param.time) ?? latest.current : latest.current);
     });
+    instance.timeScale().subscribeVisibleLogicalRangeChange(range=>{
+      if (range && range.from < 100 && rowsByTime.current.size > 0) earlier.current();
+    });
     return () => {pending.current?.abort();instance.remove();chart.current=null;prices.current=null;volumes.current=null;};
   }, []);
 
@@ -175,45 +181,77 @@ function App() {
   function clearChart() {
     pending.current?.abort();
     pending.current = null;
+    history.current = null;setHasEarlier(false);
     setBusy(false);setLoaded('');setCount(0);
     rowsByTime.current.clear();latest.current=null;setHover(null);
     prices.current?.setData([]);volumes.current?.setData([]);
     setStatus('Параметры изменены. Загрузите историю.');
   }
+  async function loadPage(initial = false) {
+    const session = history.current;
+    if (!session || pending.current || session.cursor <= session.from) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setBusy(true);setStatus(initial?'Загрузка первой порции…':'Подгрузка более ранних свечей…');
+    try {
+      // Bound empty-window scans so a long suspension does not monopolize the API.
+      for (let attempt=0;attempt<4 && session.cursor>session.from;attempt++) {
+        const finish=session.cursor;
+        const offset=session.exchange==='moex'?10800000:0;
+        const boundary=new Date(finish-session.span+offset);
+        boundary.setUTCHours(0,0,0,0);
+        if(session.timeframe==='1M') boundary.setUTCDate(1);
+        else if(session.timeframe==='1w') boundary.setUTCDate(boundary.getUTCDate()-(boundary.getUTCDay()+6)%7);
+        const begin=Math.max(session.from,+boundary-offset);
+        const params=new URLSearchParams({market:session.market,symbol:session.symbol,timeframe:session.timeframe,start:new Date(begin).toISOString(),end:new Date(finish).toISOString()});
+        const rows=await get<Candle[]>('/api/market/'+session.exchange+'/candles?'+params,controller.signal);
+        if (controller.signal.aborted || history.current!==session) return;
+        const oldRange=chart.current?.timeScale().getVisibleLogicalRange();
+        const oldSize=rowsByTime.current.size;
+        for (const row of rows) rowsByTime.current.set(Math.floor(Date.parse(row.open_time)/1000),row);
+        const merged=[...rowsByTime.current.entries()].sort((a,b)=>a[0]-b[0]);
+        const format=priceFormat(merged.map(x=>x[1]),session.tick);
+        precision.current=format.precision;
+        prices.current?.applyOptions({priceFormat:format});
+        prices.current?.setData(merged.map(([time,row])=>({time:time as UTCTimestamp,open:row.open,high:row.high,low:row.low,close:row.close})));
+        volumes.current?.setData(merged.map(([time,row])=>({time:time as UTCTimestamp,value:row.volume,color:row.close>=row.open?'#26a69a88':'#ef535088'})));
+        latest.current=merged[merged.length-1]?.[1]??null;
+        setHover(latest.current);setCount(merged.length);
+        session.cursor=begin;
+        setHasEarlier(begin>session.from);
+        if (oldSize===0 && merged.length) chart.current?.timeScale().fitContent();
+        else if (oldRange && merged.length>oldSize) {
+          const delta=merged.length-oldSize;
+          chart.current?.timeScale().setVisibleLogicalRange({from:oldRange.from+delta,to:oldRange.to+delta});
+        }
+        if (rows.length) break;
+      }
+      setLoaded(session.exchange.toUpperCase()+' · '+session.market+' · '+session.symbol+' · '+session.timeframe);
+      setStatus(session.cursor<=session.from?'Достигнуто начало периода.':rowsByTime.current.size?'История загружена частично. Прокрутите влево для подгрузки.':'В проверенных интервалах нет свечей. Нажмите «Ранее».');
+    } catch(error) {
+      if (!controller.signal.aborted) setStatus('Ошибка загрузки: '+errorText(error)+' — можно повторить.');
+    } finally {
+      if(pending.current===controller){pending.current=null;setBusy(false);}
+    }
+  }
+  earlier.current=()=>{void loadPage();};
   async function load(selectedTimeframe = timeframe) {
-    const from = parseDate(start,zone,exchange);
-    const to = parseDate(end,zone,exchange);
-    if (!symbol.trim() || !Number.isFinite(+from) || !Number.isFinite(+to) || from >= to) {
+    const from=parseDate(start,zone,exchange), to=parseDate(end,zone,exchange);
+    if(!symbol.trim() || !Number.isFinite(+from) || !Number.isFinite(+to) || from>=to){
       setStatus('Укажите инструмент и корректный период.');return;
     }
     clearChart();
-    const controller = new AbortController();
-    pending.current = controller;
-    setBusy(true);setStatus('Загрузка исторических данных…');
-    const params = new URLSearchParams({market,symbol:symbol.trim().toUpperCase(),timeframe:selectedTimeframe,start:from.toISOString(),end:to.toISOString()});
-    try {
-      const rows = await get<Candle[]>('/api/market/' + exchange + '/candles?' + params, controller.signal);
-      if (controller.signal.aborted) return;
-      const data = rows.map(row => ({time: Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,open:row.open,high:row.high,low:row.low,close:row.close}));
-      const instrument = instruments.find(x => x.symbol === symbol.trim().toUpperCase());
-      const format = priceFormat(rows, instrument?.tick_size);
-      precision.current = format.precision;
-      prices.current?.applyOptions({priceFormat:format});
-      rowsByTime.current = new Map(rows.map((row,i)=>[data[i].time,row]));
-      latest.current = rows[rows.length-1] ?? null;
-      setHover(latest.current);
-      chart.current?.priceScale('right').applyOptions({autoScale:true});
-      prices.current?.setData(data);
-      volumes.current?.setData(rows.map((row,i)=>({time:data[i].time,value:row.volume,color:row.close>=row.open?'#26a69a88':'#ef535088'})));
-      chart.current?.timeScale().fitContent();
-      setCount(rows.length);
-      setLoaded(exchange.toUpperCase()+' · '+market+' · '+symbol.trim().toUpperCase()+' · '+selectedTimeframe);
-      setStatus(rows.length ? 'История загружена' : 'За выбранный период данных нет.');
-    } catch (error) {
-      if (!controller.signal.aborted) setStatus('Ошибка загрузки: '+errorText(error));
-    } finally {
-      if (pending.current === controller) {setBusy(false);pending.current=null;}
-    }
+    const minutes:Record<string,number>={'1m':1,'5m':5,'15m':15,'30m':30,'1h':60,'4h':240,'1d':1440,'1w':10080,'1M':43200};
+    const interval=minutes[selectedTimeframe]??15;
+    // Use whole UTC days (MOEX midnight is UTC+3) to avoid splitting candles.
+    // Weekly/monthly windows are handled by snapping page starts to calendar boundaries.
+    const cursor=Math.min(+to,Date.now());
+    if(cursor<=+from){setStatus('Нет истории в будущем периоде.');return;}
+    const span=Math.max(86400000,interval*60000*1000);
+    history.current={from:+from,cursor,span,exchange,market,symbol:symbol.trim().toUpperCase(),timeframe:selectedTimeframe,tick:instruments.find(x=>x.symbol===symbol.trim().toUpperCase())?.tick_size};
+    setHasEarlier(true);
+    chart.current?.priceScale('right').applyOptions({autoScale:true});
+    await loadPage(true);
   }
 
   return <main>
@@ -239,7 +277,7 @@ function App() {
       <label>Начало ({zoneLabel})<input type="datetime-local" value={start} onChange={e=>{clearChart();setStart(e.target.value);}}/></label>
       <label>Конец ({zoneLabel})<input type="datetime-local" value={end} onChange={e=>{clearChart();setEnd(e.target.value);}}/></label>
       <button disabled={busy} onClick={()=>void load()}>{busy?'Загрузка…':'Загрузить историю'}</button>
-      {busy && <button className="secondary" onClick={()=>{clearChart();setStatus('Загрузка отменена в интерфейсе.');}}>Отмена</button>}
+      {busy && <button className="secondary" onClick={()=>{pending.current?.abort();pending.current=null;setBusy(false);setStatus('Загрузка отменена. Можно продолжить кнопкой «Ранее».');}}>Отмена</button>}
       <div className="catalog-status">{catalogStatus}</div>
       <h2 className="settings-heading">График</h2>
       <label className="check"><input type="checkbox" checked={showVolume} onChange={e=>setShowVolume(e.target.checked)}/>Объёмы</label>
@@ -247,7 +285,7 @@ function App() {
       <label className="check"><input type="checkbox" checked={logScale} onChange={e=>setLogScale(e.target.checked)}/>Логарифмическая шкала</label>
       <button className="secondary" onClick={()=>chart.current?.priceScale('right').applyOptions({autoScale:true})}>Автомасштаб цены</button>
     </aside>
-    <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь период</button></div>
+    <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь загруженный участок</button>{hasEarlier && <button className="secondary" disabled={busy} onClick={()=>void loadPage()}>Ранее</button>}</div>
       <div className="frame-buttons">{frames.map(frame=><button key={frame} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe){setTimeframe(frame);void load(frame);}}}>{frame}</button>)}</div>
       <div className="ohlcv">{hover ? <><span>{formatTime(Math.floor(Date.parse(hover.open_time)/1000) as UTCTimestamp,zone,exchange)}</span>{(["open","high","low","close"] as const).map((key,i)=><span key={key}>{["O","H","L","C"][i]} <b>{hover[key].toFixed(precision.current)}</b></span>)}<span>V <b>{hover.volume.toLocaleString("ru-RU",{maximumFractionDigits:8})}</b></span></> : "OHLCV —"}</div>
       <div className="chart" ref={host}/><div className="status" role="status">{status}</div></section>
