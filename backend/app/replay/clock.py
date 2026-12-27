@@ -126,6 +126,19 @@ class VirtualClock:
         self._state = ClockState.FINISHED if position == self.end else ClockState.PAUSED
         return self.snapshot()
 
+    def jump_gap(self, position: datetime) -> ClockSnapshot:
+        """Advance inside verified coverage without changing playback state."""
+        now = self._source()
+        current = self._sample(now)
+        position = utc(position)
+        if not current <= position <= self._limit:
+            raise ValueError("Gap target outside available history")
+        self._position = position
+        self._anchor = now
+        if position == self.end:
+            self._state = ClockState.FINISHED
+        return ClockSnapshot(self.start, self.end, position, self._speed, self._state)
+
     def step(self, delta: timedelta = timedelta(minutes=1)) -> ClockSnapshot:
         """Advance while paused, not by sleeping. Clamp to the session end."""
         if delta <= timedelta(0):
