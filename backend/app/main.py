@@ -1,6 +1,9 @@
 from contextlib import asynccontextmanager
+from datetime import datetime
 
-from fastapi import FastAPI, Request
+import httpx
+
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -8,6 +11,8 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import Settings
 from app.models.market import Exchange, Timeframe
+from app.providers.base import ProviderError
+from app.providers.bybit import BybitProvider
 
 
 @asynccontextmanager
@@ -40,3 +45,28 @@ async def ready(request: Request):
 @app.get("/api/market/options")
 def market_options():
     return {"exchanges": list(Exchange), "timeframes": list(Timeframe)}
+
+
+@app.get("/api/market/bybit/instruments")
+async def bybit_instruments(market: str = "linear"):
+    async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20) as client:
+        try:
+            return await BybitProvider(client).get_instruments(market)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except ProviderError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+
+@app.get("/api/market/bybit/candles")
+async def bybit_candles(
+    symbol: str, timeframe: Timeframe, start: datetime, end: datetime,
+    market: str = "linear",
+):
+    async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20) as client:
+        try:
+            return await BybitProvider(client).get_candles(market, symbol, timeframe, start, end)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except ProviderError as exc:
+            raise HTTPException(502, str(exc)) from exc
