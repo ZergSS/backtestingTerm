@@ -114,3 +114,20 @@ footer { flex: none; font-size: 10px; }
 .risk-window { width:min(1500px,100%); height:90dvh; display:flex; flex-direction:column; background:#111827; border:1px solid #37465b; border-radius:8px; overflow:hidden; }
 .risk-heading { display:flex; align-items:center; justify-content:space-between; padding:6px 12px; }
 .risk-window iframe { border:0; flex:1; width:100%; min-height:0; }
+
+.paper-chart-controls { position:absolute; inset:0; pointer-events:none; z-index:8; overflow:hidden; }
+.paper-chart-tag { position:absolute; right:75px; transform:translateY(-50%); display:flex; align-items:center; max-width:calc(100% - 85px); pointer-events:auto; background:#111827; border:1px solid; border-radius:4px; white-space:nowrap; }
+.paper-chart-tag button { color:inherit; background:transparent; border:0; min-height:20px; padding:2px 5px; font-size:10px; }
+.paper-chart-tag .paper-tag-grip { overflow:hidden; text-overflow:ellipsis; cursor:ns-resize; touch-action:none; }
+.paper-chart-tag .paper-tag-grip:disabled { opacity:.9; cursor:default; }
+.paper-context { position:absolute; width:215px; max-height:200px; overflow:auto; display:flex; flex-direction:column; gap:4px; padding:7px; background:#111827; border:1px solid #37465b; border-radius:5px; pointer-events:auto; z-index:10; }
+.paper-bottom { flex:none; min-width:0; border:1px solid #293548; border-radius:6px; background:#111827; }
+.paper-bottom[hidden],.paper-bottom-host[hidden] { display:none; }
+.paper-bottom-splitter { height:7px; cursor:row-resize; touch-action:none; background:#293548; }
+.paper-bottom-splitter:hover,.paper-bottom-splitter:focus-visible { background:#26a69a; }
+.paper-bottom-heading { display:flex; align-items:center; justify-content:space-between; padding:3px 8px; }
+.paper-bottom-host { overflow:auto; min-width:0; }
+.paper-bottom-content { padding:6px 8px; display:flex; flex-wrap:wrap; align-items:flex-start; gap:8px; }
+.paper-bottom-content .paper-tabs { flex-basis:100%; }
+.paper-bottom-content .paper-item { min-width:210px; max-width:100%; flex:1 1 210px; }
+.paper-bottom-content .paper-tabs button { font-size:12px; padding:4px 12px; }
