@@ -137,6 +137,7 @@ class TradingEngine:
         self.trades: list[dict] = []
         self.last_time = now
         self.close_requests: dict[str, tuple[datetime, Decimal]] = {}
+        self.protection_changes: dict[str, list[tuple[datetime, Decimal | None, Decimal | None]]] = {}
 
     @property
     def position(self):
@@ -337,6 +338,31 @@ class TradingEngine:
         self._validate_levels(p.side, self.mark if self.mark is not None else p.entry, sl, tp)
         p.stop_loss, p.take_profit = sl, tp
 
+    def schedule_protection(self, position_id, sl, tp, sl_mode, tp_mode, now):
+        """Validate using the market-specific model, activate only on eligible bars."""
+        p = self.positions.get(position_id)
+        if p is None:
+            raise ValueError("Position not found")
+        old = p.stop_loss, p.take_profit
+        self.update_levels(position_id, sl, tp, sl_mode, tp_mode)
+        if now <= self.last_time:
+            self.protection_changes.pop(position_id, None)
+            return
+        new = p.stop_loss, p.take_profit
+        p.stop_loss, p.take_profit = old
+        # Latest requested levels supersede earlier unexecuted changes.
+        self.protection_changes[position_id] = [(now, *new)]
+
+    def activate_protection(self, open_time):
+        for pid, changes in list(self.protection_changes.items()):
+            p = self.positions.get(pid)
+            if p is None:
+                del self.protection_changes[pid]
+                continue
+            if changes[-1][0] <= open_time:
+                _, p.stop_loss, p.take_profit = changes[-1]
+                del self.protection_changes[pid]
+
     def liquidation_price(self, p):
         direction = D(1) if p.side == "long" else D(-1)
         # Isolated-lot tier fixed by entry notional, not account-wide exposure.
@@ -523,6 +549,7 @@ class TradingEngine:
         if min(op, hi, lo, close) <= 0:
             self.last_time = previous
             raise ValueError('Nonpositive trading price')
+        self.activate_protection(candle.open_time)
         self.mark = close
         mark_bar = None
         if self.config.historical_risk:
