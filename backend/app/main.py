@@ -332,8 +332,8 @@ def calculate_ichimoku(body: IchimokuRequest):
 def trading_replay(request: Request, session_id: str):
     engine = replay_engine(request, session_id)
     spec = engine.stream_spec
-    if spec.exchange != Exchange.BYBIT or spec.market != "linear" or not spec.symbol.upper().endswith("USDT"):
-        raise HTTPException(422, "Paper trading currently supports Bybit USDT linear contracts")
+    if spec.exchange != Exchange.BYBIT or spec.market not in ("linear","spot") or not spec.symbol.upper().endswith("USDT"):
+        raise HTTPException(422, "Paper trading currently supports Bybit USDT linear and spot markets")
     return engine
 
 
@@ -342,12 +342,21 @@ async def instrument_limits(request, engine):
             transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
         try:
             result = await BybitProvider(client)._get("/v5/market/instruments-info",
-                {"category": "linear", "symbol": engine.stream_spec.symbol.upper()})
+                {"category": engine.stream_spec.market, "symbol": engine.stream_spec.symbol.upper()})
             row = next(r for r in result["list"] if r["symbol"] == engine.stream_spec.symbol.upper())
-            lot, price, leverage = row["lotSizeFilter"], row["priceFilter"], row["leverageFilter"]
+            lot, price = row["lotSizeFilter"], row["priceFilter"]
+            leverage = row.get("leverageFilter", {})
             def positive(value):
                 n = Decimal(str(value))
                 return n if n.is_finite() and n > 0 else None
+            if engine.stream_spec.market == "spot":
+                return dict(quantity_step=positive(lot["basePrecision"]),
+                    min_quantity=positive(lot.get("minOrderQty") or lot["basePrecision"]),
+                    min_notional=positive(lot.get("minOrderAmt") or 0) or Decimal(0),
+                    max_quantity=positive(lot.get("maxLimitOrderQty") or lot.get("maxOrderQty") or 0),
+                    max_market_quantity=positive(lot.get("maxMarketOrderQty") or 0),
+                    price_step=positive(price["tickSize"]), max_leverage=Decimal(1),
+                    leverage_step=Decimal(1))
             return dict(quantity_step=positive(lot["qtyStep"]), min_quantity=positive(lot["minOrderQty"]),
                 min_notional=positive(lot.get("minNotionalValue") or 0) or Decimal(0),
                 max_quantity=positive(lot["maxOrderQty"]),
@@ -372,6 +381,8 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
             raise HTTPException(409, "Account already initialized")
         engine.pause()
         limits = await instrument_limits(request, engine)
+        if engine.stream_spec.market == "spot" and (body.historical_risk or body.use_risk_tiers or body.margin_mode != "isolated" or body.funding_rate):
+            raise HTTPException(422, "Spot does not support derivatives risk settings")
         tiers = []
         if body.use_risk_tiers:
             async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
