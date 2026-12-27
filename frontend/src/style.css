@@ -1,1 +1,36 @@
-*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#e5e7eb;font:14px system-ui,sans-serif}main{padding:18px;max-width:1800px;margin:auto}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}h1{font-size:23px;margin:0 0 4px}.subtitle,footer,.status,.chart-title span{color:#9aa9bd}.badge{background:#1c3143;color:#90d5d0;border-radius:6px;padding:8px 12px}.toolbar{display:flex;flex-wrap:wrap;gap:12px;align-items:end;background:#111827;border:1px solid #293548;padding:14px;border-radius:8px}label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:#aab8ca}input,select,button{font:inherit;color:#e5e7eb;background:#1c2738;border:1px solid #37465b;border-radius:5px;padding:9px;min-height:36px;color-scheme:dark}input[list]{width:135px}button{background:#176b67;border-color:#22857e;cursor:pointer;font-weight:600}button:disabled{opacity:.5;cursor:wait}.secondary{background:#1c2738;border-color:#37465b}.status{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 0;overflow-wrap:anywhere}.panel{background:#111827;border:1px solid #293548;border-radius:8px;overflow:hidden}.chart-title{display:flex;gap:14px;align-items:center;padding:10px 14px;border-bottom:1px solid #293548}.chart-title button{margin-left:auto}.chart{height:max(420px,65vh);width:100%}footer{padding:12px 0;font-size:12px}
+* { box-sizing: border-box; }
+body { margin: 0; background: #0b1220; color: #e5e7eb; font: 13px system-ui, sans-serif; }
+main { height: 100dvh; min-height: 480px; display: flex; flex-direction: column; padding: 8px 10px; gap: 7px; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex: none; }
+h1 { font-size: 19px; margin: 0; }
+.subtitle, footer, .status, .chart-title span, .catalog-status { color: #9aa9bd; }
+.subtitle { font-size: 11px; }
+.header-actions { display: flex; align-items: center; gap: 8px; }
+.badge { background: #1c3143; color: #90d5d0; border-radius: 5px; padding: 5px 8px; font-size: 11px; }
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) 230px; grid-template-areas: "chart settings"; gap: 8px; flex: 1; min-height: 0; }
+.workspace.collapsed { grid-template-columns: minmax(0, 1fr); grid-template-areas: "chart"; }
+.toolbar { grid-area: settings; display: flex; flex-direction: column; align-items: stretch; gap: 9px; background: #111827; border: 1px solid #293548; padding: 10px; border-radius: 6px; min-width: 0; overflow-y: auto; }
+.toolbar[hidden] { display: none; }
+.toolbar h2 { font-size: 13px; margin: 0 0 2px; }
+label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: #aab8ca; min-width: 0; }
+input, select, button { font: inherit; font-size: 12px; color: #e5e7eb; background: #1c2738; border: 1px solid #37465b; border-radius: 4px; padding: 5px 7px; min-height: 28px; color-scheme: dark; }
+.toolbar input, .toolbar select, .toolbar button { width: 100%; min-width: 0; }
+button { background: #176b67; border-color: #22857e; cursor: pointer; font-weight: 600; }
+button:disabled { opacity: .5; cursor: wait; }
+.secondary { background: #1c2738; border-color: #37465b; }
+.catalog-status { font-size: 11px; overflow-wrap: anywhere; }
+.panel { grid-area: chart; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #111827; border: 1px solid #293548; border-radius: 6px; overflow: hidden; }
+.chart-title { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 5px 9px; border-bottom: 1px solid #293548; flex: none; }
+.chart-title button { margin-left: auto; }
+.chart { position: relative; flex: 1; height: 0; min-height: 0; width: 100%; }
+.status { flex: none; padding: 5px 9px; border-top: 1px solid #293548; font-size: 11px; overflow-wrap: anywhere; }
+footer { flex: none; font-size: 10px; }
+@media (max-width: 760px) {
+  main { height: auto; min-height: 100dvh; }
+  .workspace { grid-template-columns: minmax(0, 1fr); grid-template-areas: "chart" "settings"; }
+  .workspace.collapsed { grid-template-areas: "chart"; }
+  .panel { height: 65dvh; min-height: 320px; }
+  .toolbar { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); align-items: end; }
+  .toolbar h2, .catalog-status { grid-column: 1 / -1; }
+  .header-actions { flex-wrap: wrap; justify-content: flex-end; }
+}
