@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.config import Settings
 from app.trading import AccountConfig, OrderRequest, ProtectionLevels, RiskTier
 from app.risk_preview import RiskPreviewRequest, preview
+from app.statistics import report
 from pydantic import BaseModel, Field
 from decimal import Decimal
 from app.cache.candles import CandleCache
@@ -443,6 +444,7 @@ async def reset_trading_account(request: Request, session_id: str):
     async with engine.stream_lock:
         engine.pause()
         engine.trading = None
+        engine.equity_history.clear()
         return {"deleted": True}
 
 
@@ -459,6 +461,23 @@ async def trading_state(request: Request, session_id: str):
         account = active_account(engine)
         engine.snapshot()
         return account.snapshot()
+
+
+@app.get("/api/replay/{session_id}/trading/statistics")
+async def trading_statistics(request: Request, session_id: str):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        account = active_account(engine)
+        engine.snapshot()
+        result = report(account.trades, engine.equity_history, account.config.balance)
+        curve = result["curve"]
+        # Compute risk on all samples, then bound chart response size.
+        stride = max(1, (len(curve)+1999)//2000)
+        result["curve"] = curve[::stride]
+        if curve and result["curve"][-1] != curve[-1]:
+            result["curve"].append(curve[-1])
+        result["sample_count"] = len(curve)
+        return result
 
 
 @app.post("/api/replay/{session_id}/trading/risk-preview")
