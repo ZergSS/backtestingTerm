@@ -34,3 +34,12 @@ footer { flex: none; font-size: 10px; }
   .toolbar h2, .catalog-status { grid-column: 1 / -1; }
   .header-actions { flex-wrap: wrap; justify-content: flex-end; }
 }
+
+.frame-buttons { display:flex; flex-wrap:wrap; gap:4px; padding:4px 8px; border-bottom:1px solid #293548; flex:none; }
+.frame-buttons button { min-height:24px; padding:3px 8px; font-size:11px; }
+.frame-buttons .active { background:#176b67; border-color:#22857e; }
+.ohlcv { display:flex; flex-wrap:wrap; gap:12px; padding:4px 9px; color:#9aa9bd; font-size:11px; flex:none; font-variant-numeric:tabular-nums; }
+.ohlcv b { color:#e5e7eb; font-weight:500; }
+.settings-heading { border-top:1px solid #293548; padding-top:9px; }
+.toolbar .check { flex-direction:row; align-items:center; gap:8px; }
+.toolbar .check input { width:auto; min-height:0; accent-color:#26a69a; }
