@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import Settings
+from app.trading import AccountConfig, OrderRequest
 from app.cache.candles import CandleCache
 from app.cache.parquet import ParquetCache
 from app.market_data.loader import HistoryLoader
@@ -316,3 +317,88 @@ def calculate_ichimoku(body: IchimokuRequest):
         return ichimoku(body)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+def trading_replay(request: Request, session_id: str):
+    engine = replay_engine(request, session_id)
+    spec = engine.stream_spec
+    if spec.exchange != Exchange.BYBIT or spec.market != "linear" or not spec.symbol.upper().endswith("USDT"):
+        raise HTTPException(422, "Paper trading currently supports Bybit USDT linear contracts")
+    return engine
+
+
+@app.post("/api/replay/{session_id}/trading/account")
+async def create_trading_account(request: Request, session_id: str, body: AccountConfig):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        if engine.trading is not None:
+            raise HTTPException(409, "Account already initialized")
+        engine.pause()
+        return engine.initialize_trading(body)
+
+
+@app.delete("/api/replay/{session_id}/trading/account")
+async def reset_trading_account(request: Request, session_id: str):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        engine.pause()
+        engine.trading = None
+        return {"deleted": True}
+
+
+def active_account(engine):
+    if engine.trading is None:
+        raise HTTPException(409, "Initialize paper account first")
+    return engine.trading
+
+
+@app.get("/api/replay/{session_id}/trading")
+async def trading_state(request: Request, session_id: str):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        account = active_account(engine)
+        engine.snapshot()
+        return account.snapshot()
+
+
+@app.post("/api/replay/{session_id}/trading/orders")
+async def submit_paper_order(request: Request, session_id: str, body: OrderRequest):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        account = active_account(engine)
+        state = engine.snapshot()
+        if state.clock.state == "finished":
+            raise HTTPException(422, "Replay has finished")
+        try:
+            account.submit(body, state.clock.current)
+            return account.snapshot()
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+
+@app.delete("/api/replay/{session_id}/trading/orders/{order_id}")
+async def cancel_paper_order(request: Request, session_id: str, order_id: str):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        account = active_account(engine)
+        engine.snapshot()
+        try:
+            account.cancel(order_id)
+            return account.snapshot()
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/replay/{session_id}/trading/close")
+async def close_paper_position(request: Request, session_id: str):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        account = active_account(engine)
+        state = engine.snapshot()
+        if state.clock.state == "finished":
+            raise HTTPException(422, "Replay has finished")
+        try:
+            account.request_close(state.clock.current)
+            return account.snapshot()
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
