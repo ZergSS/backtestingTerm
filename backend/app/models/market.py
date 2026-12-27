@@ -9,6 +9,7 @@ class Exchange(StrEnum):
 
 
 class Timeframe(StrEnum):
+    S30 = "30s"
     M1 = "1m"
     M5 = "5m"
     M15 = "15m"
