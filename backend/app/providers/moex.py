@@ -89,6 +89,24 @@ class MoexProvider:
                 raise ProviderError(f"MOEX invalid {block} response ({type(exc).__name__}): {exc}") from exc
         raise ProviderError("MOEX pagination limit exceeded")
 
+    async def futures_limits(self, symbol: str):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", symbol):
+            raise ProviderError("Invalid MOEX symbol")
+        rows = await self._rows(self._path("futures") + f"/securities/{symbol.upper()}.json",
+                                "securities", {})
+        try:
+            row = next(r for r in rows if r["SECID"] == symbol.upper())
+            tick = Decimal(str(row["MINSTEP"]))
+            value = Decimal(str(row["STEPPRICE"]))
+            margin = Decimal(str(row["INITIALMARGIN"]))
+            if any(not x.is_finite() or x <= 0 for x in (tick,value,margin)):
+                raise ValueError("Invalid futures specification")
+            return dict(quantity_step=Decimal(1), min_quantity=Decimal(1),
+                        price_step=tick, tick_value=value, contract_margin=margin,
+                        max_leverage=Decimal(1), leverage_step=Decimal(1), min_notional=Decimal(0))
+        except (StopIteration, KeyError, ValueError, TypeError, InvalidOperation) as exc:
+            raise ProviderError("Current RFUD futures GO/tick specification unavailable") from exc
+
     async def share_limits(self, symbol: str):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", symbol):
             raise ProviderError("Invalid MOEX symbol")
