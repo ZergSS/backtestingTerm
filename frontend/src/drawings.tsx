@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject, type PointerEvent as ReactPointerEvent } from 'react';
 import { type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts';
 
 type Tool = 'cursor'|'horizontal'|'vertical'|'trend'|'ray'|'rectangle'|'measure';
@@ -21,6 +21,7 @@ type Props={
   mode:string;
   picking:boolean;
   count:number;
+  rows:RefObject<Map<number,{open:number;high:number;low:number;close:number}>>;
 };
 const distance=(p:XY,a:XY,b:XY)=>{
   const dx=b.x-a.x,dy=b.y-a.y;
@@ -28,7 +29,7 @@ const distance=(p:XY,a:XY,b:XY)=>{
   return Math.hypot(p.x-a.x-t*dx,p.y-a.y-t*dy);
 };
 
-export function Drawings({chart,prices,instrument,mode,picking,count}:Props){
+export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props){
   const canvas=useRef<HTMLCanvasElement>(null);
   const [tool,setTool]=useState<Tool>('cursor');
   const [objects,setObjects]=useState<Drawing[]>([]);
@@ -39,6 +40,8 @@ export function Drawings({chart,prices,instrument,mode,picking,count}:Props){
   const [width,setWidth]=useState(2);
   const [dash,setDash]=useState(false);
   const [locked,setLocked]=useState(false);
+  const [magnet,setMagnet]=useState(false);
+  const drag=useRef<{id:number;part:'a'|'b'|'body';origin:Anchor;before:Drawing[];original:Drawing;next:Drawing[];pointer:number}|null>(null);
   const sequence=useRef(0);
   const undo=useRef<Drawing[][]>([]);
   const scopes=useRef(new Map<string,Drawing[]>());
@@ -51,6 +54,7 @@ export function Drawings({chart,prices,instrument,mode,picking,count}:Props){
     scopes.current.set(scope,next);setObjects(next);
   }
   useEffect(()=>{
+    drag.current=null;
     currentScope.current=scope;
     setObjects(scopes.current.get(scope)??[]);setSelected(null);setDraft(null);setPreview(null);
     setTool('cursor');undo.current=[];
@@ -69,8 +73,17 @@ export function Drawings({chart,prices,instrument,mode,picking,count}:Props){
   }
   function anchor(x:number,y:number):Anchor|null{
     const time=chart.current?.timeScale().coordinateToTime(x);
-    const price=prices.current?.coordinateToPrice(y);
-    return typeof time==='number'&&price!=null&&Number.isFinite(price)?{time,price}:null;
+    let price=prices.current?.coordinateToPrice(y);
+    if(typeof time!=='number'||price==null||!Number.isFinite(price))return null;
+    const candle=rows.current.get(time);
+    if(magnet&&candle){
+      let best=12;
+      for(const value of [candle.open,candle.high,candle.low,candle.close]){
+        const py=prices.current?.priceToCoordinate(value);
+        if(py!=null&&Math.abs(py-y)<best){best=Math.abs(py-y);price=value;}
+      }
+    }
+    return {time,price};
   }
   function dimensions(){
     const node=canvas.current;
@@ -132,36 +145,97 @@ export function Drawings({chart,prices,instrument,mode,picking,count}:Props){
     }
     frame=requestAnimationFrame(render);return()=>cancelAnimationFrame(frame);
   },[chart,prices]);
-  function point(event:React.MouseEvent<HTMLCanvasElement>){
+  function point(event:{clientX:number;clientY:number;currentTarget:HTMLCanvasElement}){
     const rect=event.currentTarget.getBoundingClientRect();
     return {x:event.clientX-rect.left,y:event.clientY-rect.top};
   }
-  function click(event:React.MouseEvent<HTMLCanvasElement>){
-    if(picking||locked||!count)return;
+  function hit(p:XY){
+    const {w,h}=dimensions();
+    const ordered=[...objects].reverse();
+    const active=ordered.find(d=>d.id===selected);
+    if(active){
+      for(const part of ['a','b'] as const){
+        const value=active[part],q=value&&project(value);
+        if(q&&Math.hypot(p.x-q.x,p.y-q.y)<=9)return {d:active,part};
+      }
+    }
+    for(const d of ordered){
+      if(segments(d,w,h).some(([a,b])=>distance(p,a,b)<8))return {d,part:'body' as const};
+    }
+    return null;
+  }
+  function pointerDown(event:ReactPointerEvent<HTMLCanvasElement>){
+    if(picking||locked||!count||event.button!==0)return;
     const p=point(event);
     if(tool==='cursor'){
-      const {w,h}=dimensions();
-      const found=[...objects].reverse().find(d=>segments(d,w,h).some(([a,b])=>distance(p,a,b)<8));
-      setSelected(found?.id??null);return;
+      const found=hit(p);
+      if(!found){setSelected(null);return;}
+      setSelected(found.d.id);
+      const origin=anchor(p.x,p.y);if(!origin)return;
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      drag.current={id:found.d.id,part:found.part,origin,before:objects,original:found.d,next:objects,pointer:event.pointerId};
+      return;
     }
     const a=anchor(p.x,p.y);if(!a)return;
-    if(tool==='trend'||tool==='rectangle'||tool==='measure'){
-      if(!draft){setDraft(a);setPreview(a);return;}
-    }
+    if((tool==='trend'||tool==='rectangle'||tool==='measure')&&!draft){setDraft(a);setPreview(a);return;}
     const d:Drawing={id:++sequence.current,tool,a:draft??a,b:draft?a:undefined,color,width,dash};
     commit([...objects,d]);setSelected(d.id);cancel();
   }
+  function pointerMove(event:ReactPointerEvent<HTMLCanvasElement>){
+    const p=point(event),a=anchor(p.x,p.y),d=drag.current;
+    if(d&&d.pointer===event.pointerId&&a){
+      const original=d.original;
+      const dt=a.time-d.origin.time,dp=a.price-d.origin.price;
+      const shift=(v:Anchor):Anchor=>({time:original.tool==='horizontal'?v.time:v.time+dt,price:original.tool==='vertical'?v.price:v.price+dp});
+      const next=d.part==='body'?{...original,a:shift(original.a),b:original.b?shift(original.b):undefined}:{...original,[d.part]:a};
+      d.next=d.before.map(x=>x.id===d.id?next:x);setObjects(d.next);
+    }else if(draft)setPreview(a);
+  }
+  function finishDrag(cancelled=false){
+    const d=drag.current;if(!d)return;
+    drag.current=null;
+    if(cancelled){setObjects(d.before);return;}
+    if(d.next!==d.before){undo.current.push(d.before);if(undo.current.length>50)undo.current.shift();scopes.current.set(scope,d.next);setObjects(d.next);}
+  }
+  // In cursor mode the overlay only intercepts pointers near drawings.
+  // Empty chart space remains available for regular pan and zoom.
+  useEffect(()=>{
+    const layer=canvas.current;
+    if(!layer)return;
+    const parent=layer.closest('.drawing-workspace');
+    if(!parent)return;
+    function move(e:Event){
+      if(drag.current||tool!=='cursor'||picking||locked)return;
+      const ev=e as PointerEvent,rect=layer!.getBoundingClientRect();
+      const p={x:ev.clientX-rect.left,y:ev.clientY-rect.top};
+      const found=p.x>=0&&p.y>=0&&p.x<=rect.width&&p.y<=rect.height&&hit(p);
+      layer!.style.pointerEvents=found?'auto':'none';
+      layer!.style.cursor=found?'move':'crosshair';
+    }
+    parent.addEventListener('pointermove',move,true);
+    return()=>parent.removeEventListener('pointermove',move,true);
+  },[objects,selected,tool,picking,locked,count]);
+  useEffect(()=>{
+    function key(e:KeyboardEvent){
+      if(e.target instanceof HTMLElement&&['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName))return;
+      if(e.key==='Escape'){finishDrag(true);cancel();setSelected(null);}
+      if((e.key==='Delete'||e.key==='Backspace')&&selected!==null&&!locked){e.preventDefault();remove();}
+    }
+    window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);
+  },[objects,selected,locked,scope]);
   const active=objects.find(d=>d.id===selected);
   return <>
     <div className="drawing-toolbar" aria-label="Графические инструменты">
       {tools.map(t=><button key={t.id} title={t.label} aria-label={t.label} aria-pressed={tool===t.id} className={tool===t.id?'active':'secondary'} disabled={picking||!count||(locked&&t.id!=='cursor')} onClick={()=>{setTool(t.id);setDraft(null);setPreview(null);}}>{t.icon}</button>)}
+      <button className={magnet?'active':'secondary'} title="Магнитная привязка к OHLC" aria-pressed={magnet} onClick={()=>setMagnet(!magnet)}>🧲</button>
       <button className="secondary" title="Отменить действие" disabled={locked||!undo.current.length} onClick={revert}>↶</button>
       <button className="secondary" title="Удалить выбранный объект" disabled={locked||selected===null} onClick={remove}>⌫</button>
       <button className="secondary" title="Удалить все объекты" disabled={locked||!objects.length} onClick={()=>{if(window.confirm('Удалить все графические объекты?')){commit([]);setSelected(null);cancel();}}}>⊗</button>
       <button className={locked?'active':'secondary'} title="Блокировка объектов" aria-pressed={locked} onClick={()=>{setLocked(!locked);cancel();}}>{locked?'🔒':'🔓'}</button>
     </div>
     <div className="drawing-layer">
-      <canvas ref={canvas} className="drawing-canvas" style={{pointerEvents:!picking&&!locked&&tool!=='cursor'?'auto':'none'}} onClick={click} onMouseMove={e=>{if(draft){const p=point(e);setPreview(anchor(p.x,p.y));}}}/>
+      <canvas ref={canvas} className="drawing-canvas" style={{pointerEvents:!picking&&!locked&&tool!=='cursor'?'auto':'none'}} onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={()=>finishDrag()} onPointerCancel={()=>finishDrag(true)} onLostPointerCapture={()=>finishDrag()}/>
       {tool!=='cursor'&&<div className="drawing-hint">{tools.find(x=>x.id===tool)?.label} · {draft?'Выберите вторую точку':'Выберите точку'} <button className="secondary" onClick={cancel}>Отмена</button></div>}
       {active&&<div className="drawing-style">
         <span>{tools.find(x=>x.id===active.tool)?.label}</span>
