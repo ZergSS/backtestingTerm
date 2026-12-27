@@ -235,12 +235,15 @@ class TradingEngine:
         for p in list(self.positions.values()):
             self._close(p,price,now,'cross_liquidation')
         # Limited-liability paper account: record any gap deficit explicitly.
-        if self.cash < 0:
+        self.settle_deficit()
+        return True
+
+    def settle_deficit(self):
+        if not self.positions and self.cash < 0:
             deficit = -self.cash
             self.trades[-1]['bankruptcy_adjustment'] = deficit
             self.trades[-1]['net_pnl'] += deficit
             self.cash = D(0)
-        return True
 
     def reserved(self):
         return sum((o.request.margin * (1 + o.request.leverage * self.reserve_rate()) for o in self.pending_orders()), D(0))
@@ -415,7 +418,11 @@ class TradingEngine:
             return
         fee = notional * self.fee(maker)
         other_reserve = self.reserved() - r.margin*(1+r.leverage*self.reserve_rate())
-        if margin + fee > self.cash - other_reserve:
+        free = self.cash - other_reserve
+        if self.config.margin_mode == 'cross':
+            initial = sum((p.margin for p in self.positions.values()), D(0))
+            free = min(free, self.cross_equity(price)-initial-other_reserve)
+        if margin + fee > free:
             order.status, order.reason = "rejected", "Insufficient balance"
             return
         self.cash -= margin + fee
@@ -535,6 +542,10 @@ class TradingEngine:
                 self._protect(p, op, hi, lo, candle.close_time, mark_bar=mark_bar)
                 if p.order_id in self.positions:
                     self.advance_trailing(p, close)
+        if self.config.margin_mode == 'cross':
+            self.settle_deficit()
+            if self.cross_liquidate(risk_op,risk_hi,risk_lo,candle.close_time):
+                return
         for order in self.pending_orders():
             if candle.open_time < order.created_at:
                 continue
@@ -548,6 +559,8 @@ class TradingEngine:
                     if self.cross_liquidate(risk_op,risk_hi,risk_lo,candle.close_time):
                         return
                     self._protect(p, op, hi, lo, candle.close_time, same_bar=True, mark_bar=mark_bar)
+                    if self.config.margin_mode == 'cross':
+                        self.settle_deficit()
 
     def snapshot(self):
         positions = []
