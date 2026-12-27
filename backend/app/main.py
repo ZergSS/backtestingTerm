@@ -445,7 +445,7 @@ async def amend_paper_order(request: Request, session_id: str, order_id: str, bo
             raise HTTPException(422, str(exc)) from exc
 
 
-from app.screener import bybit_snapshot, moex_snapshot
+from app.screener import bybit_snapshot, moex_snapshot, technical_metrics
 
 
 @app.get("/api/market/{exchange}/screener")
@@ -460,3 +460,41 @@ async def market_screener(request: Request, exchange: Exchange, market: str):
         raise HTTPException(422, str(exc)) from exc
     except ProviderError as exc:
         raise HTTPException(502, str(exc)) from exc
+
+
+class TechnicalScan(BaseModel):
+    symbols: list[str] = Field(min_length=1, max_length=30)
+    timeframe: Timeframe = Timeframe.H1
+    as_of: datetime | None = None
+
+
+@app.post("/api/market/{exchange}/screener/technical")
+async def technical_scan(request: Request, exchange: Exchange, market: str, body: TechnicalScan):
+    spans = {Timeframe.M5: 7, Timeframe.M15: 14, Timeframe.H1: 30,
+             Timeframe.H4: 90, Timeframe.D1: 180}
+    if body.timeframe not in spans:
+        raise HTTPException(422, "Unsupported analysis timeframe")
+    end = body.as_of or datetime.now(UTC)
+    if end.utcoffset() is None or end > datetime.now(UTC):
+        raise HTTPException(422, "Expected historical timezone-aware as_of")
+    # Snap to minute for repeatable cache keys; loader excludes unfinished bars.
+    end = end.replace(second=0, microsecond=0)
+    start = end - timedelta(days=spans[body.timeframe])
+    symbols = list(dict.fromkeys(s.strip().upper() for s in body.symbols))
+    if any(not s or len(s)>40 for s in symbols):
+        raise HTTPException(422, "Invalid symbol")
+    client = (moex_client(request) if exchange == Exchange.MOEX else
+              httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
+                  transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])))
+    async with client:
+        provider = MoexProvider(client) if exchange == Exchange.MOEX else BybitProvider(client)
+        async def scan():
+            result = {}
+            for symbol in symbols:
+                try:
+                    rows = await request.app.state.history.load(provider, exchange, market, symbol, body.timeframe, start, end)
+                    result[symbol] = technical_metrics([r for r in rows if r.close_time <= end][-250:])
+                except (ProviderError, ValueError) as exc:
+                    result[symbol] = {"error": str(exc)}
+            return {"as_of": end, "timeframe": body.timeframe, "rows": result}
+        return await until_disconnect(request, scan())
