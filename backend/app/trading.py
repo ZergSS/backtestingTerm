@@ -1,7 +1,7 @@
 """Single-instrument paper account. No exchange order submission."""
 from dataclasses import dataclass, asdict
 from datetime import datetime
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_DOWN, ROUND_UP, ROUND_HALF_UP
 from typing import Literal
 from uuid import uuid4
 
@@ -45,6 +45,15 @@ class ProtectionLevels(BaseModel):
 class AccountConfig(BaseModel):
     balance: Decimal = Field(default=D("1000"), gt=0, le=1000000000)
     fee_rate: Decimal = Field(default=D("0.00055"), ge=0, le=D("0.01"))
+    maker_fee: Decimal | None = Field(default=None, ge=0, le=D("0.01"))
+    taker_fee: Decimal | None = Field(default=None, ge=0, le=D("0.01"))
+    price_step: Decimal | None = Field(default=None, gt=0)
+    min_price: Decimal | None = Field(default=None, gt=0)
+    max_price: Decimal | None = Field(default=None, gt=0)
+    max_quantity: Decimal | None = Field(default=None, gt=0)
+    max_market_quantity: Decimal | None = Field(default=None, gt=0)
+    max_leverage: Decimal = Field(default=D(100), ge=1)
+    leverage_step: Decimal = Field(default=D(1), gt=0)
     maintenance_rate: Decimal = Field(default=D("0.005"), ge=0, le=D("0.1"))
     slippage_bps: Decimal = Field(default=D("0"), ge=0, le=100)
     quantity_step: Decimal = Field(default=D("0.001"), gt=0)
@@ -91,6 +100,7 @@ class Position:
     take_profit: Decimal | None
     order_id: str
     funding_paid: Decimal = D(0)
+    entry_liquidity: str = 'taker'
 
 
 class TradingEngine:
@@ -114,8 +124,37 @@ class TradingEngine:
     def pending_orders(self):
         return list(self.active_orders.values())
 
+    def fee(self, maker=False):
+        value = self.config.maker_fee if maker else self.config.taker_fee
+        return self.config.fee_rate if value is None else value
+
+    def reserve_rate(self):
+        return max(self.fee(), self.fee(True))
+
+    def round_price(self, price, rounding=ROUND_HALF_UP):
+        if price is None or self.config.price_step is None:
+            return price
+        step = self.config.price_step
+        return (price / step).to_integral_value(rounding=rounding) * step
+
+    def check_price(self, price):
+        if price is None:
+            return
+        if price <= 0 or (self.config.min_price is not None and price < self.config.min_price) or (self.config.max_price is not None and price > self.config.max_price):
+            raise ValueError('Price outside instrument limits')
+        if self.config.price_step is not None and price % self.config.price_step:
+            raise ValueError('Price does not match instrument tick size')
+
+    def normalize_protection(self, side, sl, tp):
+        # Round toward entry: do not increase intended risk or reward distance.
+        sl = self.round_price(sl, ROUND_UP if side=='long' else ROUND_DOWN)
+        tp = self.round_price(tp, ROUND_DOWN if side=='long' else ROUND_UP)
+        self.check_price(sl)
+        self.check_price(tp)
+        return sl,tp
+
     def reserved(self):
-        return sum((o.request.margin * (1 + o.request.leverage * self.config.fee_rate) for o in self.pending_orders()), D(0))
+        return sum((o.request.margin * (1 + o.request.leverage * self.reserve_rate()) for o in self.pending_orders()), D(0))
 
     def pending(self):
         return next(iter(self.active_orders.values()), None)
@@ -123,15 +162,21 @@ class TradingEngine:
     def submit(self, request: OrderRequest, now: datetime):
         if len(self.positions) + len(self.pending_orders()) >= 100:
             raise ValueError("Maximum 100 active lots and orders")
-        if D(1) / request.leverage <= self.config.maintenance_rate + self.config.fee_rate:
+        if request.leverage > self.config.max_leverage or (D(request.leverage)-1) % self.config.leverage_step:
+            raise ValueError('Leverage outside instrument limits')
+        self.check_price(request.price)
+        if request.sl_mode == 'price': self.check_price(request.stop_loss)
+        if request.tp_mode == 'price': self.check_price(request.take_profit)
+        if D(1) / request.leverage <= self.config.maintenance_rate + self.fee():
             raise ValueError("Leverage too high for configured maintenance margin")
         if len(self.orders) >= 10000:
             raise ValueError("Order history limit reached")
-        required = request.margin * (1 + request.leverage * self.config.fee_rate)
+        required = request.margin * (1 + request.leverage * self.reserve_rate())
         if required > self.cash - self.reserved():
             raise ValueError("Insufficient available balance")
         reference = request.price if request.kind != "market" else self.mark
-        if reference is not None:
+        if reference is not None and reference > 0:
+            self.check_quantity(self.quantity_for(request, reference), reference, request.kind)
             sl, tp = resolve_protection(request, request.side, reference, request.leverage, request.margin, request.margin * request.leverage / reference)
             self._validate_levels(request.side, reference, sl, tp)
         order = Order(uuid4().hex, request, now)
@@ -155,13 +200,25 @@ class TradingEngine:
         order.status = "cancelled"
         self.active_orders.pop(order.id, None)
 
+    def quantity_for(self, r, price):
+        return (r.margin * r.leverage / price / self.config.quantity_step).to_integral_value(rounding=ROUND_DOWN) * self.config.quantity_step
+
+    def check_quantity(self, quantity, price, kind):
+        maximum = self.config.max_market_quantity if kind in ('market','stop') and self.config.max_market_quantity is not None else self.config.max_quantity
+        if quantity <= 0 or quantity < self.config.min_quantity or quantity * price < self.config.min_notional:
+            raise ValueError('Below instrument minimum quantity/notional')
+        if maximum is not None and quantity > maximum:
+            raise ValueError('Above instrument maximum quantity')
+
     def amend_order(self, order_id, price, now):
         order = self.active_orders.get(order_id)
         if order is None or order.request.kind == "market":
             raise ValueError("Pending limit/stop order required")
         if not price.is_finite() or price <= 0:
             raise ValueError("Invalid order price")
+        self.check_price(price)
         r = OrderRequest.model_validate({**order.request.model_dump(), "price": price})
+        self.check_quantity(self.quantity_for(r, price), price, r.kind)
         sl, tp = resolve_protection(r, r.side, price, r.leverage, r.margin, r.margin * r.leverage / price)
         self._validate_levels(r.side, price, sl, tp)
         order.request = r
@@ -181,16 +238,30 @@ class TradingEngine:
             raise ValueError("Position not found")
         body = ProtectionLevels(stop_loss=sl, take_profit=tp, sl_mode=sl_mode, tp_mode=tp_mode)
         sl, tp = resolve_protection(body, p.side, p.entry, p.leverage, p.margin, p.quantity)
+        sl,tp = self.normalize_protection(p.side, sl,tp)
         self._validate_levels(p.side, self.mark if self.mark is not None else p.entry, sl, tp)
         p.stop_loss, p.take_profit = sl, tp
 
     def liquidation_price(self, p):
         direction = D(1) if p.side == "long" else D(-1)
-        rate = self.config.maintenance_rate + self.config.fee_rate
+        rate = self.config.maintenance_rate + self.fee()
         return max(D(0), (direction * p.entry - (p.margin - p.funding_paid) / p.quantity) / (direction - rate))
 
+    def breakeven(self, p):
+        direction = D(1) if p.side == "long" else D(-1)
+        # Gross PnL minus actual entry fee, accumulated funding and taker exit fee.
+        exit_price = (direction*p.entry + (p.entry_fee+p.funding_paid)/p.quantity)/(direction-self.fee())
+        trigger = exit_price / (1-direction*self.config.slippage_bps/D(10000))
+        return self.round_price(trigger, ROUND_UP if direction > 0 else ROUND_DOWN)
+
+    def set_breakeven(self, position_id):
+        p = self.positions.get(position_id)
+        if p is None:
+            raise ValueError('Position not found')
+        self.update_levels(position_id, self.breakeven(p), p.take_profit)
+
     def slipped(self, price, buy):
-        return price * (1 + (1 if buy else -1) * self.config.slippage_bps / D(10000))
+        return self.round_price(price * (1 + (1 if buy else -1) * self.config.slippage_bps / D(10000)), ROUND_UP if buy else ROUND_DOWN)
 
     def _fill_price(self, order, op, hi, lo):
         r = order.request
@@ -209,29 +280,33 @@ class TradingEngine:
                 return min(op, p)
         return None
 
-    def _open(self, order, price, now):
+    def _open(self, order, price, now, maker=False):
         r = order.request
         if r.kind != 'limit':
             price = self.slipped(price, r.side == 'long')
-        quantity = (r.margin * r.leverage / price / self.config.quantity_step).to_integral_value(rounding=ROUND_DOWN) * self.config.quantity_step
-        notional = quantity * price
-        if quantity < self.config.min_quantity or notional < self.config.min_notional or quantity <= 0:
-            order.status, order.reason = 'rejected', 'Below configured minimum quantity/notional'
+        try:
+            self.check_price(price)
+            quantity = self.quantity_for(r, price)
+            self.check_quantity(quantity, price, r.kind)
+        except ValueError as exc:
+            order.status, order.reason = 'rejected', str(exc)
             return
+        notional = quantity * price
         margin = notional / r.leverage
         try:
             sl, tp = resolve_protection(r, r.side, price, r.leverage, margin, quantity)
+            sl,tp = self.normalize_protection(r.side,sl,tp)
             self._validate_levels(r.side, price, sl, tp)
         except ValueError as exc:
             order.status, order.reason = "rejected", str(exc)
             return
-        fee = notional * self.config.fee_rate
+        fee = notional * self.fee(maker)
         if margin + fee > self.cash:
             order.status, order.reason = "rejected", "Insufficient balance"
             return
         self.cash -= margin + fee
         self.positions[order.id] = Position(r.side, price, quantity, margin, r.leverage,
-                                 fee, now, sl, tp, order.id)
+                                 fee, now, sl, tp, order.id, entry_liquidity='maker' if maker else 'taker')
         order.status = "filled"
 
     def _close(self, p, price, now, reason, fraction=D(1)):
@@ -243,7 +318,7 @@ class TradingEngine:
         fraction = qty / p.quantity
         margin, entry_fee, funding = p.margin * fraction, p.entry_fee * fraction, p.funding_paid * fraction
         gross = (price - p.entry) * qty * (1 if p.side == "long" else -1)
-        fee = price * qty * self.config.fee_rate
+        fee = price * qty * self.fee(reason == 'take_profit')
         returned = D(0) if reason == "liquidation" else max(D(0), margin + gross - fee - funding)
         self.cash += returned
         self.trades.append({**asdict(p), "quantity": qty, "margin": margin, "entry_fee": entry_fee,
@@ -301,7 +376,8 @@ class TradingEngine:
                 continue
             price = self._fill_price(order, op, hi, lo)
             if price is not None:
-                self._open(order, price, candle.close_time)
+                maker = order.request.kind == 'limit' and (op > order.request.price if order.request.side == 'long' else op < order.request.price)
+                self._open(order, price, candle.close_time, maker)
                 self.active_orders.pop(order.id, None)
                 p = self.positions.get(order.id)
                 if p:
@@ -315,7 +391,7 @@ class TradingEngine:
             pnl = (self.mark - p.entry) * p.quantity * (1 if p.side == "long" else -1) if self.mark is not None else D(0)
             unrealized += pnl
             collateral += max(D(0), p.margin + pnl - p.funding_paid)
-            positions.append({**asdict(p), "liquidation_price": self.liquidation_price(p), "unrealized_pnl": pnl,
+            positions.append({**asdict(p), "liquidation_price": self.liquidation_price(p), "breakeven_price": self.breakeven(p), "unrealized_pnl": pnl,
                               "close_pending": p.order_id in self.close_requests})
         pending = self.pending_orders()
         reserved = self.reserved()
