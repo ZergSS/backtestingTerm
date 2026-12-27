@@ -13,6 +13,7 @@ from app.config import Settings
 from app.models.market import Exchange, Timeframe
 from app.providers.base import ProviderError
 from app.providers.bybit import BybitProvider
+from app.providers.moex import MoexProvider
 
 
 @asynccontextmanager
@@ -66,6 +67,31 @@ async def bybit_candles(
     async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20) as client:
         try:
             return await BybitProvider(client).get_candles(market, symbol, timeframe, start, end)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except ProviderError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+
+@app.get("/api/market/moex/instruments")
+async def moex_instruments(market: str = "shares"):
+    async with httpx.AsyncClient(base_url="https://iss.moex.com", timeout=30) as client:
+        try:
+            return await MoexProvider(client).get_instruments(market)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except ProviderError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+
+@app.get("/api/market/moex/candles")
+async def moex_candles(
+    symbol: str, timeframe: Timeframe, start: datetime, end: datetime,
+    market: str = "shares",
+):
+    async with httpx.AsyncClient(base_url="https://iss.moex.com", timeout=30) as client:
+        try:
+            return await MoexProvider(client).get_candles(market, symbol, timeframe, start, end)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except ProviderError as exc:
