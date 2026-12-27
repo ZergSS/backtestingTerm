@@ -26,8 +26,8 @@ type Order={id:string;status:string;reason:string;request:{side:string;kind:stri
 type Trade={order_id:string;side:string;entry:string;exit:string;quantity:string;net_pnl:string;reason:string;closed_at:string};
 type Account={guarantee_margin?:string;margin_shortfall?:string;variation_margin?:string;equity_usd?:string|null;margin_mode:'isolated'|'cross'|'spot'|'guarantee';base_balance?:string;base_available?:string;base_reserved?:string;average_entry?:string|null;maintenance_margin:string|null;mark_price?:string|null;cash:string;equity:string;available:string;reserved:string;mark:string|null;realized_pnl:string;unrealized_pnl:string;positions:Position[];pending_orders:Order[];orders:Order[];trades:Trade[];trade_count:number};
 const fmt=(n:string|number|null|undefined,digits=4)=>n==null?'—':Number(n).toLocaleString('ru-RU',{maximumFractionDigits:digits});
-type Props={futures?:boolean;moex?:boolean;spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
-export function Trading({futures=false,moex=false,spot=false,inverse=false,symbol="",session,host,bottom,prices,playing,current,onActive}:Props){
+type Props={riskDraft?:{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string};futures?:boolean;moex?:boolean;spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
+export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=false,symbol="",session,host,bottom,prices,playing,current,onActive}:Props){
   const currency=moex?'RUB':inverse?symbol.toUpperCase().replace(/USD$/,''):'USDT';
   const priceCurrency=moex?'RUB':inverse?'USD':'USDT';
   const [portal,setPortal]=useState<HTMLDivElement|null>(null);
@@ -64,6 +64,13 @@ export function Trading({futures=false,moex=false,spot=false,inverse=false,symbo
   const [editSLMode,setEditSLMode]=useState<ProtectionMode>('price');
   const [editTPMode,setEditTPMode]=useState<ProtectionMode>('price');
   const [expanded,setExpanded]=useState(true);
+  useEffect(()=>{
+    if(!riskDraft||riskDraft.session!==session||spot||inverse||futures||moex)return;
+    setSide(riskDraft.side);setKind('market');setPrice('');
+    setMargin(String(riskDraft.margin));setLeverage(String(riskDraft.leverage));
+    setSl(String(riskDraft.stop_loss));setTp(String(riskDraft.take_profit));
+    setSlMode('price_pct');setTpMode('price_pct');setExpanded(true);
+  },[riskDraft,session,spot,inverse,futures,moex]);
   const lines=useRef<IPriceLine[]>([]);
   const pending=useRef(false);
   const generation=useRef(0);
