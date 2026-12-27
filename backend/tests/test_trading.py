@@ -4,7 +4,7 @@ from decimal import Decimal as D
 import pytest
 
 from app.models.market import Candle
-from app.trading import AccountConfig, OrderRequest, TradingEngine
+from app.trading import AccountConfig, OrderRequest, TradingEngine, RiskTier
 
 START = datetime(2024, 1, 1, tzinfo=UTC)
 
@@ -21,7 +21,7 @@ def test_market_cannot_fill_candle_already_in_progress():
     account.submit(OrderRequest(side="long", margin=D("10"), leverage=15), now)
     account.on_candle(bar(0))
     assert account.position is None
-    account.on_candle(bar(1))
+    account.on_candle(bar(1, hi=101, lo=99))
     assert account.position.quantity == D("1.5")
     assert account.cash == D("989.91750")
 
@@ -62,3 +62,63 @@ def test_reject_insufficient_balance():
     account = TradingEngine(AccountConfig(), START)
     with pytest.raises(ValueError, match="Insufficient"):
         account.submit(OrderRequest(side="long", margin=D("1000"), leverage=15), START)
+
+
+def test_risk_tier_rejects_excess_leverage():
+    tier = RiskTier(limit=D("1000"), maintenance_rate=D(".01"),
+                    max_leverage=D("10"), deduction=D("0"))
+    account = TradingEngine(AccountConfig(use_risk_tiers=True, risk_tiers=[tier]), START)
+    with pytest.raises(ValueError, match="risk tier"):
+        account.submit(OrderRequest(side="long", margin=D("10"), leverage=15), START)
+
+
+def test_tier_liquidation_with_deduction():
+    tier = RiskTier(limit=D("10000"), maintenance_rate=D(".01"),
+                    max_leverage=D("20"), deduction=D("2"))
+    account = TradingEngine(AccountConfig(use_risk_tiers=True, risk_tiers=[tier],
+                                          fee_rate=D("0")), START)
+    account.submit(OrderRequest(side="long", margin=D("100"), leverage=5), START)
+    account.on_candle(bar(0, hi=101, lo=99))
+    assert account.liquidation_price(account.position) == (D("100")-D("102")/5)/D(".99")
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_trailing_uses_previous_closed_bar(side):
+    account = TradingEngine(AccountConfig(fee_rate=D("0")), START)
+    order = account.submit(OrderRequest(side=side, margin=D("100")), START)
+    account.on_candle(bar(0, hi=101, lo=99))
+    account.set_trailing(order.id, D("5"))
+    if side == "long":
+        account.on_candle(bar(1, op=100, hi=112, lo=96, close=110))
+        assert account.position.trailing_stop == D("104.5")
+        account.on_candle(bar(2, op=110, hi=111, lo=104, close=106))
+        expected = D("104.5")
+    else:
+        account.on_candle(bar(1, op=100, hi=104, lo=88, close=90))
+        assert account.position.trailing_stop == D("94.5")
+        account.on_candle(bar(2, op=90, hi=95, lo=89, close=94))
+        expected = D("94.5")
+    assert account.position is None
+    assert account.trades[-1]["reason"] == "trailing_stop"
+    assert account.trades[-1]["exit"] == expected
+
+
+def test_breakeven_includes_fees():
+    account = TradingEngine(AccountConfig(fee_rate=D(".001")), START)
+    account.submit(OrderRequest(side="long", margin=D("100")), START)
+    account.on_candle(bar(0, hi=101, lo=99))
+    p = account.position
+    be = account.breakeven(p)
+    assert abs((be-p.entry)*p.quantity-p.entry_fee-be*p.quantity*D(".001")) < D("1e-20")
+
+
+def test_historical_mark_liquidates_without_trade_price_crossing():
+    account = TradingEngine(AccountConfig(historical_risk=True, fee_rate=D("0")), START)
+    first, second = bar(0, hi=101, lo=99), bar(1, hi=101, lo=99)
+    account.risk_marks[first.close_time] = (D(100),D(101),D(99),D(100))
+    account.risk_marks[second.close_time] = (D(100),D(101),D(80),D(90))
+    account.submit(OrderRequest(side="long", margin=D("100"), leverage=10), START)
+    account.on_candle(first)
+    assert account.position is not None
+    account.on_candle(second)
+    assert account.trades[-1]["reason"] == "liquidation"
