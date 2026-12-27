@@ -217,7 +217,7 @@ function App() {
   }
 
   return <main>
-    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">История · {zoneLabel}</span><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>{sidebarOpen ? "Скрыть настройки" : "Настройки"}</button></div></header>
+    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">История · {zoneLabel}</span><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
     <div className={"workspace" + (sidebarOpen ? "" : " collapsed")}>
     <aside id="settings-panel" className="toolbar" hidden={!sidebarOpen}>
       <h2>Параметры</h2>
