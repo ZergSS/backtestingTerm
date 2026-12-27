@@ -97,6 +97,7 @@ function App() {
   const earlier = useRef<()=>void>(()=>{});
   const replayId=useRef<string|null>(null);
   const replayPending=useRef<AbortController|null>(null);
+  const polling=useRef(false);
   const [replay,setReplay]=useState<ReplayState|null>(null);
   const [replayBusy,setReplayBusy]=useState(false);
   const [replaySpeed,setReplaySpeed]=useState(60);
@@ -322,7 +323,7 @@ function App() {
     replayPending.current?.abort();replayPending.current=null;
     const id=replayId.current;replayId.current=null;
     if(id)void fetch('/api/replay/'+id,{method:'DELETE'}).catch(()=>{});
-    setReplay(null);setReplayBusy(false);
+    polling.current=false;setReplay(null);setReplayBusy(false);
   }
   function showReplay(state:ReplayState, reset=false){
     const rows=state.bars.map(x=>x.candle);
@@ -357,14 +358,19 @@ function App() {
   }
   async function replayCommand(body?:object){
     const id=replayId.current;
-    if(!id||replayPending.current)return;
+    if(!id)return;
+    if(replayPending.current){
+      if(!body||!polling.current)return;
+      replayPending.current.abort();
+    }
+    polling.current=!body;
     const controller=new AbortController();replayPending.current=controller;
     if(body)setReplayBusy(true);
     try{
       const state=await replayRequest<ReplayState>('/api/replay/'+id+(body?'/command':''),controller.signal,body);
       if(!controller.signal.aborted&&replayId.current===id)showReplay(state,!!body&&('timeframe' in body||'position' in body));
-    }catch(error){if(!controller.signal.aborted){setStatus('Replay: '+errorText(error));closeReplay();}}
-    finally{if(replayPending.current===controller){replayPending.current=null;setReplayBusy(false);}}
+    }catch(error){if(!controller.signal.aborted){setStatus('Replay: '+errorText(error));if(!body)closeReplay();}}
+    finally{if(replayPending.current===controller){replayPending.current=null;polling.current=false;setReplayBusy(false);}}
   }
   const pollReplay=useRef(replayCommand);pollReplay.current=replayCommand;
   useEffect(()=>{
