@@ -5,8 +5,8 @@ from datetime import datetime, timedelta
 from collections.abc import Iterable
 
 from app.models.market import Candle, Exchange, Timeframe
-from app.replay.aggregator import ReplayBar, TimeframeAggregator
-from app.replay.clock import ClockSnapshot, VirtualClock
+from app.replay.aggregator import ReplayBar, TimeframeAggregator, bucket_bounds
+from app.replay.clock import ClockSnapshot, ClockState, VirtualClock
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +75,30 @@ class ReplayEngine:
 
     def step(self, delta: timedelta = timedelta(minutes=1)) -> ReplaySnapshot:
         return self._sync(self.clock.step(delta))
+
+    def step_bar(self) -> ReplaySnapshot:
+        """Advance to the next close boundary, skipping buckets without data.
+
+        A partial current bucket closes at its calendar boundary. When
+        already between trading buckets, find the next observed minute.
+        """
+        state = self.clock.snapshot()
+        if state.state == ClockState.PLAYING:
+            raise RuntimeError("Pause before stepping")
+        if state.current >= state.end:
+            return self._sync(state)
+        start, finish = bucket_bounds(state.current, self.exchange, self.timeframe)
+        index = bisect_right(self._closes, state.current)
+        # A bucket already containing known minutes still needs to close,
+        # even if no additional trades occur before its boundary.
+        previous = self._minutes[index - 1] if index else None
+        has_current = previous is not None and previous.open_time >= start
+        if not has_current and index < len(self._minutes):
+            row = self._minutes[index]
+            _, finish = bucket_bounds(row.open_time, self.exchange, self.timeframe)
+        elif not has_current:
+            finish = state.end
+        return self.seek(min(finish, state.end))
 
     def set_speed(self, speed: float) -> ReplaySnapshot:
         return self._sync(self.clock.set_speed(speed))
