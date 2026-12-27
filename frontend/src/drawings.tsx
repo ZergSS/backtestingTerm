@@ -23,6 +23,7 @@ type Props={
   mode:string;
   picking:boolean;
   count:number;
+  fibRequest:number;
   rows:RefObject<Map<number,{open:number;high:number;low:number;close:number}>>;
 };
 const distance=(p:XY,a:XY,b:XY)=>{
@@ -31,7 +32,7 @@ const distance=(p:XY,a:XY,b:XY)=>{
   return Math.hypot(p.x-a.x-t*dx,p.y-a.y-t*dy);
 };
 
-export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props){
+export function Drawings({chart,prices,instrument,mode,picking,count,rows,fibRequest}:Props){
   const canvas=useRef<HTMLCanvasElement>(null);
   const [tool,setTool]=useState<Tool>('cursor');
   const [objects,setObjects]=useState<Drawing[]>([]);
@@ -63,6 +64,7 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows}:Props
     setTool('cursor');undo.current=[];
   },[scope]);
   useEffect(()=>{if(picking){setTool('cursor');setDraft(null);setSecond(null);setPreview(null);}},[picking]);
+  useEffect(()=>{if(fibRequest&&!picking&&!locked&&count){setTool('fib');setDraft(null);setSecond(null);setPreview(null);}},[fibRequest]);
   function cancel(){setTool('cursor');setDraft(null);setSecond(null);setPreview(null);}
   function remove(){if(selected!==null&&!locked){commit(objects.filter(x=>x.id!==selected));setSelected(null);}}
   function revert(){if(locked)return;const previous=undo.current.pop();if(previous){scopes.current.set(scope,previous);setObjects(previous);setSelected(null);}}
