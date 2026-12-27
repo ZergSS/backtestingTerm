@@ -356,7 +356,8 @@ class TradingEngine:
             order.status, order.reason = "rejected", str(exc)
             return
         fee = notional * self.fee(maker)
-        if margin + fee > self.cash:
+        other_reserve = self.reserved() - r.margin*(1+r.leverage*self.reserve_rate())
+        if margin + fee > self.cash - other_reserve:
             order.status, order.reason = "rejected", "Insufficient balance"
             return
         self.cash -= margin + fee
@@ -428,10 +429,13 @@ class TradingEngine:
         if candle.close_time <= self.last_time:
             return
         previous = self.last_time
+        if self.config.historical_risk and candle.close_time not in self.risk_marks:
+            raise ValueError('Missing historical Mark Price for trading candle')
         self.last_time = candle.close_time
         op, hi, lo, close = map(lambda x: D(str(x)), (candle.open, candle.high, candle.low, candle.close))
         if min(op, hi, lo, close) <= 0:
-            return
+            self.last_time = previous
+            raise ValueError('Nonpositive trading price')
         self.mark = close
         mark_bar = None
         if self.config.historical_risk:
@@ -449,6 +453,12 @@ class TradingEngine:
             elif boundaries > 0:
                 p.funding_paid += close * p.quantity * self.config.funding_rate * boundaries * (1 if p.side == "long" else -1)
             request = self.close_requests.get(p.order_id)
+            # At the opening price, a liquidation already triggered cannot be avoided by a manual close.
+            risk_open = mark_bar[0] if mark_bar is not None else op
+            liq = self.liquidation_price(p)
+            if risk_open <= liq if p.side == 'long' else risk_open >= liq:
+                self._close(p, risk_open, candle.close_time, 'liquidation')
+                continue
             if request and candle.open_time >= request[0]:
                 self._close(p, op, candle.close_time, "manual", request[1])
             if p.order_id in self.positions:
@@ -472,7 +482,8 @@ class TradingEngine:
         unrealized = D(0)
         collateral = D(0)
         for p in self.positions.values():
-            pnl = (self.mark - p.entry) * p.quantity * (1 if p.side == "long" else -1) if self.mark is not None else D(0)
+            valuation = self.mark_price if self.config.historical_risk and self.mark_price is not None else self.mark
+            pnl = (valuation - p.entry) * p.quantity * (1 if p.side == "long" else -1) if valuation is not None else D(0)
             unrealized += pnl
             collateral += max(D(0), p.margin + pnl - p.funding_paid)
             positions.append({**asdict(p), "liquidation_price": self.liquidation_price(p), "breakeven_price": self.breakeven(p), "maintenance_rate": self.tier(p.entry*p.quantity).maintenance_rate, "unrealized_pnl": pnl,
