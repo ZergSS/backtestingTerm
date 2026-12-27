@@ -57,6 +57,7 @@ class BybitProvider:
                 item = Instrument(
                     exchange=Exchange.BYBIT, market=market, symbol=row["symbol"],
                     base_currency=row["baseCoin"], quote_currency=row["quoteCoin"],
+                    tick_size=row.get("priceFilter", {}).get("tickSize") or None,
                 )
                 instruments[item.symbol] = item
             cursor = result.get("nextPageCursor")
