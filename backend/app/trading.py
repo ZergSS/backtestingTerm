@@ -1,7 +1,7 @@
 """Single-instrument paper account. No exchange order submission."""
 from dataclasses import dataclass, asdict
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from typing import Literal
 from uuid import uuid4
 
@@ -16,6 +16,12 @@ Side = Literal["long", "short"]
 class AccountConfig(BaseModel):
     balance: Decimal = Field(default=D("1000"), gt=0, le=1000000000)
     fee_rate: Decimal = Field(default=D("0.00055"), ge=0, le=D("0.01"))
+    maintenance_rate: Decimal = Field(default=D("0.005"), ge=0, le=D("0.1"))
+    slippage_bps: Decimal = Field(default=D("0"), ge=0, le=100)
+    quantity_step: Decimal = Field(default=D("0.001"), gt=0)
+    min_quantity: Decimal = Field(default=D("0.001"), gt=0)
+    min_notional: Decimal = Field(default=D("0"), ge=0)
+    funding_rate: Decimal = Field(default=D("0"), ge=D("-0.01"), le=D("0.01"))
 
 
 class OrderRequest(BaseModel):
@@ -55,31 +61,44 @@ class Position:
     stop_loss: Decimal | None
     take_profit: Decimal | None
     order_id: str
+    funding_paid: Decimal = D(0)
 
 
 class TradingEngine:
-    """One position and one entry order at a time; isolated paper margin."""
+    """Multiple independent isolated lots and pending entry orders."""
 
     def __init__(self, config: AccountConfig, now: datetime, mark: Decimal | None = None):
         self.config = config
         self.cash = config.balance
         self.mark = mark
-        self.position: Position | None = None
+        self.positions: dict[str, Position] = {}
         self.orders: list[Order] = []
         self.trades: list[dict] = []
         self.last_time = now
-        self.close_requested_at: datetime | None = None
+        self.close_requests: dict[str, tuple[datetime, Decimal]] = {}
+
+    @property
+    def position(self):
+        return next(iter(self.positions.values()), None)
+
+    def pending_orders(self):
+        return [o for o in self.orders if o.status == 'pending']
+
+    def reserved(self):
+        return sum((o.request.margin * (1 + o.request.leverage * self.config.fee_rate) for o in self.pending_orders()), D(0))
 
     def pending(self):
         return next((o for o in self.orders if o.status == "pending"), None)
 
     def submit(self, request: OrderRequest, now: datetime):
-        if self.position or self.pending():
-            raise ValueError("Only one position or pending entry is supported")
+        if len(self.positions) + len(self.pending_orders()) >= 100:
+            raise ValueError("Maximum 100 active lots and orders")
+        if D(1) / request.leverage <= self.config.maintenance_rate + self.config.fee_rate:
+            raise ValueError("Leverage too high for configured maintenance margin")
         if len(self.orders) >= 10000:
             raise ValueError("Order history limit reached")
         required = request.margin * (1 + request.leverage * self.config.fee_rate)
-        if required > self.cash:
+        if required > self.cash - self.reserved():
             raise ValueError("Insufficient available balance")
         reference = request.price if request.kind != "market" else self.mark
         if reference is not None:
@@ -98,15 +117,33 @@ class TradingEngine:
             raise ValueError("SL/TP must be on the correct side of entry")
 
     def cancel(self, order_id):
-        order = self.pending()
-        if order is None or order.id != order_id:
+        order = next((o for o in self.pending_orders() if o.id == order_id), None)
+        if order is None:
             raise ValueError("Pending order not found")
         order.status = "cancelled"
 
-    def request_close(self, now):
-        if self.position is None:
-            raise ValueError("No open position")
-        self.close_requested_at = now
+    def request_close(self, now, position_id=None, fraction=D(1)):
+        p = self.positions.get(position_id) if position_id else self.position
+        if p is None or not D(0) < fraction <= D(1):
+            raise ValueError("Invalid position or close fraction")
+        self.close_requests[p.order_id] = (now, fraction)
+
+    def update_levels(self, position_id, sl, tp):
+        p = self.positions.get(position_id)
+        if p is None:
+            raise ValueError("Position not found")
+        self._validate_levels(p.side, p.entry, sl, tp)
+        if self.mark is not None:
+            self._validate_levels(p.side, self.mark, sl, tp)
+        p.stop_loss, p.take_profit = sl, tp
+
+    def liquidation_price(self, p):
+        direction = D(1) if p.side == "long" else D(-1)
+        rate = self.config.maintenance_rate + self.config.fee_rate
+        return max(D(0), (direction * p.entry - (p.margin - p.funding_paid) / p.quantity) / (direction - rate))
+
+    def slipped(self, price, buy):
+        return price * (1 + (1 if buy else -1) * self.config.slippage_bps / D(10000))
 
     def _fill_price(self, order, op, hi, lo):
         r = order.request
@@ -127,88 +164,120 @@ class TradingEngine:
 
     def _open(self, order, price, now):
         r = order.request
+        if r.kind != 'limit':
+            price = self.slipped(price, r.side == 'long')
         try:
             self._validate_levels(r.side, price, r.stop_loss, r.take_profit)
         except ValueError:
             order.status, order.reason = "rejected", "Gap invalidated SL/TP"
             return
-        notional = r.margin * r.leverage
+        quantity = (r.margin * r.leverage / price / self.config.quantity_step).to_integral_value(rounding=ROUND_DOWN) * self.config.quantity_step
+        notional = quantity * price
+        if quantity < self.config.min_quantity or notional < self.config.min_notional or quantity <= 0:
+            order.status, order.reason = 'rejected', 'Below configured minimum quantity/notional'
+            return
+        margin = notional / r.leverage
         fee = notional * self.config.fee_rate
-        if r.margin + fee > self.cash:
+        if margin + fee > self.cash:
             order.status, order.reason = "rejected", "Insufficient balance"
             return
-        self.cash -= r.margin + fee
-        self.position = Position(r.side, price, notional / price, r.margin, r.leverage,
+        self.cash -= margin + fee
+        self.positions[order.id] = Position(r.side, price, quantity, margin, r.leverage,
                                  fee, now, r.stop_loss, r.take_profit, order.id)
         order.status = "filled"
 
-    def _close(self, price, now, reason):
-        p = self.position
-        direction = 1 if p.side == "long" else -1
-        gross = (price - p.entry) * p.quantity * direction
-        fee = price * p.quantity * self.config.fee_rate
-        # Simplified isolated collateral model; no negative account balance.
-        returned = max(D(0), p.margin + gross - fee)
+    def _close(self, p, price, now, reason, fraction=D(1)):
+        if reason not in ("take_profit", "liquidation"):
+            price = self.slipped(price, p.side == "short")
+        qty = p.quantity if fraction == 1 else (p.quantity * fraction / self.config.quantity_step).to_integral_value(rounding=ROUND_DOWN) * self.config.quantity_step
+        if qty <= 0:
+            return
+        fraction = qty / p.quantity
+        margin, entry_fee, funding = p.margin * fraction, p.entry_fee * fraction, p.funding_paid * fraction
+        gross = (price - p.entry) * qty * (1 if p.side == "long" else -1)
+        fee = price * qty * self.config.fee_rate
+        returned = D(0) if reason == "liquidation" else max(D(0), margin + gross - fee - funding)
         self.cash += returned
-        self.trades.append({**asdict(p), "exit": price, "closed_at": now,
+        self.trades.append({**asdict(p), "quantity": qty, "margin": margin, "entry_fee": entry_fee,
+                            "funding_paid": funding, "exit": price, "closed_at": now,
                             "exit_fee": fee, "gross_pnl": gross,
-                            "net_pnl": returned - p.margin - p.entry_fee, "reason": reason})
-        self.position = None
-        self.close_requested_at = None
+                            "net_pnl": returned - margin - entry_fee, "reason": reason})
+        self.close_requests.pop(p.order_id, None)
+        if qty == p.quantity:
+            del self.positions[p.order_id]
+        else:
+            p.quantity -= qty
+            p.margin -= margin
+            p.entry_fee -= entry_fee
+            p.funding_paid -= funding
+
+    def _protect(self, p, op, hi, lo, now, same_bar=False):
+        sl, tp, liq = p.stop_loss, p.take_profit, self.liquidation_price(p)
+        long = p.side == "long"
+        adverse = lo if long else hi
+        crossed = lambda level: adverse <= level if long else adverse >= level
+        gap = lambda level: min(op, level) if long else max(op, level)
+        # Liquidation at the open wins. Otherwise the nearer adverse level wins.
+        if (op <= liq if long else op >= liq) and not same_bar:
+            self._close(p, op, now, "liquidation")
+        elif sl is not None and crossed(sl) and (sl > liq if long else sl < liq):
+            self._close(p, sl if same_bar else gap(sl), now, "stop_loss")
+        elif crossed(liq):
+            self._close(p, liq if same_bar else gap(liq), now, "liquidation")
+        elif sl is not None and crossed(sl):
+            self._close(p, sl if same_bar else gap(sl), now, "stop_loss")
+        elif not same_bar and tp is not None and (hi >= tp if long else lo <= tp):
+            self._close(p, max(op, tp) if long else min(op, tp), now, "take_profit")
 
     def on_candle(self, candle: Candle):
         if candle.close_time <= self.last_time:
             return
+        previous = self.last_time
         self.last_time = candle.close_time
         op, hi, lo, close = map(lambda x: D(str(x)), (candle.open, candle.high, candle.low, candle.close))
         if min(op, hi, lo, close) <= 0:
-            raise ValueError("Nonpositive trading price")
+            return
         self.mark = close
-        p = self.position
-        if p and self.close_requested_at is not None and candle.open_time >= self.close_requested_at:
-            self._close(op, candle.close_time, "manual")
-        p = self.position
-        if p:
-            # OHLC does not reveal intrabar ordering. Stop wins over target.
-            sl, tp = p.stop_loss, p.take_profit
-            if p.side == "long":
-                if sl is not None and lo <= sl:
-                    self._close(min(op, sl), candle.close_time, "stop_loss")
-                elif tp is not None and hi >= tp:
-                    self._close(max(op, tp), candle.close_time, "take_profit")
-            else:
-                if sl is not None and hi >= sl:
-                    self._close(max(op, sl), candle.close_time, "stop_loss")
-                elif tp is not None and lo <= tp:
-                    self._close(min(op, tp), candle.close_time, "take_profit")
-        order = self.pending()
-        if order and not self.position and candle.open_time >= order.created_at:
+        # Constant scenario funding at UTC 00/08/16; not exchange history.
+        for p in list(self.positions.values()):
+            boundaries = int(candle.close_time.timestamp()) // 28800 - int(max(previous, p.opened_at).timestamp()) // 28800
+            if boundaries > 0:
+                p.funding_paid += close * p.quantity * self.config.funding_rate * boundaries * (1 if p.side == "long" else -1)
+            request = self.close_requests.get(p.order_id)
+            if request and candle.open_time >= request[0]:
+                self._close(p, op, candle.close_time, "manual", request[1])
+            if p.order_id in self.positions:
+                self._protect(p, op, hi, lo, candle.close_time)
+        for order in self.pending_orders():
+            if candle.open_time < order.created_at:
+                continue
             price = self._fill_price(order, op, hi, lo)
             if price is not None:
                 self._open(order, price, candle.close_time)
-                # Conservative same-bar stop, never same-bar target:
-                # the favorable extreme may have preceded entry.
-                p = self.position
-                if p and p.stop_loss is not None:
-                    if p.side == "long" and lo <= p.stop_loss:
-                        self._close(p.stop_loss, candle.close_time, "stop_loss")
-                    elif p.side == "short" and hi >= p.stop_loss:
-                        self._close(p.stop_loss, candle.close_time, "stop_loss")
+                p = self.positions.get(order.id)
+                if p:
+                    self._protect(p, op, hi, lo, candle.close_time, same_bar=True)
 
     def snapshot(self):
-        p = self.position
+        positions = []
         unrealized = D(0)
-        if p and self.mark is not None:
-            unrealized = (self.mark - p.entry) * p.quantity * (1 if p.side == "long" else -1)
-        pending = self.pending()
-        reserved = pending.request.margin * (1 + pending.request.leverage * self.config.fee_rate) if pending else D(0)
+        collateral = D(0)
+        for p in self.positions.values():
+            pnl = (self.mark - p.entry) * p.quantity * (1 if p.side == "long" else -1) if self.mark is not None else D(0)
+            unrealized += pnl
+            collateral += max(D(0), p.margin + pnl - p.funding_paid)
+            positions.append({**asdict(p), "liquidation_price": self.liquidation_price(p), "unrealized_pnl": pnl,
+                              "close_pending": p.order_id in self.close_requests})
+        pending = self.pending_orders()
+        reserved = self.reserved()
         return {"initial_balance": self.config.balance, "cash": self.cash,
                 "available": self.cash - reserved, "reserved": reserved,
-                "equity": self.cash + (p.margin + unrealized if p else D(0)),
+                "equity": self.cash + collateral, "config": self.config.model_dump(),
                 "unrealized_pnl": unrealized, "mark": self.mark,
-                "position": asdict(p) if p else None,
-                "pending": asdict(pending) if pending else None,
+                "position": positions[0] if positions else None, "positions": positions,
+                "pending": asdict(pending[0]) if pending else None,
+                "pending_orders": [asdict(o) for o in pending],
                 "orders": [asdict(o) for o in self.orders[-100:]],
                 "trades": self.trades[-100:], "trade_count": len(self.trades),
                 "realized_pnl": sum((t["net_pnl"] for t in self.trades), D(0)),
-                "close_pending": self.close_requested_at is not None}
+                "close_pending": bool(self.close_requests)}
