@@ -180,7 +180,9 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
     const pnl=futures?change*Number(p.quantity)*Number(spec?.tick_value)/Number(spec?.price_step):inverse?Number(p.quantity)*(1/Number(p.entry)-1/value)*(p.side==='long'?1:-1):change*Number(p.quantity);
     return h.label+' '+fmt(value,10)+' | '+fmt(change/Number(p.entry)*100,2)+'% | '+fmt(pnl/Number(p.margin)*100,2)+'% M | '+fmt(pnl,inverse?10:4)+' '+currency;
   }
-  const chartControls=account&&host.current?createPortal(<div className="paper-chart-controls" onPointerDown={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}>
+  const [chartLayer,setChartLayer]=useState<HTMLElement|null>(null);
+  useEffect(()=>{setChartLayer(host.current?.parentElement??null);},[host]);
+  const chartControls=account&&chartLayer?createPortal(<div className="paper-chart-controls" onPointerDown={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}>
     {handles.map(h=>{
       const key=handleKey(h),y=coords[key];if(y===undefined)return null;
       return <div key={key} className="paper-chart-tag" style={{top:y,borderColor:h.color,color:h.color}}>
@@ -197,7 +199,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
       {(['long','short'] as const).map(s=><button key={s} onClick={()=>{setSide(s);setKind((s==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'limit':'stop');setPrice(tickPrice(menu.price,spec?.price_step));setExpanded(true);setMenu(null);}}>Подготовить {spot?(s==="long"?"BUY":"SELL"):s.toUpperCase()}</button>)}
       {account.positions.map(p=><button key={p.order_id} className="secondary" onClick={()=>{const k=(p.side==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'sl':'tp';void changeProtection(p,k,tickPrice(menu.price,spec?.price_step));setMenu(null);}}>{p.side.toUpperCase()} {p.order_id.slice(0,4)} · {(p.side==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'SL':'TP'}</button>)}
     </div>}
-  </div>,host.current):null;
+  </div>,chartLayer):null;
   const notional=futures?Number(margin)*Number(spec?.contract_margin??0):inverse?Number(margin)*Number(leverage)*Number(kind==='market'?account?.mark:price):spot?(side==='short'?Number(margin)*Number(kind==='market'?account?.mark:price):Number(margin)):Number(margin)*Number(leverage);
   const reference=Number(kind==='market'?account?.mark:price);
   const rawQty=reference>0?(inverse?notional:notional/reference):0;
