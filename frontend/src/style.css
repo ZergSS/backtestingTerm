@@ -180,3 +180,13 @@ footer { flex: none; font-size: 10px; }
 .stats-table .stats-group-start th,.stats-table .stats-group-start td { border-top:2px solid #475569; }
 .stats-table small { color:#9aa9bd; }
 .stats-note { margin:0; line-height:1.5; }
+
+/* Trade controls must sit above canvas drawings and chart internals. */
+.drawing-workspace > .chart { z-index:auto; }
+.paper-chart-controls { z-index:20; overflow:hidden; }
+.paper-chart-tag { overflow:visible; z-index:1; right:75px; }
+.paper-chart-tag:hover,.paper-chart-tag:focus-within { z-index:3; }
+.paper-chart-tag button:not(.paper-tag-grip) { flex-shrink:0; min-width:24px; cursor:pointer; }
+.paper-level-drag { position:absolute; right:100%; width:calc(100vw); top:50%; height:12px; transform:translateY(-50%); cursor:ns-resize; touch-action:none; pointer-events:auto; background:transparent; }
+.paper-level-drag:hover { background:#90caf91a; }
+.paper-action-error { color:#ef5350; flex-basis:100%; }
