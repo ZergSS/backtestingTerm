@@ -173,7 +173,7 @@ export function Trading({futures=false,moex=false,spot=false,inverse=false,symbo
           onPointerMove={e=>{const d=dragRef.current,rect=host.current?.getBoundingClientRect();if(!d||d.pointer!==e.pointerId||!rect)return;const value=prices.current?.coordinateToPrice(e.clientY-rect.top);if(value!=null&&value>0&&Number.isFinite(value)){d.price=value;setDragged({key,price:value});}}}
           onPointerUp={()=>finishHandle(h)} onPointerCancel={()=>finishHandle(h,true)} onLostPointerCapture={()=>finishHandle(h,true)}>{handleText(h)}</button>
         {h.kind==='entry'&&h.position&&<><button disabled={playing||busy} title="Расчётный безубыток с комиссиями, funding и проскальзыванием" onClick={()=>void action('/positions/'+h.id+'/breakeven','POST')}>BE</button><button disabled={busy||h.position.close_pending} title="Закрыть позицию" onClick={()=>{if(window.confirm('Закрыть позицию на следующей базовой свече?'))void action('/close','POST',{position_id:h.id,fraction:1});}}>×</button></>}
-        {h.kind!=='entry'&&<button disabled={busy||playing} title="Удалить" onClick={()=>{if(h.kind==='order')void action('/orders/'+h.id,'DELETE');else if(h.position)void changeProtection(h.position,h.kind,null);}}>×</button>}
+        {h.kind!=='entry'&&<button disabled={busy||playing} title="Удалить" onClick={()=>{if(h.kind==='order')void action('/orders/'+h.id,'DELETE');else if(h.position&&(h.kind==='sl'||h.kind==='tp'))void changeProtection(h.position,h.kind,null);}}>×</button>}
       </div>;
     })}
     {menu&&<div className="paper-context" style={{left:menu.x,top:menu.y}}><strong>{fmt(menu.price,10)} {priceCurrency}</strong><button className="secondary" onClick={()=>setMenu(null)}>Закрыть меню</button>
