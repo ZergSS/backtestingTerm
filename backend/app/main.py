@@ -1,5 +1,9 @@
 from contextlib import asynccontextmanager
 from datetime import datetime
+import os
+import ssl
+
+import certifi
 
 import httpx
 
@@ -73,9 +77,23 @@ async def bybit_candles(
             raise HTTPException(502, str(exc)) from exc
 
 
+def moex_client() -> httpx.AsyncClient:
+    bundle = os.getenv("MOEX_CA_BUNDLE")
+    try:
+        context = ssl.create_default_context(cafile=certifi.where())
+        if bundle:
+            context.load_verify_locations(cafile=bundle)
+    except (OSError, ssl.SSLError) as exc:
+        raise HTTPException(503, "MOEX CA bundle is missing or invalid") from exc
+    return httpx.AsyncClient(
+        base_url="https://iss.moex.com", timeout=30, verify=context,
+        follow_redirects=False,
+    )
+
+
 @app.get("/api/market/moex/instruments")
 async def moex_instruments(market: str = "shares"):
-    async with httpx.AsyncClient(base_url="https://iss.moex.com", timeout=30, follow_redirects=True) as client:
+    async with moex_client() as client:
         try:
             return await MoexProvider(client).get_instruments(market)
         except ValueError as exc:
@@ -89,7 +107,7 @@ async def moex_candles(
     symbol: str, timeframe: Timeframe, start: datetime, end: datetime,
     market: str = "shares",
 ):
-    async with httpx.AsyncClient(base_url="https://iss.moex.com", timeout=30, follow_redirects=True) as client:
+    async with moex_client() as client:
         try:
             return await MoexProvider(client).get_candles(market, symbol, timeframe, start, end)
         except ValueError as exc:
