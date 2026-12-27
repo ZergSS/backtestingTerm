@@ -6,6 +6,7 @@ from collections.abc import Iterable
 
 from app.models.market import Candle, Exchange, Timeframe
 from app.trading import TradingEngine, AccountConfig
+from app.spot import SpotEngine
 from decimal import Decimal
 from app.replay.aggregator import ReplayBar, TimeframeAggregator, bucket_bounds
 from app.replay.clock import ClockSnapshot, ClockState, VirtualClock
@@ -139,7 +140,8 @@ class ReplayEngine:
         state = self.snapshot()
         self.trade_cursor = bisect_right(self._closes, state.clock.current)
         mark = Decimal(str(self._minutes[self.trade_cursor - 1].close)) if self.trade_cursor else None
-        self.trading = TradingEngine(config, state.clock.current, mark)
+        model = SpotEngine if getattr(getattr(self,'stream_spec',None),'market',None)=='spot' else TradingEngine
+        self.trading = model(config, state.clock.current, mark)
         return self.trading.snapshot()
 
     def step(self, delta: timedelta = timedelta(minutes=1)) -> ReplaySnapshot:
