@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   createChart, ColorType, CandlestickSeries, HistogramSeries, CrosshairMode,
@@ -157,6 +157,14 @@ function App() {
   const [indicatorVersion,bumpIndicatorVersion]=useState(0);
   const [fibRequest,setFibRequest]=useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(saved.sidebarOpen !== false);
+  const [sidebarWidth,setSidebarWidth]=useState(()=>Number.isFinite(Number(saved.sidebarWidth))&&Number(saved.sidebarWidth)>=230?Math.min(900,Number(saved.sidebarWidth)):230);
+  const workspaceRef=useRef<HTMLDivElement>(null);
+  const resizeDrag=useRef<{pointer:number;startX:number;startWidth:number}|null>(null);
+  const [resizing,setResizing]=useState(false);
+  function clampSidebar(value:number){
+    const available=workspaceRef.current?.clientWidth??window.innerWidth;
+    return Math.round(Math.max(230,Math.min(900,available-368,value)));
+  }
   const [showVolume, setShowVolume] = useState(saved.showVolume !== false);
   const [showGrid, setShowGrid] = useState(saved.showGrid !== false);
   const [logScale, setLogScale] = useState(saved.logScale === true);
@@ -173,9 +181,9 @@ function App() {
   useEffect(()=>{
     try {
       const from = parseDate(start,zone,exchange), to = parseDate(end,zone,exchange);
-      localStorage.setItem(storageKey,JSON.stringify({exchange,market,symbol,timeframe,zone,sidebarOpen,showVolume,showGrid,logScale,startUtc:Number.isFinite(+from)?from.toISOString():null,endUtc:Number.isFinite(+to)?to.toISOString():null}));
+      localStorage.setItem(storageKey,JSON.stringify({exchange,market,symbol,timeframe,zone,sidebarOpen,sidebarWidth,showVolume,showGrid,logScale,startUtc:Number.isFinite(+from)?from.toISOString():null,endUtc:Number.isFinite(+to)?to.toISOString():null}));
     } catch { /* storage may be disabled */ }
-  },[exchange,market,symbol,timeframe,zone,sidebarOpen,showVolume,showGrid,logScale,start,end]);
+  },[exchange,market,symbol,timeframe,zone,sidebarOpen,sidebarWidth,showVolume,showGrid,logScale,start,end]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -479,7 +487,15 @@ function App() {
 
   return <main>
     <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
-    <div className={"workspace" + (sidebarOpen ? "" : " collapsed")}>
+    <div ref={workspaceRef} className={"workspace" + (sidebarOpen ? "" : " collapsed")+(resizing?" resizing":"")} style={{'--sidebar-width':sidebarWidth+'px'} as CSSProperties}>
+    {sidebarOpen&&<div className="workspace-splitter" role="separator" aria-label="Ширина правой панели" aria-controls="settings-panel" aria-orientation="vertical" aria-valuemin={230} aria-valuemax={900} aria-valuenow={sidebarWidth} tabIndex={0} title="Перетащите для изменения ширины; двойной клик — сброс"
+      onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);resizeDrag.current={pointer:e.pointerId,startX:e.clientX,startWidth:document.getElementById('settings-panel')?.getBoundingClientRect().width??sidebarWidth};setResizing(true);}}
+      onPointerMove={e=>{const drag=resizeDrag.current;if(drag&&drag.pointer===e.pointerId)setSidebarWidth(clampSidebar(drag.startWidth+drag.startX-e.clientX));}}
+      onPointerUp={()=>{resizeDrag.current=null;setResizing(false);}}
+      onPointerCancel={()=>{resizeDrag.current=null;setResizing(false);}}
+      onLostPointerCapture={()=>{resizeDrag.current=null;setResizing(false);}}
+      onDoubleClick={()=>setSidebarWidth(230)}
+      onKeyDown={e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='Home'){e.preventDefault();setSidebarWidth(e.key==='Home'?230:clampSidebar(sidebarWidth+(e.key==='ArrowLeft'?20:-20)));}}}/>}
     <aside id="settings-panel" className="toolbar" hidden={!sidebarOpen}>
       <h2>Параметры</h2>
       <label>Биржа<select value={exchange} onChange={e=>{clearChart();const x=e.target.value;changeZone(zone,x);setExchange(x);if(timeframe==='30s')setTimeframe('1m');setMarket(markets[x][0].value);setSymbol(x==='bybit'?'BTCUSDT':'SBER');}}>
