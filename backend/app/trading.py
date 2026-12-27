@@ -117,6 +117,8 @@ class Position:
     trailing_pct: Decimal | None = None
     trailing_anchor: Decimal | None = None
     trailing_stop: Decimal | None = None
+    mae_per_unit: Decimal = D(0)
+    mfe_per_unit: Decimal = D(0)
 
 
 class TradingEngine:
@@ -446,8 +448,9 @@ class TradingEngine:
         if self.config.margin_mode == 'isolated':
             returned = D(0) if reason == "liquidation" else max(D(0), returned)
         self.cash += returned
+        self.update_excursion(p, price)
         self.trades.append({**asdict(p), "quantity": qty, "margin": margin, "entry_fee": entry_fee,
-                            "funding_paid": funding, "exit": price, "closed_at": now,
+                            "funding_paid": funding, "mae": p.mae_per_unit*qty, "mfe": p.mfe_per_unit*qty, "exit": price, "closed_at": now,
                             "exit_fee": fee, "gross_pnl": gross,
                             "net_pnl": returned - margin - entry_fee, "reason": reason})
         self.close_requests.pop(p.order_id, None)
@@ -500,6 +503,15 @@ class TradingEngine:
         elif not same_bar and tp is not None and (hi >= tp if long else lo <= tp):
             self._close(p, max(op, tp) if long else min(op, tp), now, "take_profit")
 
+    def excursion_pnl_per_unit(self, p, price):
+        return (price-p.entry)*(1 if p.side=="long" else -1)
+
+    def update_excursion(self, p, *prices):
+        for price in prices:
+            pnl=self.excursion_pnl_per_unit(p,price)
+            p.mae_per_unit=max(p.mae_per_unit,-pnl)
+            p.mfe_per_unit=max(p.mfe_per_unit,pnl)
+
     def on_candle(self, candle: Candle):
         if candle.close_time <= self.last_time:
             return
@@ -528,6 +540,8 @@ class TradingEngine:
                         p.funding_paid += funding_mark*p.quantity*rate*(1 if p.side=="long" else -1)
             elif boundaries > 0:
                 p.funding_paid += close * p.quantity * self.config.funding_rate * boundaries * (1 if p.side == "long" else -1)
+        for p in self.positions.values():
+            self.update_excursion(p, op)
         if self.cross_liquidate(risk_op,risk_hi,risk_lo,candle.close_time):
             return
         for p in list(self.positions.values()):
@@ -543,12 +557,15 @@ class TradingEngine:
             if p.order_id in self.positions:
                 self._protect(p, op, hi, lo, candle.close_time, mark_bar=mark_bar)
                 if p.order_id in self.positions:
+                    self.update_excursion(p, hi, lo)
                     self.advance_trailing(p, close)
         if self.config.margin_mode == 'cross':
             self.settle_deficit()
             if self.cross_liquidate(risk_op,risk_hi,risk_lo,candle.close_time):
                 return
         for order in self.pending_orders():
+            if order.id not in self.active_orders:
+                continue
             if candle.open_time < order.created_at:
                 continue
             price = self._fill_price(order, op, hi, lo)
