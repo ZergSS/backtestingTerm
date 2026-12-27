@@ -55,3 +55,8 @@ footer { flex: none; font-size: 10px; }
 .replay-dialog-actions { justify-content:flex-end; }
 .replay-dialog input,.replay-dialog select { width:100%; }
 .replay-dialog [role=alert] { color:#ef5350; }
+
+.pick-banner { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:5px 9px; color:#90d5d0; background:#1c3143; flex:none; }
+.chart.picking, .chart.picking canvas { cursor:crosshair !important; }
+.replay-follow { display:flex; flex-direction:row; align-items:center; gap:5px; }
+.replay-follow input { min-height:0; accent-color:#26a69a; }
