@@ -86,3 +86,16 @@ footer { flex: none; font-size: 10px; }
 .indicator-style-row input[type=checkbox] { width:auto; min-height:0; accent-color:#26a69a; }
 .indicator-style-row input[type=color] { width:42px; padding:2px; }
 .indicator-style-row select { width:55px; }
+
+.paper-panel { border-top:1px solid #293548; padding-top:9px; display:flex; flex-direction:column; gap:8px; min-width:0; }
+.paper-heading,.paper-side,.paper-tabs { display:flex; align-items:center; gap:4px; }
+.paper-heading h2 { flex:1; }
+.paper-heading button { width:28px; }
+.paper-form { display:flex; flex-direction:column; gap:6px; }
+.paper-summary { display:grid; grid-template-columns:1fr auto; gap:4px; margin:0; font-size:11px; }
+.paper-summary dt { color:#9aa9bd; } .paper-summary dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+.paper-long { background:#176b67; } .paper-short { background:#963e42; border-color:#ef5350; }
+.paper-item { display:flex; flex-direction:column; gap:4px; border:1px solid #293548; padding:6px; border-radius:4px; font-size:11px; overflow-wrap:anywhere; }
+.paper-item span,.paper-panel small { color:#aab8ca; }
+.paper-panel small[role=alert] { color:#ef5350; }
+.paper-tabs button { font-size:10px; padding:4px 2px; }
