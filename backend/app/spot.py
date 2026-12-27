@@ -1,8 +1,8 @@
 """Spot inventory lots; fees are modeled in quote currency."""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from decimal import Decimal as D, ROUND_DOWN
 
-from app.trading import TradingEngine, Order, OrderRequest, Position, resolve_protection
+from app.trading import TradingEngine, Order, OrderRequest
 
 
 class SpotEngine(TradingEngine):
@@ -10,7 +10,7 @@ class SpotEngine(TradingEngine):
 
     def __init__(self, config, now, mark=None):
         super().__init__(config, now, mark)
-        if config.historical_risk or config.use_risk_tiers or config.margin_mode != "isolated":
+        if config.historical_risk or config.use_risk_tiers or config.margin_mode != "isolated" or config.funding_rate:
             raise ValueError("Spot does not support derivatives risk settings")
         self.sell_allocations = {}
 
@@ -73,6 +73,7 @@ class SpotEngine(TradingEngine):
             if order.request.kind == "market":
                 raise ValueError("Pending limit/stop order required")
             self.check_price(price)
+            self.check_price(price)
             self.check_quantity(order.request.margin,price,order.request.kind)
             order.request = OrderRequest.model_validate({**order.request.model_dump(),"price":price})
             order.created_at = now
@@ -134,6 +135,16 @@ class SpotEngine(TradingEngine):
         maker = reason=="take_profit"
         self._sell(p,price if maker else self.slipped(price,False),now,reason,qty,maker)
 
+    def _protect(self,p,op,hi,lo,now,same_bar=False,mark_bar=None):
+        sl = p.stop_loss
+        reason = 'stop_loss'
+        if p.trailing_stop is not None and (sl is None or p.trailing_stop > sl):
+            sl,reason = p.trailing_stop,'trailing_stop'
+        if sl is not None and lo <= sl:
+            self._close(p,sl if same_bar else min(op,sl),now,reason)
+        elif not same_bar and p.take_profit is not None and hi >= p.take_profit:
+            self._close(p,max(op,p.take_profit),now,'take_profit')
+
     def liquidation_price(self,p):
         return D(0)
 
@@ -146,8 +157,9 @@ class SpotEngine(TradingEngine):
         units=self.units()
         for p in state["positions"]:
             p["liquidation_price"]=None
+            p["maintenance_rate"]=None
         state.update(margin_mode="spot",base_balance=units,
-                     base_available=units-self.reserved_units(),base_reserved=self.reserved_units(),
+                     base_available=units-self.reserved_units()-sum((p.quantity for p in self.positions.values() if p.order_id in self.close_requests),D(0)),base_reserved=self.reserved_units(),
                      average_entry=sum((p.margin for p in self.positions.values()),D(0))/units if units else None,
                      equity=self.cash+units*(self.mark or D(0)))
         return state
