@@ -6,7 +6,7 @@ import {
 } from 'lightweight-charts';
 import './style.css';
 
-type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number};
+type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number};
 async function replayRequest<T>(url:string, signal:AbortSignal, body?:object):Promise<T>{
   const response=await fetch(url,{signal,method:body?'POST':'GET',headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined});
   if(!response.ok){const error=await response.json().catch(()=>null);throw new Error(typeof error?.detail==='string'?error.detail:'HTTP '+response.status);}
@@ -99,6 +99,7 @@ function App() {
   const replayPending=useRef<AbortController|null>(null);
   const polling=useRef(false);
   const replayBase30s=useRef(false);
+  const replayCursor=useRef<{revision:number;last:string}|null>(null);
   const [replay,setReplay]=useState<ReplayState|null>(null);
   const [replayBusy,setReplayBusy]=useState(false);
   const [replaySpeed,setReplaySpeed]=useState(60);
@@ -352,19 +353,47 @@ function App() {
     replayPending.current?.abort();replayPending.current=null;
     const id=replayId.current;replayId.current=null;
     if(id)void fetch('/api/replay/'+id,{method:'DELETE'}).catch(()=>{});
+    replayCursor.current=null;
     polling.current=false;setReplay(null);setReplayBusy(false);
   }
-  function showReplay(state:ReplayState, reset=false){
+  function showReplay(state:ReplayState, reset=false, delta=false){
     const rows=state.bars.map(x=>x.candle);
     const oldSize=rowsByTime.current.size;
+    const candlePoint=(row:Candle)=>({time:Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,open:row.open,high:row.high,low:row.low,close:row.close});
+    const volumePoint=(row:Candle)=>({time:Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,value:row.volume,color:row.close>=row.open?'#26a69a88':'#ef535088'});
     const format=priceFormat(rows,replayTick.current);
-    precision.current=format.precision;
-    prices.current?.applyOptions({priceFormat:format});
-    rowsByTime.current=new Map(rows.map(row=>[Math.floor(Date.parse(row.open_time)/1000),row]));
-    prices.current?.setData(rows.map(row=>({time:Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,open:row.open,high:row.high,low:row.low,close:row.close})));
-    volumes.current?.setData(rows.map(row=>({time:Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,value:row.volume,color:row.close>=row.open?'#26a69a88':'#ef535088'})));
-    latest.current=rows[rows.length-1]??null;
-    setHover(latest.current);setCount(rows.length);setReplay(state);
+    const precisionChanged=format.precision>precision.current;
+    if(!delta||precisionChanged){
+      precision.current=format.precision;
+      prices.current?.applyOptions({priceFormat:format});
+    }
+    if(!delta){
+      rowsByTime.current=new Map(rows.map(row=>[Math.floor(Date.parse(row.open_time)/1000),row]));
+    }else{
+      for(const row of rows)rowsByTime.current.set(Math.floor(Date.parse(row.open_time)/1000),row);
+    }
+    // Trim in batches to avoid a full chart rebuild on each newly appended bar.
+    const trim=rowsByTime.current.size>5500;
+    if(trim){
+      rowsByTime.current=new Map([...rowsByTime.current.entries()].slice(-5000));
+    }
+    if(!delta||trim){
+      const visible=[...rowsByTime.current.values()];
+      prices.current?.setData(visible.map(candlePoint));
+      volumes.current?.setData(visible.map(volumePoint));
+    }else{
+      for(const row of rows){
+        prices.current?.update(candlePoint(row));
+        volumes.current?.update(volumePoint(row));
+      }
+    }
+    if(rows.length){
+      latest.current=rows[rows.length-1];
+      replayCursor.current={revision:state.revision,last:latest.current.open_time};
+    }else if(!delta){
+      latest.current=null;replayCursor.current=null;
+    }
+    setHover(latest.current);setCount(rowsByTime.current.size);setReplay({...state,bars:[]});
     setReplaySpeed(state.clock.speed);setSkipGaps(state.skip_gaps);setTimeframe(state.timeframe);
     if(reset || (!oldSize && rows.length)){
       chart.current?.priceScale('right').applyOptions({autoScale:true});
@@ -411,8 +440,16 @@ function App() {
     const controller=new AbortController();replayPending.current=controller;
     if(body)setReplayBusy(true);
     try{
-      const state=await replayRequest<ReplayState>('/api/replay/'+id+(body?'/command':''),controller.signal,body);
-      if(!controller.signal.aborted&&replayId.current===id)showReplay(state,!!body&&('timeframe' in body||'position' in body));
+      const url='/api/replay/'+id;
+      if(body){
+        const state=await replayRequest<ReplayState>(url+'/command',controller.signal,body);
+        if(!controller.signal.aborted&&replayId.current===id)showReplay(state,'timeframe' in body||'position' in body);
+      }else{
+        const cursor=replayCursor.current;
+        const query=cursor?'?'+new URLSearchParams({revision:String(cursor.revision),last_open:cursor.last}):'';
+        const result=await replayRequest<{state:ReplayState;reset:boolean}>(url+query,controller.signal);
+        if(!controller.signal.aborted&&replayId.current===id)showReplay(result.state,false,!result.reset);
+      }
     }catch(error){if(!controller.signal.aborted){setStatus('Replay: '+errorText(error));if(!body){setReplay(prev=>prev?{...prev,clock:{...prev.clock,state:'paused'}}:prev);}}}
     finally{if(replayPending.current===controller){replayPending.current=null;polling.current=false;setReplayBusy(false);}}
   }
