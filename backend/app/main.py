@@ -218,6 +218,7 @@ async def create_replay(request: Request, body: CreateReplay):
         engine = ReplayEngine(VirtualClock(body.start, body.end, body.speed),
                               body.exchange, body.timeframe, prior + minutes, base_seconds=seconds)
         engine.initialize_buffer(first_end)
+        engine.set_skip_gaps(body.skip_gaps)
         engine.stream_spec = body
         engine.stream_lock = asyncio.Lock()
         state = engine.snapshot()
