@@ -18,7 +18,7 @@ type Specification={price_step:number;quantity_step:number;min_quantity:number;m
 type Position={breakeven_price:string;order_id:string;side:string;entry:string;quantity:string;margin:string;leverage:number;stop_loss:string|null;take_profit:string|null;liquidation_price:string;unrealized_pnl:string;close_pending:boolean};
 type Order={id:string;status:string;reason:string;request:{side:string;kind:string;margin:string;leverage:number;price:string|null}};
 type Trade={order_id:string;side:string;entry:string;exit:string;quantity:string;net_pnl:string;reason:string;closed_at:string};
-type Account={cash:string;equity:string;available:string;reserved:string;mark:string|null;realized_pnl:string;unrealized_pnl:string;positions:Position[];pending_orders:Order[];orders:Order[];trades:Trade[];trade_count:number};
+type Account={mark_price?:string|null;cash:string;equity:string;available:string;reserved:string;mark:string|null;realized_pnl:string;unrealized_pnl:string;positions:Position[];pending_orders:Order[];orders:Order[];trades:Trade[];trade_count:number};
 const fmt=(n:string|number|null|undefined,digits=4)=>n==null?'—':Number(n).toLocaleString('ru-RU',{maximumFractionDigits:digits});
 type Props={session:string;host:RefObject<HTMLDivElement|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
 export function Trading({session,host,bottom,prices,playing,current,onActive}:Props){
@@ -34,6 +34,7 @@ export function Trading({session,host,bottom,prices,playing,current,onActive}:Pr
   const [maintenance,setMaintenance]=useState('0.5');
   const [slippage,setSlippage]=useState('0');
   const [funding,setFunding]=useState('0');
+  const [historicalRisk,setHistoricalRisk]=useState(false);
   const [side,setSide]=useState('long');
   const [kind,setKind]=useState('market');
   const [margin,setMargin]=useState('10');
@@ -178,19 +179,20 @@ export function Trading({session,host,bottom,prices,playing,current,onActive}:Pr
   return <><section className="paper-panel">
     <div className="paper-heading"><h2>Торговый симулятор</h2><button className="secondary" onClick={()=>setExpanded(!expanded)}>{expanded?'−':'+'}</button></div>
     {expanded&&<>
-      {!account?<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/account','POST',{balance,taker_fee:String(Number(fee)/100),maker_fee:String(Number(makerFee)/100),fee_rate:String(Number(fee)/100),maintenance_rate:String(Number(maintenance)/100),slippage_bps:slippage,funding_rate:String(Number(funding)/100)});}}>
+      {!account?<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/account','POST',{balance,taker_fee:String(Number(fee)/100),maker_fee:String(Number(makerFee)/100),fee_rate:String(Number(fee)/100),maintenance_rate:String(Number(maintenance)/100),slippage_bps:slippage,historical_risk:historicalRisk,funding_rate:String(Number(funding)/100)});}}>
         <label>Депозит USDT<input required type="number" min="0.01" step="any" value={balance} onChange={e=>setBalance(e.target.value)}/></label>
         <label>Taker, %<input required type="number" min="0" max="1" step="any" value={fee} onChange={e=>setFee(e.target.value)}/></label>
         <label>Maker, %<input required type="number" min="0" max="1" step="any" value={makerFee} onChange={e=>setMakerFee(e.target.value)}/></label>
         <label>Поддерживающая маржа, %<input required type="number" min="0" max="10" step="any" value={maintenance} onChange={e=>setMaintenance(e.target.value)}/></label>
         <label>Проскальзывание, bps<input required type="number" min="0" max="100" step="any" value={slippage} onChange={e=>setSlippage(e.target.value)}/></label>
-        <label>Funding за 8 часов, % (сценарий)<input required type="number" min="-1" max="1" step="any" value={funding} onChange={e=>setFunding(e.target.value)}/></label>
+        <label>Источник Funding и ликвидации<select value={historicalRisk?'history':'scenario'} onChange={e=>setHistoricalRisk(e.target.value==='history')}><option value="scenario">Сценарный</option><option value="history">Исторический (база 1m)</option></select></label>
+        {historicalRisk?<small>Mark Price 1m и исторические ставки Bybit. Для базы 30s недоступно.</small>:<label>Funding за 8 часов, % (сценарий)<input required type="number" min="-1" max="1" step="any" value={funding} onChange={e=>setFunding(e.target.value)}/></label>}
         {spec?<small>Текущая спецификация Bybit: шаг цены {spec.price_step}, шаг количества {spec.quantity_step}, минимум {spec.min_quantity}, номинал от {spec.min_notional} USDT, плечо до {spec.max_leverage}×.</small>:<small>{specError||'Получение спецификации…'}</small>}
         {specError&&<button type="button" className="secondary" onClick={()=>setSpecRetry(v=>v+1)}>Повторить запрос</button>}
         <button disabled={busy||!spec}>Создать виртуальный счёт</button>
         <small>Параметры модели, не исторические тарифы биржи.</small>
       </form>:<>
-        <dl className="paper-summary"><dt>Капитал</dt><dd>{fmt(account.equity)} USDT</dd><dt>Доступно</dt><dd>{fmt(account.available)}</dd><dt>Резерв заявок</dt><dd>{fmt(account.reserved)}</dd><dt>Реализ. PnL</dt><dd>{fmt(account.realized_pnl)}</dd><dt>Нереализ. PnL</dt><dd>{fmt(account.unrealized_pnl)}</dd><dt>Последняя цена</dt><dd>{fmt(account.mark,10)}</dd></dl>
+        <dl className="paper-summary"><dt>Капитал</dt><dd>{fmt(account.equity)} USDT</dd><dt>Доступно</dt><dd>{fmt(account.available)}</dd><dt>Резерв заявок</dt><dd>{fmt(account.reserved)}</dd><dt>Реализ. PnL</dt><dd>{fmt(account.realized_pnl)}</dd><dt>Нереализ. PnL</dt><dd>{fmt(account.unrealized_pnl)}</dd><dt>Последняя цена</dt><dd>{fmt(account.mark,10)}</dd>{account.mark_price!=null&&<><dt>Mark Price</dt><dd>{fmt(account.mark_price,10)}</dd></>}</dl>
         <form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/orders','POST',{side,kind,margin,leverage:Number(leverage),price:kind==='market'?null:price,stop_loss:sl||null,take_profit:tp||null,sl_mode:slMode,tp_mode:tpMode});}}>
           <div className="paper-side"><button type="button" className={side==='long'?'paper-long':'secondary'} onClick={()=>setSide('long')}>LONG</button><button type="button" className={side==='short'?'paper-short':'secondary'} onClick={()=>setSide('short')}>SHORT</button></div>
           <label>Тип ордера<select value={kind} onChange={e=>setKind(e.target.value)}><option value="market">Market</option><option value="limit">Limit</option><option value="stop">Stop</option></select></label>
