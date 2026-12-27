@@ -5,6 +5,8 @@ from datetime import datetime, timedelta
 from collections.abc import Iterable
 
 from app.models.market import Candle, Exchange, Timeframe
+from app.trading import TradingEngine, AccountConfig
+from decimal import Decimal
 from app.replay.aggregator import ReplayBar, TimeframeAggregator, bucket_bounds
 from app.replay.clock import ClockSnapshot, ClockState, VirtualClock
 
@@ -31,6 +33,8 @@ class ReplayEngine:
 
     def __init__(self, clock: VirtualClock, exchange: Exchange,
                  timeframe: Timeframe, minutes: Iterable[Candle], base_seconds: int = 60):
+        self.trading: TradingEngine | None = None
+        self.trade_cursor = 0
         self.base_seconds = base_seconds
         self.revision = 0
         self.snapshot_limit: int | None = None
@@ -82,6 +86,10 @@ class ReplayEngine:
 
     def _sync(self, clock: ClockSnapshot) -> ReplaySnapshot:
         target = bisect_right(self._closes, clock.current)
+        if self.trading is not None:
+            while self.trade_cursor < target:
+                self.trading.on_candle(self._minutes[self.trade_cursor])
+                self.trade_cursor += 1
         if target < self._cursor:
             self._reset()
         while self._cursor < target:
@@ -117,11 +125,22 @@ class ReplayEngine:
         return self._sync(self.clock.pause())
 
     def stop(self) -> ReplaySnapshot:
+        if self.trading is not None:
+            raise ValueError("Reset trading account before restarting replay")
         self.skipped_seconds = 0.0
         return self._sync(self.clock.stop())
 
     def seek(self, position: datetime) -> ReplaySnapshot:
+        if self.trading is not None and position < self.clock.snapshot().current:
+            raise ValueError("Backward seek disabled while trading account is active")
         return self._sync(self.clock.seek(position))
+
+    def initialize_trading(self, config: AccountConfig):
+        state = self.snapshot()
+        self.trade_cursor = bisect_right(self._closes, state.clock.current)
+        mark = Decimal(str(self._minutes[self.trade_cursor - 1].close)) if self.trade_cursor else None
+        self.trading = TradingEngine(config, state.clock.current, mark)
+        return self.trading.snapshot()
 
     def step(self, delta: timedelta = timedelta(minutes=1)) -> ReplaySnapshot:
         return self._sync(self.clock.step(delta))
