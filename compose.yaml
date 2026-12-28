@@ -57,9 +57,29 @@ services:
       timeout: 3s
       start_period: 20s
       retries: 12
+  # Trusted local developer workspace, not a strategy executor or Docker controller.
+  python-projects:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.python-projects
+    volumes:
+      - python_projects:/workspace/projects
+      - python_toolchains:/workspace/toolchains
+      - python_uv_cache:/workspace/cache
+    networks: [project_workspace]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    init: true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/projects"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
   backend:
     build: ./backend
     environment:
+      PYTHON_PROJECTS_URL: http://python-projects:8000
       HISTORY_CACHE_DIR: /var/cache/history
       STRATEGY_BROKER_SOCKET: /run/strategy-broker/runner.sock
       STRATEGY_MANAGER_SOCKET: /run/strategy-broker/manager.sock
@@ -74,6 +94,9 @@ services:
         condition: service_healthy
       python-controller:
         condition: service_started
+      python-projects:
+        condition: service_started
+    networks: [default, project_workspace]
     volumes:
       - ./certs:/run/moex-certs:ro
       - ./certs:/run/bybit-certs:ro
@@ -91,5 +114,9 @@ volumes:
   pgdata:
   history_cache:
   strategy_runner_state:
+  python_projects:
+  python_toolchains:
+  python_uv_cache:
 networks:
   strategy_control:
+  project_workspace:

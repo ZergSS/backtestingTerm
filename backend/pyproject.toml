@@ -11,6 +11,7 @@ dependencies = [
   "pydantic-settings>=2.7,<3",
   "httpx>=0.28,<1",
   "certifi",
+  "packaging>=24,<27",
   "polars>=1,<2",
   "numpy>=2,<3",
 ]

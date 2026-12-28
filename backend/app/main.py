@@ -38,6 +38,7 @@ from app.replay.engine import ReplayEngine
 from app.replay.warmup import WARMUP_BARS, recent_closed, replay_context
 from app.replay.sessions import CreateReplay, ReplayCommand, SessionRegistry, apply_command, replay_deadline
 from app.strategies.http import router as strategy_router
+from app.python_projects_proxy import router as python_projects_router
 from app.strategies.service import StrategyService
 from app.strategies.store import StrategyStore
 from app.strategies.models import RunRequest
@@ -72,6 +73,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="backtestingTerm", version="0.1.0", lifespan=lifespan)
 app.include_router(strategy_router)
+app.include_router(python_projects_router)
 
 
 @app.get("/api/health")

@@ -197,6 +197,18 @@ docker compose ps -a
 
 Управляющий контейнер доверенный, имеет исходящий интернет для сборки и доступ к Docker Engine (административный эквивалент). Прямой доступ к нему из браузера/сети отсутствует, пользовательский код выполняется отдельно, без сети, Docker socket и секретов. Сервис предназначен для локального доверенного оператора, не для публичного многопользовательского размещения. Подробнее: [архитектура Python Runner](docs/architecture/isolated-python-v0.9.0.md).
 
+### Python-проекты и VS Code (v0.9.0-dev)
+ 
+Нажмите «Стратегии» → «+ Python» или «Python-проекты». Выберите версию Python,
+пакеты и имя проекта. uv создаст pyproject.toml, uv.lock и .venv в контейнере
+python-projects. В карточке проекта можно добавлять/удалять зависимости,
+синхронизировать их и копировать путь для подключения VS Code Dev Containers.
+Имя контейнера: `docker compose ps python-projects`. Пример пути:
+`/workspace/projects/my-strategy`. Не подключаться к python-controller.
+Существующий редактор SDK и запуск Backtest доступны отдельно. Подключение
+многофайловых проектов к Backtest, экспорт и адаптер Backtesting.py ещё
+разрабатываются.
+
 ## TLS для MOEX
 
 Если ISS возвращает ошибку проверки сертификата, скачайте корневой и выпускающий сертификаты Минцифры с официального портала https://www.gosuslugi.ru/crt и проверьте их происхождение. Преобразуйте при необходимости в PEM, объедините в `certs/moex-ca.pem` и установите в локальном `.env` значение `MOEX_CA_BUNDLE=/run/moex-certs/moex-ca.pem`. Пересоздайте backend командой `docker compose up --build -d backend`. Проверка TLS и имени хоста остаётся включённой; дополнительные CA используются только клиентом MOEX. Сертификаты не включаются в Git. При локальном запуске CLI из backend передайте путь к уже проверенному CA bundle на хосте: `MOEX_CA_BUNDLE="$(realpath ../certs/moex-ca.pem)" uv run python -m benchmarks.backtest_history_smoke --exchange moex --date 2025-12-01 --paper-round-trip short`.
