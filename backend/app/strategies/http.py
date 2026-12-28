@@ -1,11 +1,14 @@
 """HTTP boundary for the local versioned strategy service."""
 import asyncio
 import gzip
+import json
+from io import BytesIO
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.backtest.reporting import CSV_KINDS
+from app.backtest.reporting import CSV_KINDS, json_chunks, report_preview
 from app.strategies.models import ReviseStrategy, RunRequest, StrategyDraft
 from app.strategies.store import Conflict, NotFound, QueueFull
 
@@ -86,11 +89,34 @@ async def cancel_backtest(request:Request,key:str):
     return await call(service(request).cancel(key))
 
 
+def unpack_stream(packed):
+    with gzip.GzipFile(fileobj=BytesIO(packed),mode="rb") as stream:
+        while chunk:=stream.read(256*1024):
+            yield chunk
+
+
+@router.get("/backtests/{key}/preview")
+async def get_preview(request:Request,key:str):
+    # Older completed runs (prior to preview artifacts) are still readable.
+    store=service(request).store
+    try:
+        packed=await store.artifact(key,"preview")
+    except Conflict:
+        full=await call(store.artifact(key,"report"))
+        data=await asyncio.to_thread(lambda:b"".join(json_chunks(report_preview(json.loads(gzip.decompress(full))))))
+        return Response(data,media_type="application/json",headers={"Cache-Control":"no-store"})
+    except NotFound as exc:
+        raise HTTPException(404,str(exc)) from exc
+    except (SQLAlchemyError,OSError) as exc:
+        raise HTTPException(503,"Strategy database unavailable; apply migrations and check PostgreSQL") from exc
+    return StreamingResponse(unpack_stream(packed),media_type="application/json",headers={"Cache-Control":"no-store"})
+
+
 @router.get("/backtests/{key}/report")
 async def get_report(request:Request,key:str):
     packed=await call(service(request).store.artifact(key,"report"))
-    return Response(await asyncio.to_thread(gzip.decompress,packed),media_type="application/json",
-                    headers={"Cache-Control":"no-store"})
+    return StreamingResponse(unpack_stream(packed),media_type="application/json",
+                             headers={"Cache-Control":"no-store"})
 
 
 @router.get("/backtests/{key}/export/{kind}")
@@ -100,7 +126,7 @@ async def export_backtest(request:Request,key:str,kind:str):
     artifact=kind if kind in ("report","input") else "csv:"+kind
     packed=await call(service(request).store.artifact(key,artifact))
     extension="json" if kind in ("report","input") else "csv"
-    return Response(await asyncio.to_thread(gzip.decompress,packed),
+    return StreamingResponse(unpack_stream(packed),
         media_type="application/json" if extension=="json" else "text/csv; charset=utf-8",
         headers={"Content-Disposition":f'attachment; filename="backtest-{kind}.{extension}"',
                  "Cache-Control":"no-store"})

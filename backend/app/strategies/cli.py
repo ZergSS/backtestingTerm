@@ -19,9 +19,11 @@ from app.backtest.reporting import build_report, write_report_directory
 from app.cache.candles import CandleCache
 from app.market_data.loader import HistoryLoader
 from app.models.market import Timeframe
+from app.history_period import validate_online_period
 from app.providers.bybit import BybitProvider
 from app.providers.moex import MoexProvider
 from app.providers.network import ReliableTransport, RequestPacer, bybit_verify
+from app.strategies.artifacts import input_chunks
 from app.strategies.sdk import SignalStrategy, run_strategy
 from app.strategies.visual import VisualStrategyDefinition, run_visual
 from app.trading import AccountConfig
@@ -45,8 +47,7 @@ async def prepare(args):
     instrument=InstrumentKey(exchange=args.exchange,market=args.market,symbol=args.symbol)
     start,end=args.start,args.end
     warm=start-timedelta(days=args.warmup_days)
-    if not warm<=start<end or end-warm>timedelta(days=90):
-        raise ValueError("Trading plus warmup must be within 90 calendar days")
+    validate_online_period(warm,start,end)
     config=AccountConfig.model_validate_json(args.config.read_text())
     context=ssl.create_default_context(cafile=certifi.where())
     moex=instrument.exchange.value=="moex"
@@ -104,8 +105,8 @@ def main():
         parser.error("Visual timeframe/coverage/parameters belong to the visual JSON")
     if args.warmup_days is None:
         args.warmup_days=0
-    if not 0<=args.warmup_days<=89:
-        parser.error("warmup-days must be in [0,89]")
+    if not 0<=args.warmup_days<=730:
+        parser.error("warmup-days must be in [0,730]")
     if args.save_input and args.save_input.exists():
         parser.error("Frozen input file already exists")
     if any((args.report_dir/name).exists() for name in ("report.json","equity.csv","trades.csv",
@@ -120,8 +121,9 @@ def main():
         factory,spec=trusted_python(args.python,parameters)
     inputs=asyncio.run(prepare(args))
     if args.save_input:
-        with args.save_input.open("x",encoding="utf-8") as file:
-            file.write(inputs.model_dump_json())
+        with args.save_input.open("xb") as file:
+            for chunk in input_chunks(inputs):
+                file.write(chunk)
     result=run_visual(inputs,definition) if args.visual else run_strategy(
         inputs,factory,signal_timeframe=args.signal_timeframe,
         require_full_coverage=args.full_coverage,strategy_spec=spec)

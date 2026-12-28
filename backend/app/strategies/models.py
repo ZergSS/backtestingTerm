@@ -1,12 +1,12 @@
 """Public contracts for the versioned strategy workbench."""
 import ast
-from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, Field, model_validator
 
 from app.backtest.data import FrozenModel, InstrumentKey, normalize_period, validate_account_settings
 from app.models.market import Timeframe
+from app.history_period import validate_online_period
 from app.strategies.visual import VisualStrategyDefinition
 from app.trading import AccountConfig
 
@@ -66,7 +66,6 @@ class RunRequest(FrozenModel):
         warmup,start,end=normalize_period(self.instrument,self.warmup_start,self.start,self.end)
         if self.instrument.base_timeframe!=Timeframe.M1:
             raise ValueError("Online workbench currently loads 1m base history")
-        if end>datetime.now(UTC) or end-warmup>timedelta(days=90):
-            raise ValueError("Use historical dates; trading plus warmup is limited to 90 days")
+        validate_online_period(warmup,start,end)
         validate_account_settings(self.instrument,self.config)
         return self

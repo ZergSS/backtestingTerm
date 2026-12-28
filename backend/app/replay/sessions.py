@@ -1,5 +1,3 @@
-from calendar import monthrange
-from datetime import UTC, datetime
 from time import monotonic
 from typing import Literal
 from uuid import uuid4
@@ -10,15 +8,7 @@ from app.models.market import Exchange, Timeframe
 from app.replay.engine import ReplayEngine
 
 
-REPLAY_MAX_MONTHS = 24
-
-def replay_deadline(start: datetime) -> datetime:
-    """Two calendar years in UTC, clamped to the last day of the month."""
-    start = start.astimezone(UTC)
-    year, month = divmod(start.year * 12 + start.month - 1 + REPLAY_MAX_MONTHS, 12)
-    month += 1
-    return start.replace(year=year, month=month,
-                         day=min(start.day, monthrange(year, month)[1]))
+from app.history_period import history_deadline as replay_deadline
 
 
 class CreateReplay(BaseModel):

@@ -1,7 +1,6 @@
 """One bounded local background worker; persistent queue and immutable artifacts."""
 import asyncio
 from collections.abc import Awaitable, Callable
-import gzip
 import json
 import logging
 from threading import Event
@@ -9,17 +8,14 @@ from threading import Event
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.backtest.data import BacktestInput
-from app.backtest.reporting import CSV_KINDS, _json_value, build_report
+from app.backtest.reporting import CSV_KINDS, _json_value, build_report, json_chunks, report_preview
+from app.strategies.artifacts import pack_chunks, pack_csv, pack_input
 from app.backtest.runner import BacktestCancelled
 from app.strategies.models import RunRequest
 from app.strategies.store import StrategyStore
 from app.strategies.visual import VisualStrategyDefinition, run_visual
 
 log=logging.getLogger(__name__)
-
-
-def pack(data:bytes):
-    return gzip.compress(data,compresslevel=3,mtime=0)
 
 
 def make_artifacts(result,event):
@@ -29,11 +25,12 @@ def make_artifacts(result,event):
         "metadata":report.metadata,"account":report.account,"execution":report.execution,
         "statistics":{k:v for k,v in report.statistics.items() if k!="curve"},
     },default=_json_value,allow_nan=False))
-    full=pack(report.to_json())
-    exports={}
+    payload=report.payload()
+    full=pack_chunks(json_chunks(payload),event)
+    exports={"preview":pack_chunks(json_chunks(report_preview(payload)),event)}
     for kind in CSV_KINDS:
         if event.is_set(): raise BacktestCancelled()
-        exports[kind]=pack(report.csv(kind))
+        exports[kind]=pack_csv(report,kind,event)
     return summary,full,exports
 
 
@@ -126,10 +123,11 @@ class StrategyService:
             finally:
                 self.preparation=None
             if event.is_set(): raise BacktestCancelled()
-            snapshot=await asyncio.to_thread(lambda:pack(inputs.model_dump_json().encode()))
+            snapshot=await asyncio.to_thread(pack_input,inputs,event)
             total=sum(1 for _ in inputs.dataset.trading_candles())
             await self._require_transition(key,await self.store.transition(
                 key,"preparing","running",input_gzip=snapshot,total_bars=total),event)
+            del snapshot
             def progress(n): self.processed=n
             task=asyncio.create_task(asyncio.to_thread(run_visual,inputs,definition,
                                                        cancelled=event.is_set,progress=progress))
@@ -142,6 +140,7 @@ class StrategyService:
                         await self.store.progress(key,self.processed)
                         saved=self.processed
                 result=task.result()
+                del inputs
             except BaseException:
                 event.set()
                 await asyncio.gather(task,return_exceptions=True)

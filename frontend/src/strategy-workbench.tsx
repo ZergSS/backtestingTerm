@@ -2,7 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import {createChart,ColorType,LineSeries,type UTCTimestamp} from 'lightweight-charts';
 import {DateTimeField} from './date-time-field';
 import {StrategyEditor} from './strategy-editor';
-import {blankPython,endAfterDays,makeRun,marketOptions,normalizeUtcMinute,preset,template,validatePeriod,type Draft,type Scenario} from './strategy-model';
+import {blankPython,endAfterDays,makeRun,marketOptions,normalizeUtcMinute,preset,template,validatePeriod,maxBacktestEnd,MAX_BACKTEST_WARMUP_DAYS,type Draft,type Scenario} from './strategy-model';
 import {metricLabels, type MetricKey} from './metric-labels';
 import './strategy-workbench.css';
 
@@ -29,16 +29,17 @@ const labels:Record<string,string>={balance:'Начальный баланс',fe
 function ScenarioEditor({scenario,switchMarket,setScenario}:{scenario:Scenario;switchMarket:(e:string,m:string)=>void;setScenario:(s:Scenario)=>void}){
   const max=new Date().toISOString().slice(0,16);
   const period=validatePeriod(scenario);
-  const rangeOptions=[1,7,30].map(days=>({days,end:endAfterDays(scenario.start,days)}));
+  const maxEnd=maxBacktestEnd(scenario.start,scenario.warmupDays);
+  const rangeOptions=[1,7,30,90,180,365].map(days=>{const end=endAfterDays(scenario.start,days);return {days,end:end&&maxEnd&&end<=maxEnd?end:null};});
   return <section className="sw-setup"><h3>Параметры Backtest</h3><div className="sw-fields"><label>Биржа<select value={scenario.exchange} onChange={e=>switchMarket(e.target.value,marketOptions[e.target.value][0])}><option value="bybit">Bybit</option><option value="moex">Московская биржа</option></select></label>
     <label>Рынок<select value={scenario.market} onChange={e=>switchMarket(scenario.exchange,e.target.value)}>{marketOptions[scenario.exchange].map(m=><option key={m}>{m}</option>)}</select></label><label>Тикер<input value={scenario.symbol} onChange={e=>setScenario({...scenario,symbol:e.target.value.toUpperCase()})}/></label>
     <label>Начало (UTC)<DateTimeField required max={max} retainInvalidText normalizeText={normalizeUtcMinute} ariaLabel="Начало (UTC)" value={scenario.start} onChange={start=>setScenario({...scenario,start})}/></label>
     <label>Конец (UTC, не включается)<DateTimeField required max={max} retainInvalidText normalizeText={normalizeUtcMinute} ariaLabel="Конец (UTC)" value={scenario.end} onChange={end=>setScenario({...scenario,end})}/></label>
-    <label>Прогрев, дней<input type="number" min={0} max={89} step={1} value={Number.isFinite(scenario.warmupDays)?scenario.warmupDays:''} onChange={e=>setScenario({...scenario,warmupDays:e.target.valueAsNumber})}/></label></div>
-    <div className="sw-range"><span>Установить конец от начала:</span><div className="sw-create">{rangeOptions.map(({days,end})=><button type="button" className="secondary" key={days} disabled={!end} onClick={()=>end&&setScenario({...scenario,end})}>{days} {days===1?'день':'дней'}</button>)}</div></div>
+    <label>Прогрев, дней<input type="number" min={0} max={MAX_BACKTEST_WARMUP_DAYS} step={1} value={Number.isFinite(scenario.warmupDays)?scenario.warmupDays:''} onChange={e=>setScenario({...scenario,warmupDays:e.target.valueAsNumber})}/></label></div>
+    <div className="sw-range"><span>Установить конец от начала:</span><div className="sw-create">{rangeOptions.map(({days,end})=><button type="button" className="secondary" key={days} disabled={!end} onClick={()=>end&&setScenario({...scenario,end})}>{days} {days===1?'день':'дней'}</button>)}<button type="button" className="secondary" disabled={!maxEnd} onClick={()=>maxEnd&&setScenario({...scenario,end:maxEnd})}>Максимум 2 года</button></div></div>
     <p className="sw-note">Дату можно ввести без времени (00:00 UTC). Например, 1 декабря: начало 2025-12-01, конец 2025-12-02.</p>
-    {period.ok?<p className="sw-period-ok" role="status">Торги: {fmt(period.tradingDays,4)} дн. · с прогревом: {fmt(period.totalDays,4)} / 90 дн.</p>:<p className="sw-error sw-period-error" role="alert">{period.message}</p>}
-    <p className="sw-note">Базовые свечи 1m. Исторический период вместе с прогревом до 90 дней.</p><h3>Сценарные условия исполнения</h3><p className="sw-note">Параметры вводятся вручную; шаблон не подтверждает историческую спецификацию инструмента. Все операции виртуальные.</p>
+    {period.ok?<p className="sw-period-ok" role="status">Торги: {fmt(period.tradingDays,4)} дн. · с прогревом: {fmt(period.totalDays,4)} / {fmt(period.maxDays,0)} дн.</p>:<p className="sw-error sw-period-error" role="alert">{period.message}</p>}
+    <p className="sw-note">Базовые свечи 1m. Исторический период вместе с прогревом до 24 календарных месяцев (2 года).</p><h3>Сценарные условия исполнения</h3><p className="sw-note">Параметры вводятся вручную; шаблон не подтверждает историческую спецификацию инструмента. Все операции виртуальные.</p>
     <div className="sw-fields">{Object.entries(scenario.config).map(([k,v])=><label key={k}>{labels[k]??k}<input type="number" step="any" value={v} onChange={e=>setScenario({...scenario,config:{...scenario.config,[k]:e.target.value}})}/></label>)}</div>
   </section>;
 }
@@ -73,7 +74,7 @@ function ResultView({run,report,error,loading}:{run:Run|null;report:Report|null;
       <p className="sw-note">Валюта (Currency): {s.metadata.currency} · {metricLabels.open_position_count}: {fmt(s.execution.open_position_count,0)} · {metricLabels.closed_net_pnl}: {fmt(s.account.closed_net_pnl)}</p>
       <div className="sw-exports">{['report','input','trades','equity','statistics','orders','commands'].map(k=><a key={k} href={'/api/backtests/'+run.id+'/export/'+k} download>{k}.{['report','input'].includes(k)?'json':'csv'}</a>)}</div></>}
     {loading&&<p>Загрузка отчёта…</p>}{error&&<p className="sw-error" role="alert">{error}</p>}
-    {report&&<><h3>Кривая капитала (Equity Curve)</h3><EquityChart curve={report.statistics.curve}/><h3>Закрытые исполнения</h3>
+    {report&&<><h3>Кривая капитала (Equity Curve)</h3>{Number(report.metadata.sample_count)>report.statistics.curve.length&&<p className="sw-note">График: {report.statistics.curve.length.toLocaleString('ru-RU')} из {fmt(report.metadata.sample_count,0)} точек. Полная история — в экспорте.</p>}<EquityChart curve={report.statistics.curve}/><h3>Закрытые исполнения</h3>
       <div className="sw-table-wrap"><table><thead><tr>{['№',...(['side','opened_at','closed_at','entry','exit','quantity','net_pnl','reason'] as const).map(k=>metricLabels[k])].map(h=><th key={h}>{h}</th>)}</tr></thead><tbody>{report.trades.slice(page*50,(page+1)*50).map((t,i)=><tr key={i}><td>{t.execution_number}</td><td>{t.side==='long'?'Лонг (Long)':t.side==='short'?'Шорт (Short)':t.side}</td><td>{when(t.opened_at)}</td><td>{when(t.closed_at)}</td><td>{fmt(t.entry,8)}</td><td>{fmt(t.exit,8)}</td><td>{fmt(t.quantity,8)}</td><td className={Number(t.net_pnl)<0?'sw-negative':'sw-positive'}>{fmt(t.net_pnl)}</td><td>{t.reason}</td></tr>)}</tbody></table>{!report.trades.length&&<p>Закрытых сделок нет.</p>}</div>
       <div className="sw-row"><button className="secondary" disabled={!page} onClick={()=>setPage(p=>p-1)}>←</button><span>{report.trades.length?Math.min(page*50+1,report.trades.length):0}–{Math.min((page+1)*50,report.trades.length)} из {report.trades.length}</span><button className="secondary" disabled={(page+1)*50>=report.trades.length} onClick={()=>setPage(p=>p+1)}>→</button></div>
       <details><summary>Статистика длинных (Long) и коротких (Short) позиций</summary><div className="sw-table-wrap"><table><thead><tr><th>Показатель (Metric)</th><th>Лонг (Long)</th><th>Шорт (Short)</th></tr></thead><tbody>{(['trade_count','net_profit','win_rate','profit_factor','commissions','expectancy'] as const).map(k=><tr key={k}><td>{metricLabels[k]}</td><td>{fmt(report.statistics.long[k])}</td><td>{fmt(report.statistics.short[k])}</td></tr>)}</tbody></table></div></details></>}
@@ -126,7 +127,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   useEffect(()=>{
     if(run?.status!=='completed')return;
     const c=new AbortController();setLoadingReport(true);setReportError('');
-    api<Report>('/backtests/'+run.id+'/report','GET',undefined,c.signal).then(r=>{if(!c.signal.aborted)setReport(r);}).catch(e=>{if(!c.signal.aborted)setReportError(errorText(e));}).finally(()=>{if(!c.signal.aborted)setLoadingReport(false);});
+    api<Report>('/backtests/'+run.id+'/preview','GET',undefined,c.signal).then(r=>{if(!c.signal.aborted)setReport(r);}).catch(e=>{if(!c.signal.aborted)setReportError(errorText(e));}).finally(()=>{if(!c.signal.aborted)setLoadingReport(false);});
     return()=>{c.abort();setLoadingReport(false);};
   },[run?.id,run?.status]);
   async function action(fn:()=>Promise<void>){if(lock.current)return;lock.current=true;setBusy(true);setError('');setNotice('');try{await fn();}catch(e){setError(errorText(e));}finally{lock.current=false;setBusy(false);}}

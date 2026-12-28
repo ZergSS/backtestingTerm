@@ -27,14 +27,19 @@ def cell(value):
     return value
 
 
-def csv_rows(fields, rows, metadata, *, metadata_fields=METADATA_FIELDS):
-    """UTF-8 BOM, RFC-style CSV quoting, dot decimal separator."""
-    stream = StringIO()
+def write_csv_rows(stream, fields, rows, metadata, *, metadata_fields=METADATA_FIELDS):
+    """Write rows to a caller-owned text stream without materializing the CSV."""
     columns = (*metadata_fields, *fields)
     writer = csv.DictWriter(stream, fieldnames=columns, lineterminator="\r\n")
     writer.writeheader()
     for row in rows:
         writer.writerow({k: cell(row.get(k, metadata.get(k))) for k in columns})
+
+
+def csv_rows(fields, rows, metadata, *, metadata_fields=METADATA_FIELDS):
+    """UTF-8 BOM, RFC-style CSV quoting, dot decimal separator."""
+    stream = StringIO()
+    write_csv_rows(stream, fields, rows, metadata, metadata_fields=metadata_fields)
     return stream.getvalue().encode("utf-8-sig")
 
 

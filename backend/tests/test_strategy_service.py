@@ -7,6 +7,9 @@ import json
 import os
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase,skipUnless
+from threading import Event
+from app.backtest.reporting import build_report, json_chunks, report_preview
+from app.strategies.artifacts import pack_csv, pack_input
 
 import httpx
 from fastapi import FastAPI
@@ -74,6 +77,33 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
         await self.service.stop()
         await self.engine.dispose()
         self.temp.cleanup()
+
+    async def test_two_year_period_including_warmup(self):
+        payload=request("0"*32).model_dump()
+        payload.update(warmup_start=datetime(2020,2,29,tzinfo=UTC),
+                       start=datetime(2020,3,1,tzinfo=UTC),
+                       end=datetime(2022,2,28,tzinfo=UTC))
+        RunRequest.model_validate(payload)
+        payload["end"]+=MIN
+        with self.assertRaisesRegex(ValidationError,"24 calendar months"):
+            RunRequest.model_validate(payload)
+
+    async def test_streamed_artifacts_and_preview(self):
+        data=await prepare(request("0"*32))
+        result=run_visual(data,visual().definition)
+        report=build_report(result)
+        self.assertEqual(BacktestInput.model_validate_json(gzip.decompress(pack_input(data,Event()))),data)
+        self.assertEqual(b"".join(json_chunks(report.payload())),report.to_json())
+        from app.backtest.reporting import CSV_KINDS
+        for kind in CSV_KINDS:
+            self.assertEqual(gzip.decompress(pack_csv(report,kind,Event())),report.csv(kind))
+        payload=report.payload()
+        preview=report_preview(payload,max_points=3)
+        self.assertLessEqual(len(preview["statistics"]["curve"]),3)
+        self.assertEqual(preview["statistics"]["curve"][0],payload["statistics"]["curve"][0])
+        self.assertEqual(preview["statistics"]["curve"][-1],payload["statistics"]["curve"][-1])
+        self.assertEqual(preview["trades"],payload["trades"])
+        self.assertEqual(preview["metadata"],payload["metadata"])
 
     async def test_version_immutable_archive_and_queue(self):
         one=await self.store.create(visual("old"))
@@ -185,6 +215,9 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
             done=await await_status(self.store,job)
             self.assertEqual(done["status"],"completed",done)
             self.assertEqual((await client.get(f"/api/backtests/{job}/report")).json()["metadata"]["symbol"],"BTCUSDT")
+            preview=(await client.get(f"/api/backtests/{job}/preview")).json()
+            self.assertEqual(preview["metadata"]["sample_count"],7)
+            self.assertEqual(len(preview["statistics"]["curve"]),7)
             response=await client.get(f"/api/backtests/{job}/export/equity")
             self.assertEqual(response.status_code,200)
             self.assertIn("attachment",response.headers["content-disposition"])

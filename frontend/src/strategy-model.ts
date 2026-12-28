@@ -1,3 +1,4 @@
+import {historyDeadline} from './replay-period.ts';
 export type Operand = {kind:'price';field:string}|{kind:'constant';value:number}|{kind:'indicator';indicator_id:string;line:string};
 export type Condition = {left:Operand;operator:string;right:Operand};
 export type Group = {match:'all'|'any';conditions:Condition[]};
@@ -47,7 +48,7 @@ export function preset(exchange:string,market:string,symbol?:string):Scenario {
   return {exchange,market,symbol:symbol|| (moex?(market==='shares'?'SBER':''):(market==='inverse'?'BTCUSD':'BTCUSDT')),start:new Date(+end-86400000).toISOString().slice(0,16),end:end.toISOString().slice(0,16),warmupDays:1,config};
 }
 const DAY_MS=86400000;
-export const MAX_BACKTEST_DAYS=90;
+export const MAX_BACKTEST_WARMUP_DAYS=730;
 
 /** Interpret calendar dates/minutes as UTC, independently of the user's local zone. */
 export function parseUtcMinute(raw:string):Date|null {
@@ -61,7 +62,7 @@ export function normalizeUtcMinute(raw:string):string|null {
   return parseUtcMinute(raw)?.toISOString().slice(0,16)??null;
 }
 type PeriodInput=Pick<Scenario,'start'|'end'|'warmupDays'>;
-type PeriodValidation={ok:true;from:Date;to:Date;warm:Date;tradingDays:number;totalDays:number}|{ok:false;message:string};
+type PeriodValidation={ok:true;from:Date;to:Date;warm:Date;tradingDays:number;totalDays:number;maxDays:number;deadline:Date}|{ok:false;message:string};
 const displayUtc=(date:Date)=>date.toISOString().slice(0,16).replace('T',' ')+' UTC';
 export function validatePeriod({start,end,warmupDays}:PeriodInput,now=Date.now()):PeriodValidation {
   const from=parseUtcMinute(start),to=parseUtcMinute(end);
@@ -69,10 +70,17 @@ export function validatePeriod({start,end,warmupDays}:PeriodInput,now=Date.now()
   if(!to)return {ok:false,message:'Конец: введите корректную дату (ГГГГ-ММ-ДД или ГГГГ-ММ-ДД ЧЧ:ММ UTC).'};
   if(+to<=+from)return {ok:false,message:'Конец должен быть позже начала. Для теста за один день нажмите «1 день» (конец = начало + 24 часа).'};
   if(+to>now)return {ok:false,message:'Конец '+displayUtc(to)+' находится в будущем. Выберите не позднее '+displayUtc(new Date(now))+'.'};
-  if(!Number.isInteger(warmupDays)||warmupDays<0||warmupDays>=MAX_BACKTEST_DAYS)return {ok:false,message:'Прогрев: укажите целое число от 0 до 89 дней.'};
+  if(!Number.isInteger(warmupDays)||warmupDays<0||warmupDays>MAX_BACKTEST_WARMUP_DAYS)return {ok:false,message:'Прогрев: укажите целое число от 0 до 730 дней.'};
   const warm=new Date(+from-warmupDays*DAY_MS),tradingDays=(+to-+from)/DAY_MS,totalDays=(+to-+warm)/DAY_MS;
-  if(totalDays>MAX_BACKTEST_DAYS)return {ok:false,message:'Период с прогревом: '+totalDays.toLocaleString('ru-RU',{maximumFractionDigits:4})+' дн. Допустимо не более 90 дней (прогрев: '+warmupDays+' дн.). Сократите интервал или прогрев.'};
-  return {ok:true,from,to,warm,tradingDays,totalDays};
+  const deadline=historyDeadline(warm),maxDays=(+deadline-+warm)/DAY_MS;
+  if(+to>+deadline)return {ok:false,message:'Период с прогревом: '+totalDays.toLocaleString('ru-RU',{maximumFractionDigits:4})+' дн. Максимум 24 календарных месяца (2 года), до '+displayUtc(deadline)+'. Сократите интервал или прогрев.'};
+  return {ok:true,from,to,warm,tradingDays,totalDays,maxDays,deadline};
+}
+export function maxBacktestEnd(start:string,warmupDays:number,now=Date.now()):string|null {
+  const from=parseUtcMinute(start);
+  if(!from||!Number.isInteger(warmupDays)||warmupDays<0||warmupDays>MAX_BACKTEST_WARMUP_DAYS)return null;
+  const to=new Date(Math.min(+historyDeadline(new Date(+from-warmupDays*DAY_MS)),Math.floor(now/60000)*60000));
+  return +to>+from?to.toISOString().slice(0,16):null;
 }
 /** A deliberate range shortcut; never move the other field silently. */
 export function endAfterDays(start:string,days:number,now=Date.now()):string|null {

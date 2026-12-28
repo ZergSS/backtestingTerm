@@ -237,10 +237,11 @@ class StrategyStore:
         return await self.get_run(key)
 
     async def artifact(self,key,kind):
-        if kind.startswith("csv:"):
+        if kind.startswith("csv:") or kind=="preview":
+            export_kind=kind[4:] if kind.startswith("csv:") else kind
             async with self.engine.connect() as conn:
                 row=(await conn.execute(sa.select(runs.c.status,exports.c.payload_gzip)
-                    .outerjoin(exports,sa.and_(exports.c.run_id==runs.c.id,exports.c.kind==kind[4:]))
+                    .outerjoin(exports,sa.and_(exports.c.run_id==runs.c.id,exports.c.kind==export_kind))
                     .where(runs.c.id==key))).one_or_none()
                 if row is None: raise NotFound("Run not found")
                 if row[0]!="completed" or row[1] is None: raise Conflict("Artifact not available")
