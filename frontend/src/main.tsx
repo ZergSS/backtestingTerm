@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   createChart, ColorType, CandlestickSeries, HistogramSeries, CrosshairMode,
@@ -11,6 +11,7 @@ import { Trading } from './trading';
 import { RiskPreview } from './risk-preview';
 import { Screener } from './screener';
 import { DateTimeField } from './date-time-field';
+const StrategyWorkbench = lazy(()=>import('./strategy-workbench').then(m=>({default:m.StrategyWorkbench})));
 
 type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number};
 async function replayRequest<T>(url:string, signal:AbortSignal, body?:object):Promise<T>{
@@ -163,6 +164,7 @@ function App() {
   const [riskTab,setRiskTab]=useState<'standalone'|'integrated'>('standalone');
   const [riskDraft,setRiskDraft]=useState<{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string}|null>(null);
   const [screenerOpen,setScreenerOpen]=useState(false);
+  const [strategyOpen,setStrategyOpen]=useState(false);
   const bottomRef=useRef<HTMLDivElement>(null);
   const [bottomOpen,setBottomOpen]=useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(saved.sidebarOpen !== false);
@@ -515,7 +517,7 @@ function App() {
   }
 
   return <main>
-    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className={screenerOpen?"active":"secondary"} aria-expanded={screenerOpen} onClick={()=>setScreenerOpen(x=>!x)}>Скринер</button><button className={riskOpen?"active":"secondary"} aria-expanded={riskOpen} onClick={()=>setRiskOpen(x=>!x)}>Калькулятор риска</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
+    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className={strategyOpen?"active":"secondary"} aria-expanded={strategyOpen} onClick={()=>setStrategyOpen(true)}>Стратегии</button><button className={screenerOpen?"active":"secondary"} aria-expanded={screenerOpen} onClick={()=>setScreenerOpen(x=>!x)}>Скринер</button><button className={riskOpen?"active":"secondary"} aria-expanded={riskOpen} onClick={()=>setRiskOpen(x=>!x)}>Калькулятор риска</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
     <div ref={workspaceRef} className={"workspace" + (sidebarOpen ? "" : " collapsed")+(resizing?" resizing":"")} style={{'--sidebar-width':sidebarWidth+'px'} as CSSProperties}>
     {sidebarOpen&&<div className="workspace-splitter" role="separator" aria-label="Ширина правой панели" aria-controls="settings-panel" aria-orientation="vertical" aria-valuemin={230} aria-valuemax={900} aria-valuenow={sidebarWidth} tabIndex={0} title="Перетащите для изменения ширины; двойной клик — сброс"
       onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);resizeDrag.current={pointer:e.pointerId,startX:e.clientX,startWidth:document.getElementById('settings-panel')?.getBoundingClientRect().width??sidebarWidth};setResizing(true);}}
@@ -590,6 +592,7 @@ function App() {
         <div ref={bottomRef} className="paper-bottom-host"/>
       </section>
     </div>
+    {strategyOpen&&<Suspense fallback={<div className="status">Загрузка конструктора стратегий…</div>}><StrategyWorkbench exchange={exchange} market={market} symbol={symbol} onClose={()=>setStrategyOpen(false)}/></Suspense>}
     {screenerOpen&&<Screener exchange={exchange} market={market} symbol={symbol} onClose={()=>setScreenerOpen(false)} onSelect={selectScreenerInstrument}/>}
     <div className="risk-overlay" hidden={!riskOpen} onClick={()=>setRiskOpen(false)}><section className="risk-window" role="dialog" aria-modal={riskOpen?true:undefined} aria-label="Калькулятор риска" onClick={e=>e.stopPropagation()}><div className="risk-heading"><strong>Калькулятор риска · CalcMarj</strong><button className="secondary" onClick={()=>setRiskOpen(false)}>✕</button></div><div className="paper-tabs"><button className={riskTab==='standalone'?'active':'secondary'} onClick={()=>setRiskTab('standalone')}>Автономный CalcMarj</button><button className={riskTab==='integrated'?'active':'secondary'} onClick={()=>setRiskTab('integrated')}>По счёту Replay</button></div><iframe hidden={riskTab!=='standalone'} title="CalcMarj" src="/risk/index.html" sandbox="allow-scripts"/>{riskTab==='integrated'&&riskOpen&&(replay&&replayId.current&&tradingActive?<RiskPreview exchange={exchange} market={market} key={replayId.current+'|'+replay.clock.current} session={replayId.current} symbol={symbol} paused={replay.clock.state==='paused'} onApply={order=>{setRiskDraft({...order,session:replayId.current!});setRiskOpen(false);}}/>:<p style={{padding:16}}>Создайте виртуальный торговый счёт в Replay.</p>)}</section></div>
     <footer>Исторические свечи · Replay по закрытым минутам</footer>
