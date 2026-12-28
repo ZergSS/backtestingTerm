@@ -12,12 +12,14 @@ import { RiskPreview } from './risk-preview';
 import { Screener } from './screener';
 import { DateTimeField } from './date-time-field';
 import { replayEnd } from './replay-period';
+import { prepareReplayPatch } from './replay-data';
 const StrategyWorkbench = lazy(()=>import('./strategy-workbench').then(m=>({default:m.StrategyWorkbench})));
 
-type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number};
+type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number;waiting_for_candle?:boolean;buffer_loading?:boolean;buffer_stalled?:boolean;buffer_error?:string|null};
+class ReplayHttpError extends Error{constructor(public status:number,message:string){super(message);}}
 async function replayRequest<T>(url:string, signal:AbortSignal, body?:object):Promise<T>{
   const response=await fetch(url,{signal,method:body?'POST':'GET',headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined});
-  if(!response.ok){const error=await response.json().catch(()=>null);throw new Error(typeof error?.detail==='string'?error.detail:'HTTP '+response.status);}
+  if(!response.ok){const error=await response.json().catch(()=>null);throw new ReplayHttpError(response.status,typeof error?.detail==='string'?error.detail:'HTTP '+response.status);}
   return response.json();
 }
 type Options = { exchanges: string[]; timeframes: string[] };
@@ -106,6 +108,7 @@ function App() {
   const replayId=useRef<string|null>(null);
   const replayPending=useRef<AbortController|null>(null);
   const polling=useRef(false);
+  const replayRetryAt=useRef(0);
   const replayBase30s=useRef(false);
   const replayCursor=useRef<{revision:number;last:string}|null>(null);
   const [tradingActive,setTradingActive]=useState(false);
@@ -399,55 +402,61 @@ function App() {
     replayPending.current?.abort();replayPending.current=null;
     const id=replayId.current;replayId.current=null;
     if(id)void fetch('/api/replay/'+id,{method:'DELETE'}).catch(()=>{});
-    replayCursor.current=null;
+    replayCursor.current=null;replayRetryAt.current=0;
     setTradingActive(false);
     polling.current=false;setReplay(null);setReplayBusy(false);
   }
   function showReplay(state:ReplayState, reset=false, delta=false){
     const rows=state.bars.map(x=>x.candle);
     const oldSize=rowsByTime.current.size;
+    if(delta&&replayCursor.current?.revision!==state.revision)throw Error('Несогласованная версия Replay');
+    const patch=prepareReplayPatch(rowsByTime.current,rows,delta);
     const candlePoint=(row:Candle)=>({time:Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,open:row.open,high:row.high,low:row.low,close:row.close});
     const volumePoint=(row:Candle)=>({time:Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,value:row.volume,color:row.close>=row.open?'#26a69a88':'#ef535088'});
-    const format=priceFormat(rows,replayTick.current);
+    const format=priceFormat(patch.changed,replayTick.current);
     const precisionChanged=format.precision>precision.current;
     if(!delta||precisionChanged){
       precision.current=format.precision;
       prices.current?.applyOptions({priceFormat:format});
     }
-    if(!delta){
-      rowsByTime.current=new Map(rows.map(row=>[Math.floor(Date.parse(row.open_time)/1000),row]));
-    }else{
-      for(const row of rows)rowsByTime.current.set(Math.floor(Date.parse(row.open_time)/1000),row);
-    }
-    // Trim in batches to avoid a full chart rebuild on each newly appended bar.
-    const trim=rowsByTime.current.size>5500;
-    if(trim){
-      rowsByTime.current=new Map([...rowsByTime.current.entries()].slice(-5000));
-    }
-    if(!delta||trim){
-      const visible=[...rowsByTime.current.values()];
+    const rebuild=()=>{
+      const visible=[...patch.rows.values()];
       prices.current?.setData(visible.map(candlePoint));
       volumes.current?.setData(visible.map(volumePoint));
-    }else{
-      for(const row of rows){
-        prices.current?.update(candlePoint(row));
-        volumes.current?.update(volumePoint(row));
+    };
+    if(patch.rebuild)rebuild();
+    else if(patch.changed.length){
+      try{
+        for(const row of patch.changed){
+          prices.current?.update(candlePoint(row));
+          volumes.current?.update(volumePoint(row));
+        }
+      }catch{
+        // Recover a stale native chart series without restarting the account.
+        rebuild();
       }
     }
+    // Acknowledge the cursor only AFTER both native series have been updated.
+    rowsByTime.current=patch.rows;
     if(rows.length){
       latest.current=rows[rows.length-1];
       replayCursor.current={revision:state.revision,last:latest.current.open_time};
     }else if(!delta){
       latest.current=null;replayCursor.current=null;
     }
-    setHover(latest.current);setCount(rowsByTime.current.size);if(rows.length||!delta)bumpIndicatorVersion(v=>v+1);setReplay({...state,bars:[]});
+    if(patch.changed.length||!delta){
+      setHover(latest.current);setCount(patch.rows.size);bumpIndicatorVersion(v=>v+1);
+    }
+    setReplay({...state,bars:[]});
     setReplaySpeed(state.clock.speed);setSkipGaps(state.skip_gaps);setTimeframe(state.timeframe);
     if(reset || (!oldSize && rows.length)){
       chart.current?.priceScale('right').applyOptions({autoScale:true});
       chart.current?.timeScale().fitContent();
     }
-    if(followReplay && rows.length)chart.current?.timeScale().scrollToRealTime();
-    setStatus('Replay · '+state.clock.state+' · базовых свечей: '+state.processed_minutes+' · буфер до '+formatTime(Math.floor(Date.parse(state.buffered_until)/1000) as UTCTimestamp,zone,exchange)+' · пропущено: '+Math.floor(state.skipped_seconds/60)+' мин.');
+    if(followReplay && rows.length && (patch.added||reset))chart.current?.timeScale().scrollToRealTime();
+    const waiting=state.buffer_stalled?' · Ожидание загрузки истории':state.waiting_for_candle?' · Нет торговых свечей в текущем интервале':state.buffer_loading?' · Подгрузка истории…':'';
+    const failure=state.buffer_error?' · Ошибка загрузки, повтор: '+state.buffer_error:'';
+    setStatus('Replay · '+state.clock.state+' · базовых свечей: '+state.processed_minutes+' · буфер до '+formatTime(Math.floor(Date.parse(state.buffered_until)/1000) as UTCTimestamp,zone,exchange)+' · пропущено: '+Math.floor(state.skipped_seconds/60)+' мин.'+waiting+failure);
   }
   async function startReplay(){
     cancelPick();setFollowReplay(true);
@@ -470,13 +479,15 @@ function App() {
   }
   async function replayCommand(body?:object){
     const id=replayId.current;
-    if(!id)return;
+    if(!id||(!body&&performance.now()<replayRetryAt.current))return;
     if(replayPending.current){
       if(!body||!polling.current)return;
       replayPending.current.abort();
     }
     polling.current=!body;
     const controller=new AbortController();replayPending.current=controller;
+    let timedOut=false,reconcile=false;
+    const timeout=!body?window.setTimeout(()=>{timedOut=true;controller.abort();},12000):undefined;
     if(body){setReplayBusy(true);if('timeframe' in body)setStatus('Подготовка истории выбранного таймфрейма…');}
     try{
       const url='/api/replay/'+id;
@@ -489,8 +500,29 @@ function App() {
         const result=await replayRequest<{state:ReplayState;reset:boolean}>(url+query,controller.signal);
         if(!controller.signal.aborted&&replayId.current===id)showReplay(result.state,false,!result.reset);
       }
-    }catch(error){if(!controller.signal.aborted){setStatus('Replay: '+errorText(error));if(!body){setReplay(prev=>prev?{...prev,clock:{...prev.clock,state:'paused'}}:prev);}}}
-    finally{if(replayPending.current===controller){replayPending.current=null;polling.current=false;setReplayBusy(false);}}
+      if(replayPending.current===controller&&!controller.signal.aborted)replayRetryAt.current=0;
+    }catch(error){
+      if(replayPending.current===controller&&replayId.current===id&&(!controller.signal.aborted||timedOut)){
+        replayCursor.current=null; // recover by fetching a complete snapshot
+        const expired=error instanceof ReplayHttpError&&error.status===404;
+        if(expired){
+          setStatus('Replay: сессия завершена или истекла.');
+          setReplay(prev=>prev?{...prev,clock:{...prev.clock,state:'paused'}}:prev);
+        }else{
+          setStatus('Replay: '+(timedOut?'ожидание ответа сервера':errorText(error))+' · повторная синхронизация…');
+          // Keep the server clock state on transient failures; a network or
+          // chart error is not an explicit pause command.
+          replayRetryAt.current=performance.now()+1000;
+          reconcile=!!body;
+        }
+      }
+    }finally{
+      if(timeout!==undefined)clearTimeout(timeout);
+      if(replayPending.current===controller){
+        replayPending.current=null;polling.current=false;setReplayBusy(false);
+        if(reconcile)window.setTimeout(()=>{if(replayId.current===id)void pollReplay.current();},1100);
+      }
+    }
   }
   useEffect(()=>{
     if(!picking)return;
@@ -511,7 +543,7 @@ function App() {
 
   const replayLimit=replayDialog?replayEnd(parseDate(replayDate,zone,exchange),timeframe):new Date(NaN);
   return <main>
-    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className={strategyOpen?"active":"secondary"} aria-expanded={strategyOpen} onClick={()=>setStrategyOpen(true)}>Стратегии</button><button className={screenerOpen?"active":"secondary"} aria-expanded={screenerOpen} onClick={()=>setScreenerOpen(x=>!x)}>Скринер</button><button className={riskOpen?"active":"secondary"} aria-expanded={riskOpen} onClick={()=>setRiskOpen(x=>!x)}>Калькулятор риска</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
+    <header><div><h1>ZergsTraidingView</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className={strategyOpen?"active":"secondary"} aria-expanded={strategyOpen} onClick={()=>setStrategyOpen(true)}>Стратегии</button><button className={screenerOpen?"active":"secondary"} aria-expanded={screenerOpen} onClick={()=>setScreenerOpen(x=>!x)}>Скринер</button><button className={riskOpen?"active":"secondary"} aria-expanded={riskOpen} onClick={()=>setRiskOpen(x=>!x)}>Калькулятор риска</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
     <div ref={workspaceRef} className={"workspace" + (sidebarOpen ? "" : " collapsed")+(resizing?" resizing":"")} style={{'--sidebar-width':sidebarWidth+'px'} as CSSProperties}>
     {sidebarOpen&&<div className="workspace-splitter" role="separator" aria-label="Ширина правой панели" aria-controls="settings-panel" aria-orientation="vertical" aria-valuemin={230} aria-valuemax={900} aria-valuenow={sidebarWidth} tabIndex={0} title="Перетащите для изменения ширины; двойной клик — сброс"
       onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);resizeDrag.current={pointer:e.pointerId,startX:e.clientX,startWidth:document.getElementById('settings-panel')?.getBoundingClientRect().width??sidebarWidth};setResizing(true);}}

@@ -132,3 +132,79 @@ def test_replay_timeframe_context_is_lazy_cached_and_historical(monkeypatch):
         assert len(prior.json())==256
         assert all(datetime.fromisoformat(b["close_time"])<=start for b in prior.json())
         client.delete(f"/api/replay/{key}")
+
+
+def test_playing_replay_does_not_wait_for_background_page_and_switch_recovers(monkeypatch):
+    import asyncio
+    from datetime import UTC,datetime,timedelta
+    from threading import Event
+    from app.models.market import Candle,Timeframe
+    from app.providers.base import ProviderError
+    import app.main as module
+
+    start=datetime(2025,12,1,tzinfo=UTC)
+    first_end=start+timedelta(days=1)
+    started,release=Event(),Event()
+    calls=[]
+    async def history(provider,exchange,market,symbol,timeframe,begin,end):
+        calls.append((begin,end))
+        if begin>=first_end:
+            started.set()
+            for _ in range(400):
+                if release.is_set():
+                    break
+                await asyncio.sleep(.01)
+            else:
+                raise ProviderError("test release timed out")
+        return [Candle(open_time=begin+timedelta(minutes=i),
+                       close_time=begin+timedelta(minutes=i+1),open=100,
+                       high=101,low=99,close=100,volume=1)
+                for i in range(int((end-begin).total_seconds()//60))]
+    original=module.prepare_replay_chart
+    async def context(request,engine,timeframe):
+        if timeframe==Timeframe.H1:
+            raise ProviderError("simulated context fetch error")
+        return await original(request,engine,timeframe)
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state.history,"load",history)
+        monkeypatch.setattr(module,"prepare_replay_chart",context)
+        created=client.post("/api/replay",json=dict(exchange="bybit",market="linear",
+            symbol="BTCUSDT",timeframe="1m",start=start.isoformat(),
+            end=(start+timedelta(days=2)).isoformat(),speed=1))
+        assert created.status_code==200,created.text
+        key=created.json()["id"]
+        url="/api/replay/"+key
+        try:
+            seek=client.post(url+"/command",json={"action":"seek","position":(first_end-timedelta(hours=2)).isoformat()})
+            assert seek.status_code==200,seek.text
+            playing=client.post(url+"/command",json={"action":"play"})
+            assert playing.status_code==200 and playing.json()["clock"]["state"]=="playing"
+            assert started.wait(1)
+            assert not release.is_set()
+            status=client.get(url).json()["state"]
+            assert status["buffer_loading"] and status["clock"]["state"]=="playing"
+            # Same in-flight page, no duplicate download.
+            switched=client.post(url+"/command",json={"action":"timeframe","timeframe":"5m"})
+            assert switched.status_code==200,switched.text
+            assert switched.json()["clock"]["state"]=="playing"
+            failed=client.post(url+"/command",json={"action":"timeframe","timeframe":"1h"})
+            assert failed.status_code==502
+            status=client.get(url).json()["state"]
+            assert status["clock"]["state"]=="playing" and status["timeframe"]=="5m"
+            assert status["buffer_loading"]
+            assert len([c for c in calls if c[0]>=first_end])==1
+            paused=client.post(url+"/command",json={"action":"pause"})
+            assert paused.status_code==200 and paused.json()["clock"]["state"]=="paused"
+        finally:
+            release.set()
+        # Verify the completed page is installed without taking a new session.
+        import time
+        for _ in range(100):
+            status=client.get(url).json()["state"]
+            if datetime.fromisoformat(status["buffered_until"])>first_end:
+                break
+            time.sleep(.02)
+        assert datetime.fromisoformat(status["buffered_until"])>first_end
+        assert status["clock"]["state"]=="paused"
+        client.delete(url)
