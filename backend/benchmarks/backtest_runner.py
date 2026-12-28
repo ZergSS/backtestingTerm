@@ -4,7 +4,8 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 from time import perf_counter
 
-from app.backtest.data import BacktestInput, HistoricalDataset, InstrumentKey
+from app.backtest.data import BacktestInput, HistoricalDataset, InstrumentKey, StrategySpec
+from app.backtest.reporting import build_report, write_report_directory
 from app.backtest.runner import Close, Strategy, Submit, run_backtest
 from app.models.market import Candle
 from app.trading import AccountConfig, OrderRequest
@@ -22,6 +23,7 @@ class Periodic(Strategy):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=int, default=90)
+    parser.add_argument("--report-dir", help="Export JSON and CSV reports to new files")
     args = parser.parse_args()
     if not 1 <= args.days <= 90:
         parser.error("days must be in [1,90] for this workload")
@@ -39,7 +41,8 @@ def main():
     print(f"Dataset: {n} candles, {perf_counter()-t:.3f}s")
     del data
     t = perf_counter()
-    result = run_backtest(inputs, Periodic)
+    result = run_backtest(inputs, Periodic, strategy_spec=StrategySpec.from_parameters(
+        "synthetic-periodic", "1", {"entry_every_bars": 120, "close_after_bars": 60, "margin": 10}))
     print(f"Run: {result.processed_bars} candles, {len(result.trades)} trades, "
           f"{len(result.equity_history)} equity points, {perf_counter()-t:.3f}s")
     print(f"Equity: {result.final_state['equity']}; input: {result.input_id}")
@@ -47,6 +50,11 @@ def main():
     assert len(result.trades) == n//120
     assert not result.final_state["positions"] and not result.final_state["pending_orders"]
     assert all(c.accepted for c in result.command_log)
+    if args.report_dir:
+        t = perf_counter()
+        report = build_report(result)
+        write_report_directory(report, args.report_dir)
+        print(f"Report: {args.report_dir}; run: {result.run_id}; {perf_counter()-t:.3f}s")
 
 
 if __name__ == "__main__":

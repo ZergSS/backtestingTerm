@@ -238,6 +238,36 @@ class HistoricalDataset(FrozenModel):
         )
 
 
+class StrategySpec(FrozenModel):
+    """Declared strategy identity; the caller must version the actual implementation."""
+    name: str
+    version: str
+    parameters_json: str = "{}"
+
+    @field_validator("name", "version")
+    @classmethod
+    def nonempty(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("Strategy name and version are required")
+        return value
+
+    @field_validator("parameters_json")
+    @classmethod
+    def canonical_parameters(cls, value):
+        params = json.loads(value)
+        if not isinstance(params, dict):
+            raise ValueError("Strategy parameters must be a JSON object")
+        return json.dumps(params, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    @classmethod
+    def from_parameters(cls, name: str, version: str, parameters: dict):
+        return cls(name=name, version=version, parameters_json=_json(parameters))
+
+    def parameters(self) -> dict:
+        return json.loads(self.parameters_json)
+
+
 class BacktestInput(FrozenModel):
     dataset: HistoricalDataset
     account_config_json: str

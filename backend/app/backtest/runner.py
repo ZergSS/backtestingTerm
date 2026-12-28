@@ -8,11 +8,13 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from decimal import Context, Decimal as D, ROUND_HALF_EVEN, localcontext
 from itertools import count
+from hashlib import sha256
+import json
 from typing import Protocol
 
 from pydantic import Field
 
-from app.backtest.data import BacktestInput, FrozenModel
+from app.backtest.data import BacktestInput, FrozenModel, InstrumentKey, StrategySpec
 from app.execution import create_trading_engine, equity_point
 from app.models.market import Candle, Timeframe
 from app.statistics import EquityPoint
@@ -123,11 +125,12 @@ class CommandOutcome:
     target_id: str | None
     accepted: bool
     reason: str | None = None
+    parameters_json: str = "{}"
 
 
 @dataclass(frozen=True, slots=True)
 class BacktestRun:
-    """Detached per-run result; full report/export is a later Core layer."""
+    """Detached per-run execution result, consumed by the analytics layer."""
     dataset_id: str
     input_id: str
     execution_version: str
@@ -142,6 +145,20 @@ class BacktestRun:
     trades: tuple[dict, ...]
     final_state: dict
     command_log: tuple[CommandOutcome, ...]
+    instrument: InstrumentKey
+    warmup_start: datetime
+    account_config_json: str
+    strategy_spec: StrategySpec | None = None
+
+    @property
+    def run_id(self) -> str | None:
+        # Without a declared implementation identity, the input ID cannot identify a run.
+        if self.strategy_spec is None:
+            return None
+        payload = [self.input_id, self.execution_version, self.base_timeframe.value,
+                   self.strategy_spec.model_dump()]
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return sha256(encoded.encode()).hexdigest()
 
 
 def _context(account: TradingEngine, candle: Candle, index: int, point: EquityPoint) -> BarContext:
@@ -160,6 +177,10 @@ def _context(account: TradingEngine, candle: Candle, index: int, point: EquityPo
 def _apply(account: TradingEngine, command: Command, now: datetime, index: int) -> CommandOutcome:
     target = None
     action = type(command).__name__
+    if not isinstance(command, FrozenModel):
+        raise TypeError("Unsupported strategy command: " + action)
+    parameters_json = json.dumps(command.model_dump(mode="json"), sort_keys=True,
+                                 separators=(",", ":"), allow_nan=False)
     try:
         if isinstance(command, Submit):
             # The strategy may retain and mutate its request; the account owns a detached copy.
@@ -188,11 +209,12 @@ def _apply(account: TradingEngine, command: Command, now: datetime, index: int) 
             raise TypeError("Unsupported strategy command: " + action)
     except ValueError as exc:
         # Business-rule rejections do not abort the run. Programming errors do.
-        return CommandOutcome(now, index, action, target, False, str(exc))
-    return CommandOutcome(now, index, action, target, True)
+        return CommandOutcome(now, index, action, target, False, str(exc), parameters_json)
+    return CommandOutcome(now, index, action, target, True, parameters_json=parameters_json)
 
 
-def run_backtest(inputs: BacktestInput, strategy_factory: Callable[[], ClosedBarStrategy]) -> BacktestRun:
+def run_backtest(inputs: BacktestInput, strategy_factory: Callable[[], ClosedBarStrategy],
+                 *, strategy_spec: StrategySpec | None = None) -> BacktestRun:
     """Process closed base candles once, without timers, HTTP, or market-data requests.
 
     A factory must return a fresh deterministic strategy each run. Signals are
@@ -243,4 +265,5 @@ def run_backtest(inputs: BacktestInput, strategy_factory: Callable[[], ClosedBar
             dataset.start, dataset.end, equity[-1].time, warmup_bars, processed_bars,
             tuple(equity), tuple({**asdict(o), "request": o.request.model_dump()} for o in account.orders),
             tuple(dict(t) for t in account.trades), account.snapshot(), tuple(outcomes),
+            dataset.instrument, dataset.warmup_start, inputs.account_config_json, strategy_spec,
         )
