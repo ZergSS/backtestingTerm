@@ -1,0 +1,53 @@
+{
+  "name": "EMA crossover MOEX scenario",
+  "description": "Control example for comparing the visual and Python SDK execution",
+  "signal_timeframe": "5m",
+  "indicators": [
+    {
+      "id": "fast",
+      "kind": "ema",
+      "period": 9
+    },
+    {
+      "id": "slow",
+      "kind": "ema",
+      "period": 21
+    }
+  ],
+  "long_entry": {
+    "match": "all",
+    "conditions": [
+      {
+        "left": {
+          "kind": "indicator",
+          "indicator_id": "fast"
+        },
+        "operator": "cross_above",
+        "right": {
+          "kind": "indicator",
+          "indicator_id": "slow"
+        }
+      }
+    ]
+  },
+  "long_exit": {
+    "match": "all",
+    "conditions": [
+      {
+        "left": {
+          "kind": "indicator",
+          "indicator_id": "fast"
+        },
+        "operator": "cross_below",
+        "right": {
+          "kind": "indicator",
+          "indicator_id": "slow"
+        }
+      }
+    ]
+  },
+  "risk": {
+    "margin": "10000",
+    "leverage": 1
+  }
+}

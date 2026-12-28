@@ -158,7 +158,7 @@ def build_report(run: BacktestRun) -> BacktestReport:
             report_schema_version=REPORT_SCHEMA_VERSION, dataset_id=run.dataset_id,
             input_id=run.input_id, run_id=run.run_id, execution_version=run.execution_version,
             exchange=exchange.value, market=run.instrument.market, symbol=run.instrument.symbol,
-            base_timeframe=run.base_timeframe.value, signal_timeframe=run.base_timeframe.value,
+            base_timeframe=run.base_timeframe.value, signal_timeframe=run.effective_signal_timeframe.value,
             currency=currency, warmup_start=run.warmup_start, start=run.start, end=run.end,
             observed_through=run.observed_through, as_of=run.observed_through,
             warmup_bars=run.warmup_bars, processed_bars=run.processed_bars,

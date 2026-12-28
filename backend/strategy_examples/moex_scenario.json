@@ -1,0 +1,8 @@
+{
+  "balance": "100000",
+  "fee_rate": "0.0005",
+  "max_leverage": "1",
+  "quantity_step": "10",
+  "min_quantity": "10",
+  "price_step": "0.01"
+}
