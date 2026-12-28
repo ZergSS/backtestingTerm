@@ -1,7 +1,8 @@
 import {useEffect,useState,useRef,useCallback} from 'react';
 import {ProjectFiles} from './project-files';
+import {ProjectEnvironmentInspector} from './project-environment-inspector';
 
-type Project={name:string;python:string;dependencies:string[];status:'installing'|'ready'|'failed'|'outdated';error:string|null;path:string;interpreter:string;service:string;pyproject:string;log:string;locked:boolean};
+type Project={name:string;python:string;dependencies:string[];dev_dependencies?:string[];lock_sha?:string;last_action?:{action:string;package:string;group:string};status:'installing'|'ready'|'failed'|'outdated';error:string|null;path:string;interpreter:string;service:string;pyproject:string;log:string;locked:boolean};
 const labels={installing:'Установка зависимостей',ready:'Готово',failed:'Ошибка установки',outdated:'Требуется синхронизация'};
 const presets={empty:'',standard:'numpy\npandas',technical:'numpy\npandas\nTA-Lib',backtesting:'numpy\npandas\nbacktesting\nTA-Lib'};
 async function request<T>(path='',body?:unknown):Promise<T>{
@@ -22,6 +23,8 @@ export function PythonProjects({onDirty}:{onDirty:(value:boolean)=>void}){
   const [dependencies,setDependencies]=useState(presets.technical);
   const [preset,setPreset]=useState('technical');
   const [pkg,setPkg]=useState('');
+  const [group,setGroup]=useState<'runtime'|'dev'>('runtime');
+  const [devDependencies,setDevDependencies]=useState('');
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const [available,setAvailable]=useState(false);
@@ -35,8 +38,13 @@ export function PythonProjects({onDirty}:{onDirty:(value:boolean)=>void}){
   const project=rows.find(p=>p.name===selected);
   const installing=busy||rows.some(p=>p.status==='installing');
   async function perform(fn:()=>Promise<Project>){setBusy(true);setError('');try{const p=await fn();setSelected(p.name);setRows(old=>[...old.filter(x=>x.name!==p.name),p].sort((a,b)=>a.name.localeCompare(b.name)));}catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}}
-  function add(){if(!project||!pkg.trim())return;void perform(async()=>{const p=await request<Project>('/'+project.name+'/packages',{action:'add',package:pkg.trim()});setPkg('');return p;});}
-  function change(action:'remove'|'sync',packageName=''){if(!project)return;if(action==='remove'&&!window.confirm('Удалить зависимость '+packageName+'?'))return;void perform(()=>request<Project>('/'+project.name+'/packages',{action,package:packageName}));}
+  function add(){if(!project||!pkg.trim()||installing||filesDirty)return;void perform(async()=>{const p=await request<Project>('/'+project.name+'/packages',{action:'add',package:pkg.trim(),group});setPkg('');return p;});}
+  function change(action:'remove'|'sync'|'upgrade'|'upgrade_all',packageName='',targetGroup:'runtime'|'dev'='runtime'){
+    if(!project||installing||filesDirty)return;
+    const message=action==='remove'?'Удалить зависимость '+packageName+'?':action==='upgrade'?'Обновить '+packageName+' до максимальной совместимой версии?':action==='upgrade_all'?'Обновить все зависимости в пределах ограничений pyproject.toml?':null;
+    if(message&&!window.confirm(message))return;
+    void perform(()=>request<Project>('/'+project.name+'/packages',{action,package:packageName,group:targetGroup}));
+  }
   async function copy(value:string){try{await navigator.clipboard.writeText(value);setCopied(value);window.setTimeout(()=>setCopied(''),1500);}catch{setError('Не удалось скопировать. Выделите путь вручную.');}}
   return <section className="sw-projects">
     <div className="sw-row sw-project-top"><h3>Python-проекты · uv</h3><button onClick={()=>select('')}>+ Создать проект</button></div>
@@ -49,13 +57,14 @@ export function PythonProjects({onDirty}:{onDirty:(value:boolean)=>void}){
           <strong>{p.name}</strong><small>Python {p.python} · {labels[p.status]}</small></button>)}
       </aside>
       <div className="sw-project-main">
-      {!project?<form className="sw-env-job" onSubmit={e=>{e.preventDefault();void perform(()=>request<Project>('',{name,python,dependencies:dependencies.split(/\r?\n/).map(x=>x.trim()).filter(Boolean)}));}}>
+      {!project?<form className="sw-env-job" onSubmit={e=>{e.preventDefault();void perform(()=>request<Project>('',{name,python,dependencies:dependencies.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),dev_dependencies:devDependencies.split(/\r?\n/).map(x=>x.trim()).filter(Boolean)}));}}>
         <h3>Новый Python-проект</h3>
         <div className="sw-fields"><label>Имя проекта<input required pattern="[a-z0-9][a-z0-9-]{0,47}" placeholder="my-strategy" value={name} onChange={e=>setName(e.target.value)}/></label>
         <label>Версия Python<select value={python} onChange={e=>setPython(e.target.value)}>{['3.11','3.12','3.13','3.14'].map(v=><option key={v}>{v}</option>)}</select></label></div>
         <label>Набор библиотек<select value={preset} onChange={e=>{const key=e.target.value as keyof typeof presets;setPreset(key);if(key in presets)setDependencies(presets[key]);}}>
           <option value="empty">Пустой</option><option value="standard">NumPy, Pandas</option><option value="technical">Technical · TA-Lib</option><option value="backtesting">Backtesting.py + TA-Lib</option><option value="custom">Пользовательский</option></select></label>
         <label>Зависимости (по одной на строку)<textarea rows={5} value={dependencies} onChange={e=>{setDependencies(e.target.value);setPreset('custom');}} placeholder="numpy==2.2.6"/></label>
+        <label>Зависимости разработки (dev, по одной на строку)<textarea rows={2} placeholder="pytest" value={devDependencies} onChange={e=>setDevDependencies(e.target.value)}/></label>
         <p className="sw-note">uv создаст lock-файл и виртуальное окружение внутри Docker. Выбирайте пакеты с готовыми wheels для указанной версии Python. Подключение проекта к Backtest — отдельный этап.</p>
         <button disabled={!available||installing}>Создать и установить</button>
       </form>:<>
@@ -65,10 +74,14 @@ export function PythonProjects({onDirty}:{onDirty:(value:boolean)=>void}){
         <div hidden={view!=='files'}><ProjectFiles key={project.name} project={project.name} disabled={project.status==='installing'||!available} onDirty={setFileDirty}/></div>
         <div hidden={view!=='environment'} className="sw-project-environment">
         <section className="sw-env-job"><h3>Зависимости</h3>{filesDirty&&<p className="sw-note">Сохраните файлы перед изменением зависимостей.</p>}
-          <form className="sw-row" onSubmit={e=>{e.preventDefault();add();}}><input aria-label="Имя и версия пакета" placeholder="backtesting или backtesting==0.6.5" value={pkg} onChange={e=>setPkg(e.target.value)}/><button disabled={installing||filesDirty||!available||!pkg.trim()}>+ Добавить пакет</button></form>
-          <div className="sw-project-packages">{project.dependencies.map(p=><div key={p} className="sw-row"><code>{p}</code><button className="secondary" disabled={installing||filesDirty||!available} onClick={()=>change('remove',p)}>Удалить</button></div>)}</div>
-          <button disabled={installing||filesDirty||!available} onClick={()=>change('sync')}>Синхронизировать uv</button>
+          <form className="sw-row sw-package-add" onSubmit={e=>{e.preventDefault();add();}}><input aria-label="Имя и версия пакета" placeholder="numpy>=2 или numpy==2.2.6" value={pkg} onChange={e=>setPkg(e.target.value)}/><select aria-label="Группа зависимостей" value={group} onChange={e=>setGroup(e.target.value as 'runtime'|'dev')}><option value="runtime">Runtime</option><option value="dev">Dev (тесты)</option></select><button disabled={installing||filesDirty||!available||!pkg.trim()}>+ Добавить / изменить</button></form>
+          {(['runtime','dev'] as const).map(kind=><div key={kind}><h4>{kind==='runtime'?'Runtime · библиотеки стратегии':'Dev · тестирование и разработка'}</h4>
+            <div className="sw-project-packages">{(kind==='runtime'?project.dependencies:project.dev_dependencies??[]).length===0&&<p className="sw-note">Нет прямых зависимостей</p>}{(kind==='runtime'?project.dependencies:project.dev_dependencies??[]).map(p=><div key={p} className="sw-row"><code>{p}</code><span className="sw-row"><button className="secondary" disabled={installing||filesDirty||!available} onClick={()=>{setPkg(p);setGroup(kind);}}>Изменить</button><button className="secondary" disabled={installing||filesDirty||!available} onClick={()=>change('upgrade',p,kind)}>Обновить</button><button className="secondary" disabled={installing||filesDirty||!available} onClick={()=>change('remove',p,kind)}>Удалить</button></span></div>)}</div>
+          </div>)}
+          <div className="sw-row"><button disabled={installing||filesDirty||!available} onClick={()=>change('sync')}>Синхронизировать uv</button><button className="secondary" disabled={installing||filesDirty||!available} onClick={()=>change('upgrade_all')}>Обновить все зависимости</button></div>
+          <p className="sw-note">Обновление сохраняет ограничения версий в pyproject.toml. Для изменения закреплённой версии используйте «Изменить». Dev-пакеты устанавливаются в среду разработки, отдельно от runtime.</p>
         </section>
+        {view==='environment'&&<ProjectEnvironmentInspector key={project.name} name={project.name} revision={project.status+':'+(project.lock_sha??'')+':'+project.pyproject} disabled={installing||!available}/>}
         <section className="sw-env-job"><h3>Разработка в VS Code</h3>
           <ol><li>Установите расширение Dev Containers в VS Code.</li><li>В корне репозитория выполните <code>docker compose ps python-projects</code>.</li><li>В VS Code: F1 → Dev Containers: Attach to Running Container… → контейнер сервиса <code>python-projects</code>.</li><li>File → Open Folder… → путь ниже.</li></ol>
           <label>Папка проекта<div className="sw-row"><input readOnly value={project.path}/><button className="secondary" onClick={()=>void copy(project.path)}>{copied===project.path?'Скопировано':'Копировать'}</button></div></label>

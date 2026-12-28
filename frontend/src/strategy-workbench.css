@@ -122,3 +122,11 @@
 .sw-project-ide-expanded .sw-project-monaco,.sw-project-ide-expanded .sw-project-textarea{flex:1;height:auto;min-height:220px}
 .sw-window:has(.sw-project-ide-expanded) .sw-top{visibility:hidden}
 @media(max-width:750px){.sw-project-ide-grid{grid-template-columns:minmax(0,1fr)}.sw-project-tree-items{max-height:200px}}
+.sw-package-add{flex-wrap:wrap}
+.sw-package-add input{flex:1;min-width:160px}
+.sw-project-packages .sw-row{flex-wrap:wrap}
+.sw-inspector-checkbox{display:flex!important;align-items:center;gap:6px;white-space:nowrap}
+.sw-inspector-checkbox input{flex:none!important;width:auto!important}
+.sw-inspector-table{max-height:380px;margin:10px 0}
+.sw-inspector-table td{white-space:normal;overflow-wrap:anywhere}
+.sw-lock-hash{display:block;overflow-wrap:anywhere;padding:8px 0}

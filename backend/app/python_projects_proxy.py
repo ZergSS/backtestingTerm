@@ -16,7 +16,7 @@ async def forward(method, suffix="", body=None, params=None):
     if not base:
         raise HTTPException(503, "Python project service not configured")
     try:
-        async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=12 if suffix.endswith("/dependency-tree") else 5, trust_env=False) as client:
             response = await client.request(method, base + "/projects" + suffix,
                                             json=body.model_dump() if body else None, params=params)
         return Response(response.content, status_code=response.status_code, media_type="application/json")
@@ -68,3 +68,13 @@ async def save_file(name: str, body: FileWrite):
 @router.post("/{name}/files")
 async def modify_files(name: str, body: FileAction):
     return await forward("POST", project_path(name) + "/files", body)
+
+
+@router.get("/{name}/environment")
+async def environment(name: str):
+    return await forward("GET", project_path(name) + "/environment")
+
+
+@router.get("/{name}/dependency-tree")
+async def dependency_tree(name: str):
+    return await forward("GET", project_path(name) + "/dependency-tree")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+from email.parser import BytesHeaderParser
 import os
 from pathlib import Path
 import re
@@ -32,18 +33,20 @@ class CreateProject(BaseModel):
     name: str = Field(pattern=NAME)
     python: Literal["3.11", "3.12", "3.13", "3.14"] = "3.12"
     dependencies: list[str] = Field(default_factory=list, max_length=MAX_PACKAGES)
+    dev_dependencies: list[str] = Field(default_factory=list, max_length=MAX_PACKAGES)
 
 
 class PackageAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["add", "remove", "sync"]
+    action: Literal["add", "remove", "sync", "upgrade", "upgrade_all"]
     package: str = Field(default="", max_length=180)
+    group: Literal["runtime", "dev"] = "runtime"
 
 
 def dependencies(values):
     """Only public-index requirement names, extras, and version specifiers."""
     result = {}
-    if len(values) > MAX_PACKAGES:
+    if not isinstance(values, list) or len(values) > MAX_PACKAGES:
         raise ValueError("Too many dependencies")
     for value in values:
         if not isinstance(value, str) or len(value) > 180:
@@ -61,12 +64,17 @@ def dependencies(values):
     return list(result.values())
 
 
-def project_toml(name, version, values):
+def project_toml(name, version, values, dev=None):
     next_version = f"3.{int(version.split('.')[1])+1}"
     lines = ["[project]", f'name = "{name}"', 'version = "0.1.0"',
              f'requires-python = ">={version},<{next_version}"', "dependencies = ["]
     lines += ["    " + json.dumps(x) + "," for x in values]
-    return "\n".join(lines + ["]", "", "[tool.uv]", "package = false", ""])
+    lines += ["]", ""]
+    if dev is not None:
+        lines += ["[dependency-groups]", "dev = ["]
+        lines += ["    " + json.dumps(x) + "," for x in dev]
+        lines += ["]", ""]
+    return "\n".join(lines + ["[tool.uv]", "package = false", ""])
 
 
 def atomic_write(path, data):
@@ -91,6 +99,116 @@ def file_sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def managed_config(path, name, version):
+    config = tomllib.loads(read_small(path / "pyproject.toml"))
+    project = config.get("project", {})
+    if not isinstance(project, dict):
+        raise ValueError("Invalid project metadata")
+    values = dependencies(project.get("dependencies", []))
+    groups = config.get("dependency-groups", {})
+    if not isinstance(groups, dict):
+        raise ValueError("Invalid dependency groups")
+    dev = dependencies(groups.get("dev", []))
+    expected = tomllib.loads(project_toml(name, version, values,
+                                          dev if "dependency-groups" in config else None))
+    # Other tools, groups, URLs, build hooks etc. must not be silently overwritten.
+    normalized = {**config, "project": {**project}}
+    if "dependencies" in project:
+        normalized["project"]["dependencies"] = values
+    if "dependency-groups" in config and "dev" in groups:
+        normalized["dependency-groups"] = {**groups, "dev": dev}
+    if normalized != expected:
+        raise ValueError("Unsupported pyproject changes; use managed project fields")
+    return config, values, dev
+
+
+def uv_options(version):
+    if version not in PYTHONS:
+        raise ValueError("Unsupported Python version")
+    return ["--no-config", "--no-sources", "--no-build",
+            "--default-index", "https://pypi.org/simple", "--python", version]
+
+
+def uv_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("UV_", "PIP_"))}
+    env.update(UV_PYTHON_INSTALL_DIR="/workspace/toolchains", UV_CACHE_DIR="/workspace/cache",
+               UV_NO_PROGRESS="1", UV_COLOR="never", UV_LINK_MODE="copy")
+    return env
+
+
+def installed_inventory(path, version):
+    """Read installed wheel metadata without importing or executing a strategy."""
+    venv = path / ".venv"
+    site = venv / "lib" / ("python" + version) / "site-packages"
+    if any(p.is_symlink() or not p.is_dir() for p in (venv, venv / "lib", site.parent, site)):
+        return {}, None, False
+    info = {}
+    for entry in sorted(site.glob("*.dist-info")):
+        if len(info) >= 2048:
+            raise ValueError("Too many installed packages to inspect")
+        metadata = entry / "METADATA"
+        if entry.is_symlink() or metadata.is_symlink() or not metadata.is_file():
+            continue
+        with metadata.open("rb") as stream:
+            header = BytesHeaderParser().parsebytes(stream.read(128 * 1024))
+        name, installed = header.get("Name"), header.get("Version")
+        if name and installed and len(name) <= 180 and len(installed) <= 80:
+            info[canonicalize_name(name)] = installed
+    patch = None
+    try:
+        for line in read_small(venv / "pyvenv.cfg").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() in ("version", "version_info"):
+                patch = value.strip()[:80]
+                break
+    except (OSError, ValueError):
+        pass
+    return info, patch, True
+
+
+def lock_inventory(path, project):
+    lock = path / "uv.lock"
+    sha = file_sha(lock)
+    if not sha:
+        return {}, None
+    content = tomllib.loads(lock.read_text(encoding="utf-8"))
+    locked = {}
+    for pkg in content.get("package", []):
+        name, version = pkg.get("name"), pkg.get("version")
+        if name and version and canonicalize_name(name) != canonicalize_name(project):
+            locked.setdefault(canonicalize_name(name), set()).add(version)
+    return locked, sha
+
+
+def inspect_environment(path, meta, project_status):
+    config, runtime, dev = managed_config(path, meta["name"], meta["python"])
+    installed, patch, available = installed_inventory(path, meta["python"])
+    locked, sha = lock_inventory(path, meta["name"])
+    declarations = {}
+    for group, values in (("runtime", runtime), ("dev", dev)):
+        for value in values:
+            declarations.setdefault(canonicalize_name(Requirement(value).name), {})[group] = value
+    packages = []
+    for name in sorted(set(installed) | set(declarations)):
+        version = installed.get(name)
+        versions = sorted(locked.get(name, set()))
+        direct = declarations.get(name, {})
+        if version is None:
+            state = "missing"
+        elif not versions:
+            state = "unlocked"
+        elif version not in versions:
+            state = "mismatch"
+        else:
+            state = "installed"
+        packages.append({"name": name, "version": version, "locked_versions": versions,
+                         "requirements": direct, "status": state})
+    return {"python_version": patch, "venv_available": available, "lock_sha": sha,
+            "project_status": project_status, "packages": packages,
+            "consistent": available and bool(sha) and project_status == "ready" and
+                          all(p["status"] == "installed" for p in packages)}
+
+
 class Projects:
     def __init__(self, root, runner=None):
         self.root = Path(root)
@@ -99,6 +217,7 @@ class Projects:
         self.state.mkdir(exist_ok=True)
         self.lock = Lock()
         self.active = None
+        self.inspecting = None
         self.runner = runner or self.run_uv
         for path in self.state.glob("*.json"):
             try:
@@ -145,7 +264,7 @@ class Projects:
                 meta.get("config_sha") != hashlib.sha256(config.encode()).hexdigest() or
                 meta.get("lock_sha") != file_sha(path / "uv.lock")):
             meta = {**meta, "status": "outdated"}
-        return {**meta, "path": str(path), "interpreter": str(path / ".venv/bin/python"),
+        return {"dev_dependencies": [], **meta, "path": str(path), "interpreter": str(path / ".venv/bin/python"),
                 "service": "python-projects", "pyproject": config, "log": tail,
                 "locked": locked}
 
@@ -154,11 +273,12 @@ class Projects:
                 if re.fullmatch(NAME, p.stem)]
 
     def ensure_idle(self):
-        if self.active is not None:
-            raise HTTPException(409, "Another project installation is in progress")
+        if self.active is not None or self.inspecting is not None:
+            raise HTTPException(409, "Another uv operation is in progress")
 
     def create(self, req):
         values = dependencies(req.dependencies)
+        dev = dependencies(req.dev_dependencies)
         with self.lock:
             self.ensure_idle()
             path = self.folder(req.name)
@@ -168,7 +288,7 @@ class Projects:
             (path / "src").mkdir()
             (path / "tests").mkdir()
             (path / ".vscode").mkdir()
-            atomic_write(path / "pyproject.toml", project_toml(req.name, req.python, values))
+            atomic_write(path / "pyproject.toml", project_toml(req.name, req.python, values, dev or None))
             atomic_write(path / ".python-version", req.python + "\n")
             atomic_write(path / ".gitignore", ".venv/\n__pycache__/\n.pytest_cache/\n")
             atomic_write(path / ".vscode/settings.json", json.dumps({
@@ -177,7 +297,8 @@ class Projects:
             atomic_write(path / "src/strategy.py", '"""Strategy entry point; connect an engine after development."""\n')
             atomic_write(path / "README.md", f"# {req.name}\n\nPython {req.python}. Use uv sync --locked.\n")
             meta = {"name": req.name, "python": req.python, "dependencies": values,
-                    "status": "installing", "error": None}
+                    "dev_dependencies": dev, "status": "installing", "error": None,
+                    "last_action": {"action": "create", "package": "", "group": "runtime"}}
             self.start(meta)
         return self.detail(req.name)
 
@@ -188,36 +309,47 @@ class Projects:
             path = self.folder(name)
             # VS Code changes to supported dependency fields may be synchronized;
             # arbitrary uv sources, build hooks, indexes and workspace config are rejected.
-            config = tomllib.loads(read_small(path / "pyproject.toml"))
-            values = dependencies(config.get("project", {}).get("dependencies", []))
-            expected = tomllib.loads(project_toml(name, meta["python"], values))
-            if config != expected:
-                raise ValueError("Unsupported pyproject changes; use managed project fields")
+            config, values, dev = managed_config(path, name, meta["python"])
+            has_dev = "dependency-groups" in config
             mapping = {canonicalize_name(Requirement(x).name): x for x in values}
+            dev_mapping = {canonicalize_name(Requirement(x).name): x for x in dev}
+            selected = mapping if req.group == "runtime" else dev_mapping
+            upgrade = None
             if req.action == "add":
                 item = dependencies([req.package])[0]
-                mapping[canonicalize_name(Requirement(item).name)] = item
+                selected[canonicalize_name(Requirement(item).name)] = item
             elif req.action == "remove":
                 target = canonicalize_name(Requirement(dependencies([req.package])[0]).name)
-                if target not in mapping:
-                    raise ValueError("Package not found")
-                del mapping[target]
+                if target not in selected:
+                    raise ValueError("Package not found in selected group")
+                del selected[target]
+            elif req.action == "upgrade":
+                target = canonicalize_name(Requirement(dependencies([req.package])[0]).name)
+                if target not in selected:
+                    raise ValueError("Upgrade requires a declared package")
+                upgrade = target
             elif req.package:
                 raise ValueError("Unexpected package")
+            elif req.action == "upgrade_all":
+                upgrade = "*"
             values = dependencies(list(mapping.values()))
-            atomic_write(path / "pyproject.toml", project_toml(name, meta["python"], values))
-            meta.update(dependencies=values, status="installing", error=None)
-            self.start(meta)
+            dev = dependencies(list(dev_mapping.values()))
+            if req.action in ("add", "remove"):
+                atomic_write(path / "pyproject.toml", project_toml(
+                    name, meta["python"], values, dev if has_dev or dev else None))
+            meta.update(dependencies=values, dev_dependencies=dev, status="installing", error=None,
+                        last_action={"action": req.action, "package": req.package, "group": req.group})
+            self.start(meta, upgrade)
         return self.detail(name)
 
-    def start(self, meta):
+    def start(self, meta, upgrade=None):
         self.save(meta)
         self.active = meta["name"]
-        Thread(target=self.install, args=(meta,), daemon=True).start()
+        Thread(target=self.install, args=(meta, upgrade), daemon=True).start()
 
-    def install(self, meta):
+    def install(self, meta, upgrade=None):
         try:
-            self.runner(self.folder(meta["name"]), meta["python"], self.state / (meta["name"] + ".log"))
+            self.runner(self.folder(meta["name"]), meta["python"], self.state / (meta["name"] + ".log"), upgrade)
             path = self.folder(meta["name"])
             lock_sha = file_sha(path / "uv.lock")
             if not lock_sha:
@@ -235,17 +367,19 @@ class Projects:
                     self.active = None
 
     @staticmethod
-    def run_uv(path, version, log):
+    def run_uv(path, version, log, upgrade=None):
         # No shell, no user supplied flags, no sdist build or project installation.
         if log.is_symlink() or (path / "uv.lock").is_symlink() or (path / ".venv").is_symlink():
             raise ValueError("Invalid workspace path")
-        options = ["--no-config", "--no-sources", "--no-build",
-                   "--default-index", "https://pypi.org/simple", "--python", version]
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("UV_", "PIP_"))}
-        env.update(UV_PYTHON_INSTALL_DIR="/workspace/toolchains", UV_CACHE_DIR="/workspace/cache",
-                   UV_NO_PROGRESS="1", UV_COLOR="never")
+        options = uv_options(version)
+        env = uv_env()
+        lock_args = ["lock", *options]
+        if upgrade == "*":
+            lock_args.append("--upgrade")
+        elif upgrade:
+            lock_args.extend(["--upgrade-package", upgrade])
         with log.open("wb") as stream:
-            for args in (["lock", *options], ["sync", "--locked", "--no-dev", "--no-install-project", *options]):
+            for args in (lock_args, ["sync", "--locked", "--no-install-project", *options]):
                 stream.write(("uv " + " ".join(args) + "\n").encode())
                 stream.flush()
                 subprocess.run(["uv", *args], cwd=path, env=env, stdout=stream,
@@ -296,7 +430,7 @@ def file_operation(name, operation, *, write=False):
     try:
         with workspace.lock:
             workspace.load(name)
-            if write and workspace.active == name:
+            if write and (workspace.active == name or workspace.inspecting == name):
                 raise HTTPException(409, "Wait for uv installation to finish")
             return operation(workspace.folder(name))
     except FileNotFoundError as exc:
@@ -325,3 +459,46 @@ def write_project_file(name: str, body: files.FileWrite):
 @app.post("/projects/{name}/files")
 def modify_project_files(name: str, body: files.FileAction):
     return file_operation(name, lambda root: files.modify(root, body), write=True)
+
+
+@app.get("/projects/{name}/environment")
+def project_environment(name: str):
+    workspace = manager()
+    with workspace.lock:
+        if workspace.active == name:
+            raise HTTPException(409, "Wait for uv installation to finish")
+        try:
+            meta = workspace.load(name)
+            return inspect_environment(workspace.folder(name), meta, workspace.detail(name)["status"])
+        except (ValueError, OSError) as exc:
+            raise HTTPException(422, "Unable to inspect environment: " + str(exc)[:300]) from exc
+
+
+@app.get("/projects/{name}/dependency-tree")
+def project_dependency_tree(name: str):
+    workspace = manager()
+    with workspace.lock:
+        workspace.ensure_idle()
+        try:
+            meta = workspace.load(name)
+            path = workspace.folder(name)
+            managed_config(path, name, meta["python"])
+            if not file_sha(path / "uv.lock"):
+                raise ValueError("Synchronize the project first")
+        except (ValueError, OSError) as exc:
+            raise HTTPException(422, "Unable to inspect dependency tree: " + str(exc)[:300]) from exc
+        workspace.inspecting = name
+    # Don't hold the state lock during an external process. Mutations
+    # receive an immediate 409, instead of timing out and later executing.
+    try:
+        result = subprocess.run(["uv", "tree", "--locked", "--offline", "--no-python-downloads",
+                                 "--depth", "10", *uv_options(meta["python"])],
+                                cwd=path, env=uv_env(), capture_output=True, timeout=8, check=True)
+        return {"tree": result.stdout.decode("utf-8", "replace")[:65536]}
+    except subprocess.CalledProcessError as exc:
+        raise HTTPException(422, "uv tree: " + exc.stderr.decode("utf-8", "replace")[-1500:]) from exc
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        raise HTTPException(422, "Unable to inspect dependency tree: " + str(exc)[:300]) from exc
+    finally:
+        with workspace.lock:
+            workspace.inspecting = None
