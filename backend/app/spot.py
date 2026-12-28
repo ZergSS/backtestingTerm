@@ -56,8 +56,7 @@ class SpotEngine(TradingEngine):
                 break
         if remaining:
             raise ValueError("Insufficient unreserved base asset")
-        from uuid import uuid4
-        order = Order(uuid4().hex,request,now)
+        order = Order(self.new_order_id(),request,now)
         self.orders.append(order)
         self.active_orders[order.id] = order
         self.sell_allocations[order.id] = allocations
@@ -152,6 +151,9 @@ class SpotEngine(TradingEngine):
     def check_risk(self,notional,leverage):
         if leverage != 1:
             raise ValueError("Spot has no leverage")
+
+    def equity(self):
+        return self.cash + self.units() * (self.mark or D(0))
 
     def snapshot(self):
         state=super().snapshot()

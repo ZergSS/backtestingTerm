@@ -27,15 +27,24 @@ def cell(value):
     return value
 
 
-def csv_rows(fields, rows, metadata):
+def csv_rows(fields, rows, metadata, *, metadata_fields=METADATA_FIELDS):
     """UTF-8 BOM, RFC-style CSV quoting, dot decimal separator."""
     stream = StringIO()
-    columns = (*METADATA_FIELDS, *fields)
+    columns = (*metadata_fields, *fields)
     writer = csv.DictWriter(stream, fieldnames=columns, lineterminator="\r\n")
     writer.writeheader()
     for row in rows:
         writer.writerow({k: cell(row.get(k, metadata.get(k))) for k in columns})
     return stream.getvalue().encode("utf-8-sig")
+
+
+def statistics_rows(result, sample_count):
+    for scope in ("overall", "long", "short"):
+        yield from ({"scope": scope, "metric": k, "value": v}
+                    for k, v in result[scope].items())
+    yield from ({"scope": "account", "metric": k, "value": v}
+                for k, v in result.items() if k not in ("overall", "long", "short", "curve"))
+    yield {"scope": "account", "metric": "sample_count", "value": sample_count}
 
 
 def export_csv(kind, trades, points, initial_balance, metadata, annual_periods=365, timezone="UTC"):
@@ -46,11 +55,6 @@ def export_csv(kind, trades, points, initial_balance, metadata, annual_periods=3
         return csv_rows(EQUITY_FIELDS, equity_statistics(points)["curve"], metadata)
     if kind == "statistics":
         result = report(trades, points, initial_balance, annual_periods, timezone)
-        rows = []
-        for scope in ("overall", "long", "short"):
-            rows.extend({"scope": scope, "metric": k, "value": v} for k, v in result[scope].items())
-        rows.extend({"scope": "account", "metric": k, "value": v}
-                    for k, v in result.items() if k not in ("overall", "long", "short", "curve"))
-        rows.append({"scope": "account", "metric": "sample_count", "value": len(points)})
-        return csv_rows(("scope", "metric", "value"), rows, metadata)
+        return csv_rows(("scope", "metric", "value"), statistics_rows(result, len(points)), metadata)
     raise ValueError("Unsupported export kind")
+

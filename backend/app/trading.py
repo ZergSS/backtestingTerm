@@ -126,6 +126,7 @@ class TradingEngine:
 
     def __init__(self, config: AccountConfig, now: datetime, mark: Decimal | None = None):
         self.config = config
+        self.order_id_factory = lambda: uuid4().hex
         self.cash = config.balance
         self.mark = mark
         self.mark_price = None
@@ -256,6 +257,9 @@ class TradingEngine:
     def pending(self):
         return next(iter(self.active_orders.values()), None)
 
+    def new_order_id(self):
+        return self.order_id_factory()
+
     def submit(self, request: OrderRequest, now: datetime):
         if len(self.positions) + len(self.pending_orders()) >= 100:
             raise ValueError("Maximum 100 active lots and orders")
@@ -275,7 +279,7 @@ class TradingEngine:
             self.check_quantity(self.quantity_for(request, reference), reference, request.kind)
             sl, tp = resolve_protection(request, request.side, reference, request.leverage, request.margin, request.margin * request.leverage / reference)
             self._validate_levels(request.side, reference, sl, tp)
-        order = Order(uuid4().hex, request, now)
+        order = Order(self.new_order_id(), request, now)
         self.orders.append(order)
         self.active_orders[order.id] = order
         return order
@@ -608,16 +612,24 @@ class TradingEngine:
                     if self.config.margin_mode == 'cross':
                         self.settle_deficit()
 
+    def _valuation(self, p):
+        valuation = self.mark_price if self.config.historical_risk and self.mark_price is not None else self.mark
+        pnl = (valuation - p.entry) * p.quantity * (1 if p.side == "long" else -1) if valuation is not None else D(0)
+        value = p.margin + pnl - p.funding_paid
+        return pnl, value if self.config.margin_mode == "cross" else max(D(0), value)
+
+    def equity(self):
+        """Mark-to-market equity without serializing orders or trade history."""
+        return self.cash + sum((self._valuation(p)[1] for p in self.positions.values()), D(0))
+
     def snapshot(self):
         positions = []
         unrealized = D(0)
         collateral = D(0)
         for p in self.positions.values():
-            valuation = self.mark_price if self.config.historical_risk and self.mark_price is not None else self.mark
-            pnl = (valuation - p.entry) * p.quantity * (1 if p.side == "long" else -1) if valuation is not None else D(0)
+            pnl, value = self._valuation(p)
             unrealized += pnl
-            value = p.margin+pnl-p.funding_paid
-            collateral += value if self.config.margin_mode=='cross' else max(D(0),value)
+            collateral += value
             positions.append({**asdict(p), "liquidation_price": self.liquidation_price(p) if self.config.margin_mode=="isolated" else None, "breakeven_price": self.breakeven(p), "maintenance_rate": self.tier(p.entry*p.quantity).maintenance_rate, "unrealized_pnl": pnl,
                               "close_pending": p.order_id in self.close_requests})
         pending = self.pending_orders()

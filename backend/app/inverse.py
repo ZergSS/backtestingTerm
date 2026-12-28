@@ -1,7 +1,6 @@
 """Inverse USD contracts, settled in the underlying coin."""
 from dataclasses import asdict
 from decimal import Decimal as D, ROUND_DOWN, ROUND_UP
-from uuid import uuid4
 
 from app.trading import TradingEngine, Order, OrderRequest, Position
 
@@ -55,7 +54,7 @@ class InverseEngine(TradingEngine):
         qty=self.quantity_for(r,ref)
         self.check_quantity(qty,ref,r.kind)
         self._validate_levels(r.side,ref,*self.levels(r,ref,qty/ref/r.leverage,qty))
-        order=Order(uuid4().hex,r,now)
+        order=Order(self.new_order_id(),r,now)
         self.orders.append(order)
         self.active_orders[order.id]=order
         return order
@@ -158,6 +157,13 @@ class InverseEngine(TradingEngine):
             p.quantity-=qty
             p.margin-=margin
             p.entry_fee-=entry_fee
+
+    def equity(self):
+        collateral = D(0)
+        for p in self.positions.values():
+            pnl = self.pnl(p, self.mark) if self.mark else D(0)
+            collateral += max(D(0), p.margin + pnl)
+        return self.cash + collateral
 
     def snapshot(self):
         state=super().snapshot()

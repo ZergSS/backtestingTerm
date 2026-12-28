@@ -1,7 +1,6 @@
 """Scenario MOEX futures model: fixed GO and tick value, no historical clearing."""
 from dataclasses import asdict
 from decimal import Decimal as D, ROUND_DOWN, ROUND_UP
-from uuid import uuid4
 
 from app.trading import TradingEngine, Order, OrderRequest, Position
 
@@ -70,7 +69,7 @@ class MoexFuturesEngine(TradingEngine):
         self.validate_request(r,ref)
         if self.required(r)+r.margin*ref*self.multiplier*self.reserve_rate()>self.available():
             raise ValueError("Insufficient guarantee margin")
-        order=Order(uuid4().hex,r,now)
+        order=Order(self.new_order_id(),r,now)
         self.orders.append(order)
         self.active_orders[order.id]=order
         return order
@@ -156,6 +155,11 @@ class MoexFuturesEngine(TradingEngine):
             p.quantity-=qty
             p.margin-=margin
             p.entry_fee-=entry_fee
+
+    def equity(self):
+        total = sum((self.pnl(p, self.mark) for p in self.positions.values()), D(0)) if self.mark is not None else D(0)
+        go = sum((p.margin for p in self.positions.values()), D(0))
+        return self.cash + go + total
 
     def snapshot(self):
         state=super().snapshot()
