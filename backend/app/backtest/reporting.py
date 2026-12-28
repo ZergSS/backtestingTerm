@@ -6,12 +6,13 @@ from datetime import datetime
 from decimal import Context, Decimal as D, ROUND_HALF_EVEN, localcontext
 import json
 from pathlib import Path
+from io import StringIO
 
 from app.backtest.runner import BacktestRun
 from app.models.market import Exchange
 from app.statistics import report
 from app.statistics_export import (
-    EQUITY_FIELDS, METADATA_FIELDS, TRADE_FIELDS, csv_rows, statistics_rows,
+    EQUITY_FIELDS, METADATA_FIELDS, TRADE_FIELDS, write_csv_rows, statistics_rows,
 )
 from app.trading import AccountConfig
 
@@ -35,6 +36,41 @@ def _json_value(value):
     if isinstance(value, datetime):
         return value.isoformat()
     raise TypeError(f"Unsupported report value: {type(value).__name__}")
+
+
+def json_chunks(value):
+    """Serialize canonical JSON in bounded batches (including million-point arrays)."""
+    def encode(v):
+        return json.dumps(v, default=_json_value, allow_nan=False, sort_keys=True,
+                          ensure_ascii=False, separators=(",",":")).encode("utf-8")
+    if isinstance(value,dict):
+        yield b"{"
+        for i,key in enumerate(sorted(value)):
+            if i: yield b","
+            yield encode(key)+b":"
+            yield from json_chunks(value[key])
+        yield b"}"
+    elif isinstance(value,(list,tuple)):
+        yield b"["
+        for i in range(0,len(value),2048):
+            if i: yield b","
+            yield encode(value[i:i+2048])[1:-1]
+        yield b"]"
+    else:
+        yield encode(value)
+
+
+def report_preview(payload, max_points=5000):
+    """Exact statistics and trades, with a bounded equity chart, no other bulky arrays."""
+    stats=payload["statistics"]
+    curve=stats["curve"]
+    stride=max(1,(len(curve)+max_points-3)//(max_points-1))
+    sampled=curve[::stride]
+    if curve and sampled[-1]!=curve[-1]:
+        sampled.append(curve[-1])
+    return {"metadata":payload["metadata"],"account":payload["account"],
+            "execution":payload["execution"],"statistics":{**stats,"curve":sampled},
+            "trades":payload["trades"]}
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +100,11 @@ class BacktestReport:
                           sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     def csv(self, kind: str) -> bytes:
+        stream=StringIO()
+        self.write_csv(kind,stream)
+        return stream.getvalue().encode("utf-8-sig")
+
+    def write_csv(self, kind: str, stream):
         meta = self.metadata
         if kind == "trades":
             fields, rows = ("execution_number", *TRADE_FIELDS), self.trades
@@ -88,7 +129,7 @@ class BacktestReport:
                     for c in self.commands)
         else:
             raise ValueError("Unsupported backtest export kind")
-        return csv_rows(fields, rows, meta, metadata_fields=BACKTEST_METADATA_FIELDS)
+        write_csv_rows(stream, fields, rows, meta, metadata_fields=BACKTEST_METADATA_FIELDS)
 
 
 def build_report(run: BacktestRun) -> BacktestReport:
@@ -158,7 +199,7 @@ def build_report(run: BacktestRun) -> BacktestReport:
             report_schema_version=REPORT_SCHEMA_VERSION, dataset_id=run.dataset_id,
             input_id=run.input_id, run_id=run.run_id, execution_version=run.execution_version,
             exchange=exchange.value, market=run.instrument.market, symbol=run.instrument.symbol,
-            base_timeframe=run.base_timeframe.value, signal_timeframe=run.base_timeframe.value,
+            base_timeframe=run.base_timeframe.value, signal_timeframe=run.effective_signal_timeframe.value,
             currency=currency, warmup_start=run.warmup_start, start=run.start, end=run.end,
             observed_through=run.observed_through, as_of=run.observed_through,
             warmup_bars=run.warmup_bars, processed_bars=run.processed_bars,
@@ -179,9 +220,9 @@ def write_report_directory(result: BacktestReport, directory: str | Path):
     for name in names:
         if (directory/name).exists():
             raise FileExistsError(directory/name)
-    with (directory/"report.json").open("x", encoding="utf-8") as file:
-        json.dump(result.payload(), file, default=_json_value, allow_nan=False,
-                  sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    with (directory/"report.json").open("xb") as file:
+        for chunk in json_chunks(result.payload()):
+            file.write(chunk)
     for kind in CSV_KINDS:
-        with (directory/f"{kind}.csv").open("xb") as file:
-            file.write(result.csv(kind))
+        with (directory/f"{kind}.csv").open("x", encoding="utf-8-sig", newline="") as file:
+            result.write_csv(kind,file)

@@ -1,14 +1,15 @@
 import {useEffect,useState} from 'react';
+import {metricLabels,type MetricKey} from './metric-labels';
 
 type Value=string|number|null;
 type Metrics=Record<string,Value>;
 type Point={time:string;equity:Value;balance:Value;drawdown:Value;drawdown_pct:Value};
 type Report={overall:Metrics;long:Metrics;short:Metrics;curve:Point[];sample_count:number;initial_balance:Value;final_equity:Value;return_pct:Value;max_drawdown:Value;max_drawdown_pct:Value;recovery_factor:Value;sharpe_ratio:Value;sortino_ratio:Value;daily_return_count:number;annual_periods:number};
 const format=(v:Value|undefined,d=4)=>v==null?'—':Number(v).toLocaleString('ru-RU',{maximumFractionDigits:d});
-const groups:[string,[string,string][]][]=[
-  ['Доходность',[['net_profit','Чистая прибыль'],['gross_profit','Сумма прибыльных закрытий'],['gross_loss','Сумма убыточных закрытий'],['expectancy','Средний результат'],['profit_factor','Profit Factor'],['payoff_ratio','Payoff Ratio']]],
-  ['Сделки',[['trade_count','Закрытий'],['wins','Прибыльных'],['losses','Убыточных'],['breakeven','Безубыточных'],['win_rate','Win Rate, %'],['average_win','Средняя прибыль'],['average_loss','Средний убыток'],['largest_win','Максимальная прибыль'],['largest_loss','Максимальный убыток'],['max_consecutive_wins','Серия выигрышей'],['max_consecutive_losses','Серия убытков'],['average_duration_seconds','Среднее удержание, сек.']]],
-  ['Риски и расходы',[['average_mae','Средний MAE'],['average_mfe','Средний MFE'],['maximum_mae','Максимальный MAE'],['maximum_mfe','Максимальный MFE'],['excursion_count','Закрытий с MAE/MFE'],['commissions','Комиссии закрытых объёмов'],['funding','Funding закрытых объёмов']]]
+const groups:[string,MetricKey[]][]=[
+  ['Доходность',['net_profit','gross_profit','gross_loss','expectancy','profit_factor','payoff_ratio']],
+  ['Сделки',['trade_count','wins','losses','breakeven','win_rate','average_win','average_loss','largest_win','largest_loss','max_consecutive_wins','max_consecutive_losses','average_duration_seconds']],
+  ['Риски и расходы',['average_mae','average_mfe','maximum_mae','maximum_mfe','excursion_count','commissions','funding']]
 ];
 
 function Curve({points,drawdown=false,currency}:{points:Point[];drawdown?:boolean;currency:string}){
@@ -26,8 +27,8 @@ function Curve({points,drawdown=false,currency}:{points:Point[];drawdown?:boolea
   const index=hover===null?points.length-1:Math.min(hover,points.length-1);
   const selected=points[index];
   return <section className="stats-chart">
-    <h3>{drawdown?'Просадка':'Капитал и баланс'} · {currency}</h3>
-    <div className="stats-legend">{keys.map((k,i)=><span key={k} style={{color:colors[i]}}>{k==='equity'?'Equity':k==='balance'?'Balance':'Drawdown'}: {format(selected[k],8)}</span>)}<span>{new Date(selected.time).toISOString().slice(0,16).replace('T',' ')} UTC</span></div>
+    <h3>{drawdown?'Просадка (Drawdown)':'Капитал и баланс (Equity & Balance)'} · {currency}</h3>
+    <div className="stats-legend">{keys.map((k,i)=><span key={k} style={{color:colors[i]}}>{metricLabels[k]}: {format(selected[k],8)}</span>)}<span>{new Date(selected.time).toISOString().slice(0,16).replace('T',' ')} UTC</span></div>
     <svg viewBox={`0 0 ${w} ${h}`} role="img" aria-label={drawdown?'График просадки':'График капитала и баланса'} onPointerLeave={()=>setHover(null)} onPointerMove={e=>{
       const rect=e.currentTarget.getBoundingClientRect();
       const xx=(e.clientX-rect.left)/rect.width*w;
@@ -73,9 +74,9 @@ export function TradingStatistics({session,current,currency,spot}:{session:strin
     {error&&<p role="alert">{error}</p>}
     {view==='export'&&<section className="stats-chart"><h3>Выгрузка полного отчёта</h3><p>Каждый файл содержит актуальный снимок Replay на момент запроса, включая инструмент, валюту и виртуальное время. История капитала выгружается без прореживания.</p><div className="stats-toolbar">{[['trades','Журнал сделок'],['equity','История капитала'],['statistics','Сводные показатели']].map(([kind,label])=><button key={kind} className="secondary" disabled={exporting!==null} onClick={()=>void download(kind)}>{exporting===kind?'Выгрузка…':label+' · CSV'}</button>)}</div><p className="stats-note">UTF-8 BOM, разделитель — запятая, десятичный знак — точка. В Excel при необходимости используйте импорт CSV.</p></section>}
     {data&&<>
-      {view==='overview'&&<><div className="stats-kpis">{[['Чистая прибыль',data.overall.net_profit,currency],['Капитал',data.final_equity,currency],['Доходность',data.return_pct,'%'],['Max Drawdown',data.max_drawdown_pct,'%'],['Win Rate',data.overall.win_rate,'%'],['Profit Factor',data.overall.profit_factor,'']].map(([label,v,unit])=><article key={String(label)}><small>{label}</small><strong>{format(v)} {unit}</strong></article>)}</div><Curve points={data.curve} currency={currency}/><Curve points={data.curve} currency={currency} drawdown/></>}
-      {view==='metrics'&&<div className="stats-table-wrap"><table className="stats-table"><thead><tr><th>Показатель</th><th>Все</th><th>{spot?'BUY':'LONG'}</th>{!spot&&<th>SHORT</th>}</tr></thead><tbody>{groups.map(([group,rows])=>rows.map(([key,label],i)=><tr key={key} className={i===0?'stats-group-start':''}><th>{i===0&&<small>{group} · </small>}{label}</th><td>{format(data.overall[key],8)}</td><td>{format(data.long[key],8)}</td>{!spot&&<td>{format(data.short[key],8)}</td>}</tr>))}</tbody></table></div>}
-      {view==='risk'&&<><div className="stats-kpis">{[['Sharpe',data.sharpe_ratio],['Sortino',data.sortino_ratio],['Recovery Factor',data.recovery_factor],['Max Drawdown',data.max_drawdown],['Средний MAE',data.overall.average_mae],['Средний MFE',data.overall.average_mfe]].map(([label,v])=><article key={String(label)}><small>{label}</small><strong>{format(v,8)}</strong></article>)}</div><Curve points={data.curve} currency={currency} drawdown/><small>Дневных доходностей: {data.daily_return_count} · годовой множитель: {data.annual_periods} · Rf = 0.</small></>}
+      {view==='overview'&&<><div className="stats-kpis">{[[metricLabels.net_profit,data.overall.net_profit,currency],[metricLabels.final_equity,data.final_equity,currency],[metricLabels.return_pct.replace(/, %$/,''),data.return_pct,'%'],[metricLabels.max_drawdown_pct.replace(/, %$/,''),data.max_drawdown_pct,'%'],[metricLabels.win_rate.replace(/, %$/,''),data.overall.win_rate,'%'],[metricLabels.profit_factor,data.overall.profit_factor,'']].map(([label,v,unit])=><article key={String(label)}><small>{label}</small><strong>{format(v)} {unit}</strong></article>)}</div><Curve points={data.curve} currency={currency}/><Curve points={data.curve} currency={currency} drawdown/></>}
+      {view==='metrics'&&<div className="stats-table-wrap"><table className="stats-table"><thead><tr><th>Показатель (Metric)</th><th>Все (All)</th><th>{spot?'Покупка (Buy)':'Лонг (Long)'}</th>{!spot&&<th>Шорт (Short)</th>}</tr></thead><tbody>{groups.map(([group,rows])=>rows.map((key,i)=><tr key={key} className={i===0?'stats-group-start':''}><th>{i===0&&<small>{group} · </small>}{metricLabels[key]}</th><td>{format(data.overall[key],8)}</td><td>{format(data.long[key],8)}</td>{!spot&&<td>{format(data.short[key],8)}</td>}</tr>))}</tbody></table></div>}
+      {view==='risk'&&<><div className="stats-kpis">{[[metricLabels.sharpe_ratio,data.sharpe_ratio],[metricLabels.sortino_ratio,data.sortino_ratio],[metricLabels.recovery_factor,data.recovery_factor],[metricLabels.max_drawdown,data.max_drawdown],[metricLabels.average_mae,data.overall.average_mae],[metricLabels.average_mfe,data.overall.average_mfe]].map(([label,v])=><article key={String(label)}><small>{label}</small><strong>{format(v,8)}</strong></article>)}</div><Curve points={data.curve} currency={currency} drawdown/><small>{metricLabels.daily_return_count}: {data.daily_return_count} · {metricLabels.annual_periods}: {data.annual_periods} · Rf = 0.</small></>}
       <p className="stats-note">Закрытия включают частичные исполнения. Доходность учитывает открытые позиции; чистая прибыль — только закрытые объёмы. Просадка по базовым свечам, MAE/MFE — консервативная оценка. Точек истории: {data.sample_count}. «—» означает неопределённый показатель.</p>
     </>}
   </section>;

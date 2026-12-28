@@ -8,11 +8,33 @@ permissions:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: backtesting_test
+          POSTGRES_USER: backtesting
+          POSTGRES_PASSWORD: local_ci_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U backtesting -d backtesting_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_DB: backtesting_test
+      POSTGRES_USER: backtesting
+      POSTGRES_PASSWORD: local_ci_only
+      WORKBENCH_TEST_POSTGRES: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.12
       - run: uv sync
+        working-directory: backend
+      - run: uv run alembic upgrade head
         working-directory: backend
       - run: uv run pytest -q
         working-directory: backend
@@ -24,6 +46,8 @@ jobs:
         with:
           node-version: '22'
       - run: npm install
+        working-directory: frontend
+      - run: npm test
         working-directory: frontend
       - run: npm run build
         working-directory: frontend

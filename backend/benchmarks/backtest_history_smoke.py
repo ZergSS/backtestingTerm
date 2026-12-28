@@ -18,7 +18,7 @@ from app.cache.candles import CandleCache
 from app.market_data.loader import HistoryLoader
 from app.providers.bybit import BybitProvider
 from app.providers.moex import MoexProvider
-from app.providers.network import ReliableTransport, RequestPacer
+from app.providers.network import ReliableTransport, RequestPacer, bybit_verify
 from app.trading import AccountConfig, OrderRequest
 
 
@@ -54,6 +54,8 @@ async def run(args):
     context = ssl.create_default_context(cafile=certifi.where())
     if not bybit and os.getenv("MOEX_CA_BUNDLE"):
         context.load_verify_locations(cafile=os.environ["MOEX_CA_BUNDLE"])
+    if bybit:
+        context = bybit_verify(context)
     t = perf_counter()
     async with httpx.AsyncClient(
         base_url="https://api.bybit.com" if bybit else "https://iss.moex.com",

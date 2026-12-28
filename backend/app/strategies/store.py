@@ -1,0 +1,256 @@
+"""PostgreSQL strategy revisions and durable backtest jobs.
+
+All public operations use short transactions. A run references an immutable
+revision. Large frozen input/report bytes are separate from list projections.
+"""
+from datetime import UTC, datetime
+from uuid import uuid4
+
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import JSONB
+
+from app.strategies.models import RunRequest, StrategyDraft
+
+metadata=sa.MetaData()
+json_type=sa.JSON().with_variant(JSONB(),"postgresql")
+strategies=sa.Table("strategies",metadata,
+    sa.Column("id",sa.String(32),primary_key=True),
+    sa.Column("name",sa.String(100),nullable=False),
+    sa.Column("kind",sa.String(10),nullable=False),
+    sa.Column("revision",sa.Integer,nullable=False),
+    sa.Column("archived",sa.Boolean,nullable=False,server_default=sa.false()),
+    sa.Column("created_at",sa.DateTime(timezone=True),nullable=False),
+    sa.Column("updated_at",sa.DateTime(timezone=True),nullable=False))
+revisions=sa.Table("strategy_revisions",metadata,
+    sa.Column("strategy_id",sa.String(32),sa.ForeignKey("strategies.id"),primary_key=True),
+    sa.Column("revision",sa.Integer,primary_key=True),
+    sa.Column("payload",json_type,nullable=False),
+    sa.Column("created_at",sa.DateTime(timezone=True),nullable=False))
+runs=sa.Table("strategy_runs",metadata,
+    sa.Column("id",sa.String(32),primary_key=True),
+    sa.Column("strategy_id",sa.String(32),nullable=False),
+    sa.Column("revision",sa.Integer,nullable=False),
+    sa.Column("status",sa.String(16),nullable=False),
+    sa.Column("request",json_type,nullable=False),
+    sa.Column("created_at",sa.DateTime(timezone=True),nullable=False),
+    sa.Column("updated_at",sa.DateTime(timezone=True),nullable=False),
+    sa.Column("cancel_requested",sa.Boolean,nullable=False,server_default=sa.false()),
+    sa.Column("processed_bars",sa.Integer,nullable=False,server_default="0"),
+    sa.Column("total_bars",sa.Integer,nullable=True),
+    sa.Column("error",sa.String(2000),nullable=True),
+    sa.Column("summary",json_type,nullable=True),
+    sa.Column("input_gzip",sa.LargeBinary,nullable=True),
+    sa.Column("report_gzip",sa.LargeBinary,nullable=True),
+    sa.ForeignKeyConstraint(["strategy_id","revision"],["strategy_revisions.strategy_id","strategy_revisions.revision"]),
+    sa.CheckConstraint("status IN ('queued','preparing','running','reporting','completed','failed','cancelled')",
+                       name="ck_strategy_run_status"))
+exports=sa.Table("strategy_run_exports",metadata,
+    sa.Column("run_id",sa.String(32),sa.ForeignKey("strategy_runs.id"),primary_key=True),
+    sa.Column("kind",sa.String(20),primary_key=True),
+    sa.Column("payload_gzip",sa.LargeBinary,nullable=False))
+sa.Index("ix_strategy_runs_status_created",runs.c.status,runs.c.created_at)
+sa.Index("ix_strategy_runs_strategy_created",runs.c.strategy_id,runs.c.created_at)
+
+ACTIVE=("queued","preparing","running","reporting")
+WORKING=ACTIVE[1:]
+RUN_FIELDS=tuple(c for c in runs.c if c.name not in ("input_gzip","report_gzip"))
+
+
+class NotFound(Exception): pass
+class Conflict(Exception): pass
+class QueueFull(Exception): pass
+
+
+def now():
+    return datetime.now(UTC)
+
+
+def dumped(draft:StrategyDraft):
+    return draft.model_dump(mode="json")
+
+
+class StrategyStore:
+    def __init__(self,engine):
+        self.engine=engine
+
+    async def create(self,draft:StrategyDraft):
+        key=uuid4().hex; stamp=now()
+        row=dict(id=key,name=draft.title,kind=draft.kind,revision=1,archived=False,
+                 created_at=stamp,updated_at=stamp)
+        async with self.engine.begin() as conn:
+            await conn.execute(strategies.insert().values(**row))
+            await conn.execute(revisions.insert().values(strategy_id=key,revision=1,
+                                                         payload=dumped(draft),created_at=stamp))
+        return {**row,"draft":dumped(draft)}
+
+    async def list_strategies(self,limit=100,offset=0):
+        async with self.engine.connect() as conn:
+            query=sa.select(strategies).where(strategies.c.archived==False).order_by(
+                strategies.c.updated_at.desc(),strategies.c.id).limit(limit).offset(offset)
+            return [dict(row) for row in (await conn.execute(query)).mappings()]
+
+    async def get(self,key,version=None):
+        async with self.engine.connect() as conn:
+            row=(await conn.execute(sa.select(strategies).where(strategies.c.id==key))).mappings().one_or_none()
+            if row is None: raise NotFound("Strategy not found")
+            selected=row["revision"] if version is None else version
+            rev=(await conn.execute(sa.select(revisions).where(revisions.c.strategy_id==key,
+                revisions.c.revision==selected))).mappings().one_or_none()
+            if rev is None: raise NotFound("Revision not found")
+            return {**dict(row),"selected_revision":selected,"draft":rev["payload"],
+                    "revision_created_at":rev["created_at"]}
+
+    async def list_revisions(self,key,limit=100,offset=0):
+        await self.get(key)
+        async with self.engine.connect() as conn:
+            query=sa.select(revisions.c.revision,revisions.c.created_at).where(
+                revisions.c.strategy_id==key).order_by(revisions.c.revision.desc()).limit(limit).offset(offset)
+            return [dict(row) for row in (await conn.execute(query)).mappings()]
+
+    async def revise(self,key,expected,draft):
+        async with self.engine.begin() as conn:
+            row=(await conn.execute(sa.select(strategies).where(strategies.c.id==key)
+                                    .with_for_update())).mappings().one_or_none()
+            if row is None: raise NotFound("Strategy not found")
+            if row["archived"] or row["revision"]!=expected:
+                raise Conflict("Strategy changed or archived; reload it")
+            version=expected+1; stamp=now()
+            await conn.execute(revisions.insert().values(strategy_id=key,revision=version,
+                                                         payload=dumped(draft),created_at=stamp))
+            await conn.execute(strategies.update().where(strategies.c.id==key).values(
+                revision=version,name=draft.title,kind=draft.kind,updated_at=stamp))
+        return await self.get(key,version)
+
+    async def archive(self,key):
+        async with self.engine.begin() as conn:
+            result=await conn.execute(strategies.update().where(strategies.c.id==key)
+                                      .values(archived=True,updated_at=now()))
+            if result.rowcount!=1: raise NotFound("Strategy not found")
+
+    async def enqueue(self,request:RunRequest,capacity=4):
+        async with self.engine.begin() as conn:
+            # Serialize queue-capacity checks in PostgreSQL, even with concurrent requests.
+            if conn.dialect.name=="postgresql":
+                await conn.execute(sa.text("SELECT pg_advisory_xact_lock(68130271)"))
+            row=(await conn.execute(sa.select(strategies.c.archived,revisions.c.payload)
+                .join(revisions,strategies.c.id==revisions.c.strategy_id)
+                .where(strategies.c.id==request.strategy_id,revisions.c.revision==request.revision)
+                .with_for_update())).mappings().one_or_none()
+            if row is None: raise NotFound("Strategy revision not found")
+            if row["archived"]: raise Conflict("Strategy is archived")
+            if row["payload"]["kind"]!="visual":
+                raise Conflict("Python editor execution requires the isolated runner (not enabled yet)")
+            from app.strategies.visual import VisualStrategyDefinition
+            definition=VisualStrategyDefinition.model_validate(row["payload"]["definition"])
+            if definition.signal_timeframe.value=="30s":
+                raise Conflict("30s signals require 30s base history")
+            if request.instrument.market=="spot" and (definition.short_entry or definition.risk.leverage!=1):
+                raise Conflict("Spot strategies must be long-only with leverage 1")
+            if request.instrument.market=="futures" and definition.risk.leverage!=1:
+                raise Conflict("MOEX futures use contract guarantee margin, not leverage")
+            if definition.risk.leverage>request.config.max_leverage:
+                raise Conflict("Strategy leverage exceeds account limit")
+            count=(await conn.execute(sa.select(sa.func.count()).select_from(runs)
+                .where(runs.c.status.in_(ACTIVE)))).scalar_one()
+            if count>=capacity: raise QueueFull("Backtest queue is full")
+            key=uuid4().hex; stamp=now()
+            await conn.execute(runs.insert().values(id=key,strategy_id=request.strategy_id,
+                revision=request.revision,status="queued",request=request.model_dump(mode="json"),
+                created_at=stamp,updated_at=stamp,cancel_requested=False,processed_bars=0))
+        return await self.get_run(key)
+
+    async def list_runs(self,strategy_id=None,limit=50,offset=0):
+        query=sa.select(*RUN_FIELDS)
+        if strategy_id: query=query.where(runs.c.strategy_id==strategy_id)
+        async with self.engine.connect() as conn:
+            return [dict(row) for row in (await conn.execute(query.order_by(
+                runs.c.created_at.desc(),runs.c.id).limit(limit).offset(offset))).mappings()]
+
+    async def get_run(self,key):
+        async with self.engine.connect() as conn:
+            row=(await conn.execute(sa.select(*RUN_FIELDS).where(runs.c.id==key))).mappings().one_or_none()
+            if row is None: raise NotFound("Run not found")
+            return dict(row)
+
+    async def claim(self):
+        async with self.engine.begin() as conn:
+            query=sa.select(*RUN_FIELDS,revisions.c.payload.label("draft")).join(revisions,
+                sa.and_(runs.c.strategy_id==revisions.c.strategy_id,runs.c.revision==revisions.c.revision)
+                ).where(runs.c.status=="queued",runs.c.cancel_requested==False).order_by(
+                runs.c.created_at,runs.c.id).limit(1).with_for_update(skip_locked=True)
+            row=(await conn.execute(query)).mappings().one_or_none()
+            if row is None: return None
+            result=await conn.execute(runs.update().where(runs.c.id==row["id"],runs.c.status=="queued")
+                .values(status="preparing",updated_at=now()))
+            if result.rowcount!=1: return None
+            return {**dict(row),"status":"preparing"}
+
+    async def recover(self):
+        """One worker per local deployment; queued jobs survive restart."""
+        async with self.engine.begin() as conn:
+            await conn.execute(runs.update().where(runs.c.status.in_(WORKING),
+                runs.c.cancel_requested==True).values(status="cancelled",updated_at=now()))
+            await conn.execute(runs.update().where(runs.c.status.in_(WORKING)).values(
+                status="failed",error="Worker restarted before run completed; submit a new run",updated_at=now()))
+
+    async def transition(self,key,expected,status,**values):
+        async with self.engine.begin() as conn:
+            result=await conn.execute(runs.update().where(runs.c.id==key,runs.c.status==expected,
+                runs.c.cancel_requested==False).values(status=status,updated_at=now(),**values))
+            return result.rowcount==1
+
+    async def complete(self,key,summary,report_gzip,csv_gzip,processed):
+        async with self.engine.begin() as conn:
+            result=await conn.execute(runs.update().where(runs.c.id==key,
+                runs.c.status=="reporting",runs.c.cancel_requested==False).values(
+                status="completed",summary=summary,report_gzip=report_gzip,
+                processed_bars=processed,updated_at=now()))
+            if result.rowcount!=1: return False
+            await conn.execute(exports.insert(),[
+                dict(run_id=key,kind=kind,payload_gzip=payload) for kind,payload in csv_gzip.items()])
+            return True
+
+    async def progress(self,key,processed):
+        async with self.engine.begin() as conn:
+            await conn.execute(runs.update().where(runs.c.id==key,runs.c.status=="running")
+                               .values(processed_bars=processed,updated_at=now()))
+
+    async def finish_error(self,key,error,cancelled=False):
+        async with self.engine.begin() as conn:
+            row=(await conn.execute(sa.select(runs.c.status,runs.c.cancel_requested)
+                .where(runs.c.id==key).with_for_update())).mappings().one_or_none()
+            if not row or row["status"] not in WORKING: return
+            cancelled=cancelled or row["cancel_requested"]
+            await conn.execute(runs.update().where(runs.c.id==key).values(
+                status="cancelled" if cancelled else "failed",error=None if cancelled else error[:2000],
+                updated_at=now()))
+
+    async def request_cancel(self,key):
+        async with self.engine.begin() as conn:
+            row=(await conn.execute(sa.select(runs.c.status).where(runs.c.id==key)
+                                    .with_for_update())).scalar_one_or_none()
+            if row is None: raise NotFound("Run not found")
+            if row not in ACTIVE: raise Conflict("Run already finished")
+            values=dict(cancel_requested=True,updated_at=now())
+            if row=="queued": values["status"]="cancelled"
+            await conn.execute(runs.update().where(runs.c.id==key).values(**values))
+        return await self.get_run(key)
+
+    async def artifact(self,key,kind):
+        if kind.startswith("csv:") or kind=="preview":
+            export_kind=kind[4:] if kind.startswith("csv:") else kind
+            async with self.engine.connect() as conn:
+                row=(await conn.execute(sa.select(runs.c.status,exports.c.payload_gzip)
+                    .outerjoin(exports,sa.and_(exports.c.run_id==runs.c.id,exports.c.kind==export_kind))
+                    .where(runs.c.id==key))).one_or_none()
+                if row is None: raise NotFound("Run not found")
+                if row[0]!="completed" or row[1] is None: raise Conflict("Artifact not available")
+                return row[1]
+        col={"input":runs.c.input_gzip,"report":runs.c.report_gzip}.get(kind)
+        if col is None: raise ValueError("Unknown artifact")
+        async with self.engine.connect() as conn:
+            row=(await conn.execute(sa.select(runs.c.status,col).where(runs.c.id==key))).one_or_none()
+            if row is None: raise NotFound("Run not found")
+            if row[1] is None or (kind=="report" and row[0]!="completed"):
+                raise Conflict("Artifact not available")
+            return row[1]

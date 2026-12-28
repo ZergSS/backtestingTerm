@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   createChart, ColorType, CandlestickSeries, HistogramSeries, CrosshairMode,
@@ -11,11 +11,15 @@ import { Trading } from './trading';
 import { RiskPreview } from './risk-preview';
 import { Screener } from './screener';
 import { DateTimeField } from './date-time-field';
+import { replayEnd } from './replay-period';
+import { prepareReplayPatch } from './replay-data';
+const StrategyWorkbench = lazy(()=>import('./strategy-workbench').then(m=>({default:m.StrategyWorkbench})));
 
-type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number};
+type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number;waiting_for_candle?:boolean;buffer_loading?:boolean;buffer_stalled?:boolean;buffer_error?:string|null};
+class ReplayHttpError extends Error{constructor(public status:number,message:string){super(message);}}
 async function replayRequest<T>(url:string, signal:AbortSignal, body?:object):Promise<T>{
   const response=await fetch(url,{signal,method:body?'POST':'GET',headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined});
-  if(!response.ok){const error=await response.json().catch(()=>null);throw new Error(typeof error?.detail==='string'?error.detail:'HTTP '+response.status);}
+  if(!response.ok){const error=await response.json().catch(()=>null);throw new ReplayHttpError(response.status,typeof error?.detail==='string'?error.detail:'HTTP '+response.status);}
   return response.json();
 }
 type Options = { exchanges: string[]; timeframes: string[] };
@@ -104,6 +108,7 @@ function App() {
   const replayId=useRef<string|null>(null);
   const replayPending=useRef<AbortController|null>(null);
   const polling=useRef(false);
+  const replayRetryAt=useRef(0);
   const replayBase30s=useRef(false);
   const replayCursor=useRef<{revision:number;last:string}|null>(null);
   const [tradingActive,setTradingActive]=useState(false);
@@ -163,6 +168,7 @@ function App() {
   const [riskTab,setRiskTab]=useState<'standalone'|'integrated'>('standalone');
   const [riskDraft,setRiskDraft]=useState<{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string}|null>(null);
   const [screenerOpen,setScreenerOpen]=useState(false);
+  const [strategyOpen,setStrategyOpen]=useState(false);
   const bottomRef=useRef<HTMLDivElement>(null);
   const [bottomOpen,setBottomOpen]=useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(saved.sidebarOpen !== false);
@@ -396,68 +402,66 @@ function App() {
     replayPending.current?.abort();replayPending.current=null;
     const id=replayId.current;replayId.current=null;
     if(id)void fetch('/api/replay/'+id,{method:'DELETE'}).catch(()=>{});
-    replayCursor.current=null;
+    replayCursor.current=null;replayRetryAt.current=0;
     setTradingActive(false);
     polling.current=false;setReplay(null);setReplayBusy(false);
   }
   function showReplay(state:ReplayState, reset=false, delta=false){
     const rows=state.bars.map(x=>x.candle);
     const oldSize=rowsByTime.current.size;
+    if(delta&&replayCursor.current?.revision!==state.revision)throw Error('Несогласованная версия Replay');
+    const patch=prepareReplayPatch(rowsByTime.current,rows,delta);
     const candlePoint=(row:Candle)=>({time:Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,open:row.open,high:row.high,low:row.low,close:row.close});
     const volumePoint=(row:Candle)=>({time:Math.floor(Date.parse(row.open_time)/1000) as UTCTimestamp,value:row.volume,color:row.close>=row.open?'#26a69a88':'#ef535088'});
-    const format=priceFormat(rows,replayTick.current);
+    const format=priceFormat(patch.changed,replayTick.current);
     const precisionChanged=format.precision>precision.current;
     if(!delta||precisionChanged){
       precision.current=format.precision;
       prices.current?.applyOptions({priceFormat:format});
     }
-    if(!delta){
-      rowsByTime.current=new Map(rows.map(row=>[Math.floor(Date.parse(row.open_time)/1000),row]));
-    }else{
-      for(const row of rows)rowsByTime.current.set(Math.floor(Date.parse(row.open_time)/1000),row);
-    }
-    // Trim in batches to avoid a full chart rebuild on each newly appended bar.
-    const trim=rowsByTime.current.size>5500;
-    if(trim){
-      rowsByTime.current=new Map([...rowsByTime.current.entries()].slice(-5000));
-    }
-    if(!delta||trim){
-      const visible=[...rowsByTime.current.values()];
+    const rebuild=()=>{
+      const visible=[...patch.rows.values()];
       prices.current?.setData(visible.map(candlePoint));
       volumes.current?.setData(visible.map(volumePoint));
-    }else{
-      for(const row of rows){
-        prices.current?.update(candlePoint(row));
-        volumes.current?.update(volumePoint(row));
+    };
+    if(patch.rebuild)rebuild();
+    else if(patch.changed.length){
+      try{
+        for(const row of patch.changed){
+          prices.current?.update(candlePoint(row));
+          volumes.current?.update(volumePoint(row));
+        }
+      }catch{
+        // Recover a stale native chart series without restarting the account.
+        rebuild();
       }
     }
+    // Acknowledge the cursor only AFTER both native series have been updated.
+    rowsByTime.current=patch.rows;
     if(rows.length){
       latest.current=rows[rows.length-1];
       replayCursor.current={revision:state.revision,last:latest.current.open_time};
     }else if(!delta){
       latest.current=null;replayCursor.current=null;
     }
-    setHover(latest.current);setCount(rowsByTime.current.size);if(rows.length||!delta)bumpIndicatorVersion(v=>v+1);setReplay({...state,bars:[]});
+    if(patch.changed.length||!delta){
+      setHover(latest.current);setCount(patch.rows.size);bumpIndicatorVersion(v=>v+1);
+    }
+    setReplay({...state,bars:[]});
     setReplaySpeed(state.clock.speed);setSkipGaps(state.skip_gaps);setTimeframe(state.timeframe);
     if(reset || (!oldSize && rows.length)){
       chart.current?.priceScale('right').applyOptions({autoScale:true});
       chart.current?.timeScale().fitContent();
     }
-    if(followReplay && rows.length)chart.current?.timeScale().scrollToRealTime();
-    setStatus('Replay · '+state.clock.state+' · базовых свечей: '+state.processed_minutes+' · буфер до '+formatTime(Math.floor(Date.parse(state.buffered_until)/1000) as UTCTimestamp,zone,exchange)+' · пропущено: '+Math.floor(state.skipped_seconds/60)+' мин.');
+    if(followReplay && rows.length && (patch.added||reset))chart.current?.timeScale().scrollToRealTime();
+    const waiting=state.buffer_stalled?' · Ожидание загрузки истории':state.waiting_for_candle?' · Нет торговых свечей в текущем интервале':state.buffer_loading?' · Подгрузка истории…':'';
+    const failure=state.buffer_error?' · Ошибка загрузки, повтор: '+state.buffer_error:'';
+    setStatus('Replay · '+state.clock.state+' · базовых свечей: '+state.processed_minutes+' · буфер до '+formatTime(Math.floor(Date.parse(state.buffered_until)/1000) as UTCTimestamp,zone,exchange)+' · пропущено: '+Math.floor(state.skipped_seconds/60)+' мин.'+waiting+failure);
   }
   async function startReplay(){
     cancelPick();setFollowReplay(true);
     const from=parseDate(replayDate,zone,exchange);
-    const cap=new Date(+from);
-    if(Number.isFinite(+cap)){
-      const day=cap.getUTCDate();
-      cap.setUTCDate(1);
-      cap.setUTCMonth(cap.getUTCMonth()+3);
-      const last=new Date(Date.UTC(cap.getUTCFullYear(),cap.getUTCMonth()+1,0)).getUTCDate();
-      cap.setUTCDate(Math.min(day,last));
-    }
-    const to=new Date(Math.min(+cap,timeframe==='30s'?Math.floor(Date.now()/86400000)*86400000:Math.floor(Date.now()/60000)*60000));
+    const to=replayEnd(from,timeframe);
     if(!symbol.trim()||!Number.isFinite(+from)||!Number.isFinite(+to)||from>=to||+to>Date.now()){
       setReplayError('Выберите инструмент и дату в прошлом.');return;
     }
@@ -465,7 +469,7 @@ function App() {
     clearChart();
     const controller=new AbortController();replayPending.current=controller;setReplayBusy(true);
     replayTick.current=instruments.find(x=>x.symbol===symbol.trim().toUpperCase())?.tick_size;
-    setStatus('Подготовка минутных данных Replay…');
+    setStatus('Подготовка базовых свечей и предыстории Replay…');
     try{
       const result=await replayRequest<{id:string;state:ReplayState}>('/api/replay',controller.signal,{exchange,market,symbol:symbol.trim().toUpperCase(),timeframe,start:from.toISOString(),end:to.toISOString(),speed:replaySpeed,skip_gaps:skipGaps});
       if(controller.signal.aborted){void fetch('/api/replay/'+result.id,{method:'DELETE'}).catch(()=>{});return;}
@@ -475,14 +479,16 @@ function App() {
   }
   async function replayCommand(body?:object){
     const id=replayId.current;
-    if(!id)return;
+    if(!id||(!body&&performance.now()<replayRetryAt.current))return;
     if(replayPending.current){
       if(!body||!polling.current)return;
       replayPending.current.abort();
     }
     polling.current=!body;
     const controller=new AbortController();replayPending.current=controller;
-    if(body)setReplayBusy(true);
+    let timedOut=false,reconcile=false;
+    const timeout=!body?window.setTimeout(()=>{timedOut=true;controller.abort();},12000):undefined;
+    if(body){setReplayBusy(true);if('timeframe' in body)setStatus('Подготовка истории выбранного таймфрейма…');}
     try{
       const url='/api/replay/'+id;
       if(body){
@@ -494,8 +500,29 @@ function App() {
         const result=await replayRequest<{state:ReplayState;reset:boolean}>(url+query,controller.signal);
         if(!controller.signal.aborted&&replayId.current===id)showReplay(result.state,false,!result.reset);
       }
-    }catch(error){if(!controller.signal.aborted){setStatus('Replay: '+errorText(error));if(!body){setReplay(prev=>prev?{...prev,clock:{...prev.clock,state:'paused'}}:prev);}}}
-    finally{if(replayPending.current===controller){replayPending.current=null;polling.current=false;setReplayBusy(false);}}
+      if(replayPending.current===controller&&!controller.signal.aborted)replayRetryAt.current=0;
+    }catch(error){
+      if(replayPending.current===controller&&replayId.current===id&&(!controller.signal.aborted||timedOut)){
+        replayCursor.current=null; // recover by fetching a complete snapshot
+        const expired=error instanceof ReplayHttpError&&error.status===404;
+        if(expired){
+          setStatus('Replay: сессия завершена или истекла.');
+          setReplay(prev=>prev?{...prev,clock:{...prev.clock,state:'paused'}}:prev);
+        }else{
+          setStatus('Replay: '+(timedOut?'ожидание ответа сервера':errorText(error))+' · повторная синхронизация…');
+          // Keep the server clock state on transient failures; a network or
+          // chart error is not an explicit pause command.
+          replayRetryAt.current=performance.now()+1000;
+          reconcile=!!body;
+        }
+      }
+    }finally{
+      if(timeout!==undefined)clearTimeout(timeout);
+      if(replayPending.current===controller){
+        replayPending.current=null;polling.current=false;setReplayBusy(false);
+        if(reconcile)window.setTimeout(()=>{if(replayId.current===id)void pollReplay.current();},1100);
+      }
+    }
   }
   useEffect(()=>{
     if(!picking)return;
@@ -514,8 +541,9 @@ function App() {
     else if(!replayPending.current){setTimeframe(frame);void load(frame);}
   }
 
+  const replayLimit=replayDialog?replayEnd(parseDate(replayDate,zone,exchange),timeframe):new Date(NaN);
   return <main>
-    <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className={screenerOpen?"active":"secondary"} aria-expanded={screenerOpen} onClick={()=>setScreenerOpen(x=>!x)}>Скринер</button><button className={riskOpen?"active":"secondary"} aria-expanded={riskOpen} onClick={()=>setRiskOpen(x=>!x)}>Калькулятор риска</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
+    <header><div><h1>ZergsTraidingView</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className={strategyOpen?"active":"secondary"} aria-expanded={strategyOpen} onClick={()=>setStrategyOpen(true)}>Стратегии</button><button className={screenerOpen?"active":"secondary"} aria-expanded={screenerOpen} onClick={()=>setScreenerOpen(x=>!x)}>Скринер</button><button className={riskOpen?"active":"secondary"} aria-expanded={riskOpen} onClick={()=>setRiskOpen(x=>!x)}>Калькулятор риска</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
     <div ref={workspaceRef} className={"workspace" + (sidebarOpen ? "" : " collapsed")+(resizing?" resizing":"")} style={{'--sidebar-width':sidebarWidth+'px'} as CSSProperties}>
     {sidebarOpen&&<div className="workspace-splitter" role="separator" aria-label="Ширина правой панели" aria-controls="settings-panel" aria-orientation="vertical" aria-valuemin={230} aria-valuemax={900} aria-valuenow={sidebarWidth} tabIndex={0} title="Перетащите для изменения ширины; двойной клик — сброс"
       onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);resizeDrag.current={pointer:e.pointerId,startX:e.clientX,startWidth:document.getElementById('settings-panel')?.getBoundingClientRect().width??sidebarWidth};setResizing(true);}}
@@ -536,7 +564,7 @@ function App() {
       <label>Инструмент<input list="symbols" placeholder="Тикер" value={symbol} onChange={e=>{clearChart();setSymbol(e.target.value);if(timeframe==='30s'&&!e.target.value.trim().toUpperCase().endsWith('USDT'))setTimeframe('1m');}}/>
         <datalist id="symbols">{instruments.map(x=><option key={x.symbol} value={x.symbol}>{x.base_currency} {x.quote_currency}</option>)}</datalist>
       </label>
-      <label>Таймфрейм<select value={timeframe} onChange={e=>chooseFrame(e.target.value)}>
+      <label>Таймфрейм<select disabled={replayBusy} value={timeframe} onChange={e=>chooseFrame(e.target.value)}>
         {(options?.timeframes ?? frames).map(x=><option key={x} disabled={x==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)}>{x}</option>)}
       </select></label>
       <label>Часовой пояс<select value={zone} onChange={e=>changeZone(e.target.value as Zone)}>
@@ -560,7 +588,7 @@ function App() {
       {replay&&replayId.current&&((exchange==='moex'&&(market==='shares'||market==='futures'))||(exchange==='bybit'&&(((market==='linear'||market==='spot')&&symbol.trim().toUpperCase().endsWith('USDT'))||(market==='inverse'&&symbol.trim().toUpperCase().endsWith('USD')))))&&<Trading riskDraft={riskDraft?.session===replayId.current?riskDraft:undefined} futures={exchange==='moex'&&market==='futures'} moex={exchange==='moex'} spot={market==='spot'} inverse={market==='inverse'} symbol={symbol.trim()} key={replayId.current} session={replayId.current} host={host} chart={chart} bottom={bottomRef} prices={prices} playing={replay.clock.state==='playing'} current={replay.clock.current} onActive={setTradingActive}/>}
     </aside>
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь загруженный участок</button>{hasEarlier && <button className="secondary" disabled={busy} onClick={()=>void loadPage()}>Ранее</button>}</div>
-      <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}<Indicators host={host} chart={chart} prices={prices} rows={rowsByTime} version={indicatorVersion} scope={exchange+'|'+market+'|'+symbol+'|'+timeframe+'|'+(replay?replayId.current+'|'+replay.revision:'history')} exchange={exchange} replay={!!replay} asOf={replay?.clock.current??new Date(history.current?.end??Date.now()).toISOString()} fib={()=>setFibRequest(v=>v+1)}/></div>
+      <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={replayBusy||frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}<Indicators host={host} chart={chart} prices={prices} rows={rowsByTime} version={indicatorVersion} scope={exchange+'|'+market+'|'+symbol+'|'+timeframe+'|'+(replay?replayId.current+'|'+replay.revision:'history')} exchange={exchange} market={market} symbol={symbol} timeframe={timeframe} replay={!!replay} asOf={replay?.clock.current??new Date(history.current?.end??Date.now()).toISOString()} fib={()=>setFibRequest(v=>v+1)}/></div>
       <div className="ohlcv">{hover ? <><span>{formatTime(Math.floor(Date.parse(hover.open_time)/1000) as UTCTimestamp,zone,exchange)}</span>{(["open","high","low","close"] as const).map((key,i)=><span key={key}>{["O","H","L","C"][i]} <b>{hover[key].toFixed(precision.current)}</b></span>)}<span>V <b>{hover.volume.toLocaleString("ru-RU",{maximumFractionDigits:8})}</b></span></> : "OHLCV —"}</div>
       {picking&&<div className="pick-banner">Выберите свечу на графике <button className="secondary" onClick={()=>{cancelPick();setStatus("Выбор свечи отменён.");}}>Отмена</button></div>}
       <div className="drawing-workspace"><Drawings timeframe={timeframe} chart={chart} prices={prices} instrument={exchange+"|"+market+"|"+symbol.trim().toUpperCase()} mode={replay?"replay":"history"} picking={picking||replayBusy} count={count} rows={rowsByTime} fibRequest={fibRequest}/><div className={"chart"+(picking?" picking":"")} ref={host}/></div>
@@ -590,6 +618,7 @@ function App() {
         <div ref={bottomRef} className="paper-bottom-host"/>
       </section>
     </div>
+    {strategyOpen&&<Suspense fallback={<div className="status">Загрузка конструктора стратегий…</div>}><StrategyWorkbench exchange={exchange} market={market} symbol={symbol} onClose={()=>setStrategyOpen(false)}/></Suspense>}
     {screenerOpen&&<Screener exchange={exchange} market={market} symbol={symbol} onClose={()=>setScreenerOpen(false)} onSelect={selectScreenerInstrument}/>}
     <div className="risk-overlay" hidden={!riskOpen} onClick={()=>setRiskOpen(false)}><section className="risk-window" role="dialog" aria-modal={riskOpen?true:undefined} aria-label="Калькулятор риска" onClick={e=>e.stopPropagation()}><div className="risk-heading"><strong>Калькулятор риска · CalcMarj</strong><button className="secondary" onClick={()=>setRiskOpen(false)}>✕</button></div><div className="paper-tabs"><button className={riskTab==='standalone'?'active':'secondary'} onClick={()=>setRiskTab('standalone')}>Автономный CalcMarj</button><button className={riskTab==='integrated'?'active':'secondary'} onClick={()=>setRiskTab('integrated')}>По счёту Replay</button></div><iframe hidden={riskTab!=='standalone'} title="CalcMarj" src="/risk/index.html" sandbox="allow-scripts"/>{riskTab==='integrated'&&riskOpen&&(replay&&replayId.current&&tradingActive?<RiskPreview exchange={exchange} market={market} key={replayId.current+'|'+replay.clock.current} session={replayId.current} symbol={symbol} paused={replay.clock.state==='paused'} onApply={order=>{setRiskDraft({...order,session:replayId.current!});setRiskOpen(false);}}/>:<p style={{padding:16}}>Создайте виртуальный торговый счёт в Replay.</p>)}</section></div>
     <footer>Исторические свечи · Replay по закрытым минутам</footer>
@@ -599,7 +628,8 @@ function App() {
         <label>Дата и время ({zoneLabel})<DateTimeField autoFocus required value={replayDate} max={dateValue(new Date(),zone,exchange)} onChange={value=>{setReplayDate(value);setReplayError('');}}/></label>
         <label>Скорость<select value={replaySpeed} onChange={e=>setReplaySpeed(Number(e.target.value))}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select></label>
         <label className="replay-follow"><input type="checkbox" checked={skipGaps} onChange={e=>setSkipGaps(e.target.checked)}/>Пропускать интервалы без свечей</label>
-        <span className="catalog-status">До трёх календарных месяцев от выбранной даты. История подгружается по мере воспроизведения.</span>
+        <span className="catalog-status">До 2 лет (24 календарных месяцев) от выбранной даты, не позднее доступной истории. Свечи подгружаются по мере воспроизведения.</span>
+        {Number.isFinite(+replayLimit)&&<span className="catalog-status">Конец Replay ({zoneLabel}): {dateValue(replayLimit,zone,exchange).replace('T',' ')}</span>}
         {replayError&&<span role="alert">{replayError}</span>}
         {!replay&&count>0&&<button type="button" className="secondary" onClick={beginPick}>Выбрать свечу на графике</button>}
         <div className="replay-dialog-actions"><button type="button" className="secondary" onClick={()=>setReplayDialog(false)}>Отмена</button><button type="submit">Выбрать</button></div>

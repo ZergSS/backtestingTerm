@@ -1,4 +1,7 @@
 """Calendar-aligned replay candles built only from available minute bars."""
+from collections import deque
+from collections.abc import Iterable
+from itertools import islice
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -52,12 +55,30 @@ class TimeframeAggregator:
     """
 
     def __init__(self, exchange: Exchange, timeframe: Timeframe,
-                 base_seconds: int = 60):
+                 base_seconds: int = 60, max_bars: int | None = None):
         self.base_seconds = base_seconds
         self.exchange = exchange
         self.timeframe = timeframe
-        self._bars: list[ReplayBar] = []
+        if max_bars is not None and max_bars < 1:
+            raise ValueError("Expected positive bar limit")
+        self._bars: deque[ReplayBar] = deque(maxlen=max_bars)
         self._last_close: datetime | None = None
+
+    def seed(self, bars: Iterable[ReplayBar], as_of: datetime):
+        """Install pre-start native chart bars without ingesting them as base data."""
+        as_of = utc(as_of)
+        if self._bars or self._last_close is not None:
+            raise ValueError("Cannot seed a populated aggregator")
+        previous = None
+        for bar in bars:
+            row=bar.candle
+            start,end=bucket_bounds(row.open_time,self.exchange,self.timeframe)
+            if (row.open_time!=start or row.close_time!=end or not start<bar.available_at<=min(end,as_of)
+                    or bar.closed!=(end<=as_of) or (previous and previous.candle.close_time>start)):
+                raise ValueError("Invalid pre-start chart context")
+            self._bars.append(bar)
+            previous=bar
+        self._last_close=as_of
 
     def ingest(self, minute: Candle, as_of: datetime) -> ReplayBar:
         as_of = utc(as_of)
@@ -95,6 +116,6 @@ class TimeframeAggregator:
         as_of = utc(as_of)
         if self._last_close is not None and as_of < self._last_close:
             raise ValueError("Cannot inspect past state; rebuild aggregator")
+        bars = self._bars if limit is None else islice(self._bars, max(0, len(self._bars)-limit), None)
         return tuple(ReplayBar(bar.candle, bar.available_at,
-                               bar.candle.close_time <= as_of)
-                     for bar in (self._bars if limit is None else self._bars[-limit:]))
+                               bar.candle.close_time <= as_of) for bar in bars)

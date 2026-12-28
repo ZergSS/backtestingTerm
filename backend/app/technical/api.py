@@ -87,7 +87,7 @@ class IndicatorRequest(BaseModel):
         return self
 
 
-def _state(spec: IndicatorSpec, exchange: Exchange):
+def indicator_state(spec: IndicatorSpec, exchange: Exchange):
     """Return line names and one closed-candle update callback."""
     if isinstance(spec, PeriodSpec):
         kind = spec.kind
@@ -137,7 +137,7 @@ def _state(spec: IndicatorSpec, exchange: Exchange):
 def calculate_indicators(body: IndicatorRequest):
     result = {}
     for spec in body.indicators:
-        names, update = _state(spec,body.exchange)
+        names, update = indicator_state(spec,body.exchange)
         lines = {name: [] for name in names}
         for bar in body.bars:
             for name, value in zip(names,update(bar),strict=True):

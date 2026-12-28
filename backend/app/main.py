@@ -1,4 +1,6 @@
 import asyncio
+import logging
+from time import monotonic
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from dataclasses import replace
@@ -30,29 +32,44 @@ from app.providers.base import ProviderError
 from app.providers.bybit import BybitProvider
 from app.providers.bybit_risk import historical_risk, validate_marks
 from app.providers.moex import MoexProvider
-from app.providers.network import ReliableTransport, RequestPacer
+from app.providers.network import ReliableTransport, RequestPacer, bybit_verify
 from app.replay.clock import VirtualClock
-from app.replay.aggregator import bucket_bounds
 from app.replay.engine import ReplayEngine
+from app.replay.warmup import WARMUP_BARS, recent_closed, replay_context
 from app.replay.sessions import CreateReplay, ReplayCommand, SessionRegistry, apply_command, replay_deadline
+from app.strategies.http import router as strategy_router
+from app.strategies.service import StrategyService
+from app.strategies.store import StrategyStore
+from app.strategies.models import RunRequest
+from app.backtest.preparation import prepare_backtest_input
+
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.db = create_async_engine(Settings().database_url, pool_pre_ping=True)
+    app.state.db = create_async_engine(Settings().database_url, pool_pre_ping=True, connect_args={"timeout": 5})
     app.state.replays = SessionRegistry()
     app.state.pacers = {Exchange.BYBIT: RequestPacer(0.2), Exchange.MOEX: RequestPacer(0.5)}
     directory = os.getenv("HISTORY_CACHE_DIR")
     app.state.history = HistoryLoader(
         CandleCache(), disk=ParquetCache(directory) if directory else None,
     )
+    app.state.strategy_service = StrategyService(
+        StrategyStore(app.state.db), lambda body: prepare_strategy_run(app, body),
+    )
+    app.state.strategy_service.start()
     try:
         yield
     finally:
-        await app.state.db.dispose()
+        try:
+            await app.state.replays.close_all()
+            await app.state.strategy_service.stop()
+        finally:
+            await app.state.db.dispose()
 
 
 app = FastAPI(title="backtestingTerm", version="0.1.0", lifespan=lifespan)
+app.include_router(strategy_router)
 
 
 @app.get("/api/health")
@@ -77,8 +94,7 @@ def market_options():
 
 @app.get("/api/market/bybit/instruments")
 async def bybit_instruments(request: Request, market: str = "linear"):
-    async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                                 transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+    async with bybit_client(request.app) as client:
         try:
             return await BybitProvider(client).get_instruments(market)
         except ValueError as exc:
@@ -92,8 +108,7 @@ async def bybit_candles(
     request: Request, symbol: str, timeframe: Timeframe, start: datetime, end: datetime,
     market: str = "linear",
 ):
-    async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                                 transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+    async with bybit_client(request.app) as client:
         try:
             return await until_disconnect(request, request.app.state.history.load(
                 BybitProvider(client), Exchange.BYBIT, market, symbol, timeframe, start, end,
@@ -104,7 +119,22 @@ async def bybit_candles(
             raise HTTPException(502, str(exc)) from exc
 
 
+def bybit_client(app: FastAPI, timeout=20) -> httpx.AsyncClient:
+    try:
+        verify = bybit_verify()
+    except ValueError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return httpx.AsyncClient(
+        base_url="https://api.bybit.com", timeout=timeout,
+        transport=ReliableTransport(app.state.pacers[Exchange.BYBIT], verify=verify),
+    )
+
+
 def moex_client(request: Request) -> httpx.AsyncClient:
+    return moex_client_for_app(request.app)
+
+
+def moex_client_for_app(app: FastAPI) -> httpx.AsyncClient:
     bundle = os.getenv("MOEX_CA_BUNDLE")
     try:
         context = ssl.create_default_context(cafile=certifi.where())
@@ -114,9 +144,23 @@ def moex_client(request: Request) -> httpx.AsyncClient:
         raise HTTPException(503, "MOEX CA bundle is missing or invalid") from exc
     return httpx.AsyncClient(
         base_url="https://iss.moex.com", timeout=30,
-        transport=ReliableTransport(request.app.state.pacers[Exchange.MOEX], verify=context),
+        transport=ReliableTransport(app.state.pacers[Exchange.MOEX], verify=context),
         follow_redirects=False,
     )
+
+
+async def prepare_strategy_run(app: FastAPI, body: RunRequest):
+    instrument=body.instrument
+    try:
+        client = (moex_client_for_app(app) if instrument.exchange == Exchange.MOEX
+                  else bybit_client(app, timeout=30))
+    except HTTPException as exc:
+        raise ValueError(str(exc.detail)) from exc
+    async with client:
+        provider=MoexProvider(client) if instrument.exchange==Exchange.MOEX else BybitProvider(client)
+        return await prepare_backtest_input(
+            app.state.history,provider,instrument=instrument,warmup_start=body.warmup_start,
+            start=body.start,end=body.end,config=body.config)
 
 
 @app.get("/api/market/moex/instruments")
@@ -144,6 +188,24 @@ async def moex_candles(
             raise HTTPException(422, str(exc)) from exc
         except ProviderError as exc:
             raise HTTPException(502, str(exc)) from exc
+
+
+@app.get("/api/market/{exchange}/indicator-history")
+async def indicator_history(request: Request, exchange: Exchange, market: str,
+                            symbol: str, timeframe: Timeframe, before: datetime):
+    if before.utcoffset() is None or before > datetime.now(UTC):
+        raise HTTPException(422, "Expected historical timezone-aware cutoff")
+    if timeframe == Timeframe.S30:
+        return []  # archived 30-second history already comes from chart pages
+    try:
+        async with (moex_client(request) if exchange == Exchange.MOEX else bybit_client(request.app)) as client:
+            provider = MoexProvider(client) if exchange == Exchange.MOEX else BybitProvider(client)
+            async with request.app.state.history.limits[exchange]:
+                return await until_disconnect(request,recent_closed(provider,exchange,market,symbol,timeframe,before))
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
+    except ProviderError as exc:
+        raise HTTPException(502,str(exc)) from exc
 
 
 @app.get("/api/market/cache")
@@ -181,7 +243,7 @@ async def create_replay(request: Request, body: CreateReplay):
     if not body.start < body.end <= datetime.now(UTC):
         raise HTTPException(422, "Expected historical start < end <= now")
     if body.end > replay_deadline(body.start):
-        raise HTTPException(422, "Replay interval must not exceed three calendar months")
+        raise HTTPException(422, "Replay interval must not exceed 24 calendar months (2 years)")
     base = Timeframe.S30 if body.timeframe == Timeframe.S30 else Timeframe.M1
     seconds = 30 if base == Timeframe.S30 else 60
     if body.start.second % seconds or body.start.microsecond:
@@ -201,21 +263,18 @@ async def create_replay(request: Request, body: CreateReplay):
     try:
         # Fixed minute history for reproducible replay. No future OHLC is returned.
         client = (moex_client(request) if body.exchange == Exchange.MOEX else
-                  httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                      transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])))
+                  bybit_client(request.app))
         async with client:
             provider = MoexProvider(client) if body.exchange == Exchange.MOEX else BybitProvider(client)
             minutes = await until_disconnect(request, request.app.state.history.load(
                 provider, body.exchange, body.market, body.symbol, base,
                 body.start, first_end,
             ))
-        # Include the elapsed part of the opening target bucket, plus a bounded
-        # minute warmup for the chart. Never publish minutes after virtual time.
-        bucket_start, _ = bucket_bounds(body.start, body.exchange, body.timeframe)
-        warmup = min(bucket_start, body.start - timedelta(days=2))
+        # Keep the execution tape on the base resolution; higher-timeframe
+        # warmup is separate and does not expand the execution tape by months.
+        warmup = body.start - timedelta(days=2)
         async with (moex_client(request) if body.exchange == Exchange.MOEX else
-                    httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                        transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT]))) as warm_client:
+                    bybit_client(request.app)) as warm_client:
             warm_provider = MoexProvider(warm_client) if body.exchange == Exchange.MOEX else BybitProvider(warm_client)
             prior = await until_disconnect(request, request.app.state.history.load(
                 warm_provider, body.exchange, body.market, body.symbol, base,
@@ -224,12 +283,14 @@ async def create_replay(request: Request, body: CreateReplay):
         # Fetch a minute spanning a non-aligned start as part of the replay,
         # not as warmup; normal UI uses minute-aligned dates.
         engine = ReplayEngine(VirtualClock(body.start, body.end, body.speed),
-                              body.exchange, body.timeframe, prior + minutes, base_seconds=seconds)
-        engine.snapshot_limit = 5000
+                              body.exchange, body.timeframe, prior + minutes, base_seconds=seconds,
+                              snapshot_limit=5000)
         engine.initialize_buffer(first_end)
-        engine.set_skip_gaps(body.skip_gaps)
         engine.stream_spec = body
+        engine.warmup_start = warmup
         engine.stream_lock = asyncio.Lock()
+        await prepare_replay_chart(request,engine,body.timeframe)
+        engine.set_skip_gaps(body.skip_gaps)
         state = engine.snapshot()
         return {"id": registry.add(engine), "state": state}
     except ValueError as exc:
@@ -238,6 +299,25 @@ async def create_replay(request: Request, body: CreateReplay):
         raise HTTPException(502, str(exc)) from exc
     finally:
         registry.loading -= 1
+
+
+async def prepare_replay_chart(request,engine,timeframe):
+    if engine.has_chart_context(timeframe):
+        return
+    base = Timeframe.S30 if engine.base_seconds==30 else Timeframe.M1
+    if timeframe==Timeframe.S30 and base!=Timeframe.S30:
+        raise ValueError("Restart replay in 30s mode to use archived trades")
+    rows = engine.prestart_rows()
+    if timeframe==base and (timeframe==Timeframe.S30 or len(rows)>=WARMUP_BARS):
+        return  # full original base tape is already available
+    spec=engine.stream_spec
+    async with (moex_client(request) if spec.exchange==Exchange.MOEX else bybit_client(request.app)) as client:
+        provider=MoexProvider(client) if spec.exchange==Exchange.MOEX else BybitProvider(client)
+        async with request.app.state.history.limits[spec.exchange]:
+            context=await until_disconnect(request,replay_context(
+                provider,spec.exchange,spec.market,spec.symbol,timeframe,engine.clock.start,
+                rows,engine.warmup_start,engine.base_seconds))
+    engine.install_chart_context(timeframe,context)
 
 
 def replay_engine(request: Request, session_id: str):
@@ -255,7 +335,7 @@ async def replay_state(request: Request, session_id: str,
         state = engine.snapshot()
         if (state.clock.state == "playing" and
                 engine.buffered_until - state.clock.current <= timedelta(hours=4)):
-            await extend_replay(request, engine)
+            schedule_replay_extension(request.app,engine)
             state = engine.snapshot()
         return replay_delta(state, revision, last_open)
 
@@ -276,12 +356,36 @@ def replay_delta(state, revision, last_open):
 async def replay_command(request: Request, session_id: str, body: ReplayCommand):
     try:
         engine = replay_engine(request, session_id)
+        # Explicit stepping may need new data; await the shared prefetch
+        # OUTSIDE the lock so polling and cancellation remain responsive.
+        if body.action in ("step", "step_bar"):
+            async with engine.stream_lock:
+                state=engine.snapshot()
+                task=schedule_replay_extension(request.app,engine,force=True) if (
+                    engine.buffered_until-state.clock.current<=timedelta(hours=4)) else None
+            if task is not None:
+                await asyncio.shield(task)
         async with engine.stream_lock:
-            if body.action in ("step", "step_bar", "play"):
-                state = engine.snapshot()
-                if engine.buffered_until - state.clock.current <= timedelta(hours=4):
-                    await extend_replay(request, engine)
-            return apply_command(engine, body)
+            if body.action == "timeframe" and body.timeframe is not None:
+                playing = engine.clock.snapshot().state == "playing"
+                engine.pause()
+                try:
+                    await prepare_replay_chart(request,engine,body.timeframe)
+                    result = apply_command(engine,body)
+                finally:
+                    if playing:
+                        resumed=engine.play()
+                return resumed if playing else result
+            if body.action in ("step","step_bar") and engine.buffer_error and (
+                    engine.clock.snapshot().current>=engine.buffered_until and engine.buffered_until<engine.clock.end):
+                raise HTTPException(502,engine.buffer_error)
+            result=apply_command(engine, body)
+            if body.action=="play" and engine.buffered_until-result.clock.current<=timedelta(hours=4):
+                schedule_replay_extension(request.app,engine,force=True)
+                result=engine.snapshot()
+            return result
+    except ProviderError as exc:
+        raise HTTPException(502,str(exc)) from exc
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -292,33 +396,63 @@ async def delete_replay(request: Request, session_id: str):
     return {"deleted": True}
 
 
-async def extend_replay(request: Request, engine: ReplayEngine):
-    """Fetch one verified day, including empty trading intervals."""
-    begin = engine.buffered_until
-    end = min(engine.clock.end, begin + timedelta(days=1))
-    if begin >= end:
+def schedule_replay_extension(app: FastAPI,engine: ReplayEngine, *, force=False):
+    """Single background fetch per session. Called with stream_lock held."""
+    if engine.buffered_until>=engine.clock.end:
+        return None
+    if engine.buffer_task is not None and not engine.buffer_task.done():
+        return engine.buffer_task
+    if not force and monotonic()<engine.buffer_retry_at:
+        return None
+    engine.buffer_error=None
+    engine.buffer_task=asyncio.create_task(extend_replay(app,engine))
+    return engine.buffer_task
+
+
+async def extend_replay(app: FastAPI, engine: ReplayEngine):
+    """Fetch one verified day without holding the replay session lock."""
+    begin=engine.buffered_until
+    end=min(engine.clock.end,begin+timedelta(days=1))
+    if begin>=end:
         return
-    spec = engine.stream_spec
-    client = (moex_client(request) if spec.exchange == Exchange.MOEX else
-              httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                  transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])))
+    spec=engine.stream_spec
+    account=engine.trading
+    need_risk=account is not None and account.config.historical_risk
+    marks,funding={},{}
     try:
-        async with client:
-            provider = MoexProvider(client) if spec.exchange == Exchange.MOEX else BybitProvider(client)
-            rows = await until_disconnect(request, request.app.state.history.load(
-                provider, spec.exchange, spec.market, spec.symbol, Timeframe.S30 if engine.base_seconds == 30 else Timeframe.M1, begin, end,
-            ))
-            if engine.trading is not None and engine.trading.config.historical_risk:
-                marks, funding = await until_disconnect(request, historical_risk(provider, spec.symbol.upper(), begin, end))
-                validate_marks(marks, begin, end)
+        async with (moex_client_for_app(app) if spec.exchange==Exchange.MOEX else bybit_client(app)) as client:
+            provider=MoexProvider(client) if spec.exchange==Exchange.MOEX else BybitProvider(client)
+            rows=await app.state.history.load(provider,spec.exchange,spec.market,spec.symbol,
+                Timeframe.S30 if engine.base_seconds==30 else Timeframe.M1,begin,end)
+            if need_risk:
+                marks,funding=await historical_risk(provider,spec.symbol.upper(),begin,end)
+                validate_marks(marks,begin,end)
                 if any(t not in marks for t in funding):
                     raise ProviderError("Missing Mark Price at funding timestamp")
-                engine.trading.risk_marks.update(marks)
-                engine.trading.risk_funding.update(funding)
-        engine.append_history(rows, end)
-    except ProviderError as exc:
-        engine.pause()
-        raise HTTPException(502, str(exc)) from exc
+        async with engine.stream_lock:
+            if engine.buffered_until!=begin:
+                return
+            current=engine.trading
+            # The account could have been reset or initialized during I/O.
+            # Do not publish a page without risk data required by the new account.
+            if current is not None and current.config.historical_risk and (
+                    current is not account or not need_risk):
+                return
+            engine.append_history(rows,end)
+            if current is not None and current is account and need_risk:
+                current.risk_marks.update(marks)
+                current.risk_funding.update(funding)
+            engine.buffer_error=None
+            engine.buffer_retry_at=0.0
+    except asyncio.CancelledError:
+        raise
+    except (ProviderError,HTTPException,ValueError,OSError) as exc:
+        engine.buffer_error=str(exc.detail if isinstance(exc,HTTPException) else exc)
+        engine.buffer_retry_at=monotonic()+3
+    except Exception:
+        logging.getLogger(__name__).exception("Replay background history fetch failed")
+        engine.buffer_error="Не удалось подгрузить историю; повторная попытка"
+        engine.buffer_retry_at=monotonic()+3
 
 
 from app.indicators import IchimokuRequest, ichimoku
@@ -361,8 +495,7 @@ async def instrument_limits(request, engine):
                 return await provider.share_limits(engine.stream_spec.symbol)
             except ProviderError as exc:
                 raise HTTPException(502, str(exc)) from exc
-    async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-            transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+    async with bybit_client(request.app) as client:
         try:
             result = await BybitProvider(client)._get("/v5/market/instruments-info",
                 {"category": engine.stream_spec.market, "symbol": engine.stream_spec.symbol.upper()})
@@ -416,8 +549,7 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
             raise HTTPException(422, "MOEX futures use scenario guarantee margin")
         tiers = []
         if body.use_risk_tiers:
-            async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                    transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+            async with bybit_client(request.app) as client:
                 try:
                     result = await BybitProvider(client)._get("/v5/market/risk-limit",
                         {"category":"linear","symbol":engine.stream_spec.symbol.upper()})
@@ -435,8 +567,7 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
             begin = engine.clock.snapshot().current.replace(second=0, microsecond=0)
             end = engine.buffered_until
             try:
-                async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                        transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+                async with bybit_client(request.app) as client:
                     marks, funding = await until_disconnect(request, historical_risk(BybitProvider(client), engine.stream_spec.symbol.upper(), begin, end))
                 validate_marks(marks, begin, end)
                 if any(t not in marks for t in funding):
@@ -481,16 +612,15 @@ async def trading_statistics(request: Request, session_id: str):
     async with engine.stream_lock:
         account = active_account(engine)
         engine.snapshot()
+        # Exact risk across every sample, but materialize only chart points.
+        # Full-resolution exports still use the default unsampled report.
+        sample_count = len(engine.equity_history)
+        stride = max(1, (sample_count+1999)//2000)
         result = report(account.trades, engine.equity_history, account.config.balance,
                         annual_periods=252 if engine.exchange == Exchange.MOEX else 365,
-                        timezone="Europe/Moscow" if engine.exchange == Exchange.MOEX else "UTC")
-        curve = result["curve"]
-        # Compute risk on all samples, then bound chart response size.
-        stride = max(1, (len(curve)+1999)//2000)
-        result["curve"] = curve[::stride]
-        if curve and result["curve"][-1] != curve[-1]:
-            result["curve"].append(curve[-1])
-        result["sample_count"] = len(curve)
+                        timezone="Europe/Moscow" if engine.exchange == Exchange.MOEX else "UTC",
+                        curve_stride=stride)
+        result["sample_count"] = sample_count
         return result
 
 
@@ -622,8 +752,7 @@ from app.screener import bybit_snapshot, moex_snapshot, technical_metrics
 async def market_screener(request: Request, exchange: Exchange, market: str):
     try:
         client = (moex_client(request) if exchange == Exchange.MOEX else
-                  httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                      transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])))
+                  bybit_client(request.app))
         async with client:
             return await until_disconnect(request, moex_snapshot(client, market) if exchange == Exchange.MOEX else bybit_snapshot(client, market))
     except ValueError as exc:
@@ -654,8 +783,7 @@ async def technical_scan(request: Request, exchange: Exchange, market: str, body
     if any(not s or len(s)>40 for s in symbols):
         raise HTTPException(422, "Invalid symbol")
     client = (moex_client(request) if exchange == Exchange.MOEX else
-              httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                  transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])))
+              bybit_client(request.app))
     async with client:
         provider = MoexProvider(client) if exchange == Exchange.MOEX else BybitProvider(client)
         async def scan():

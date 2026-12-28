@@ -1,8 +1,8 @@
-import {useLayoutEffect,useRef,useState,useMemo,type RefObject} from 'react';
+import {useEffect,useLayoutEffect,useRef,useState,useMemo,type RefObject} from 'react';
 import {LineSeries,HistogramSeries,type IChartApi,type ISeriesApi,type UTCTimestamp} from 'lightweight-charts';
 
-export type IndicatorBar={open_time:string;close_time:string;open:number;high:number;low:number;close:number;volume:number};
-export type Entries=[number,IndicatorBar][];
+import {type IndicatorBar,type Entries,type IndicatorSnapshot,invalidated} from './indicator-history';
+export type {IndicatorBar,Entries} from './indicator-history';
 type Kind='sma'|'ema'|'wma'|'rma'|'rsi'|'atr'|'macd'|'dmi'|'bollinger'|'volume'|'vwap'|'rvol'|'volatility';
 type Field={key:string;label:string;value:number;min?:number;max?:number;step?:number};
 type Line={key:string;label:string;color:string;histogram?:boolean};
@@ -45,23 +45,23 @@ function validate(config:Config){
   return '';
 }
 export function useClosedIndicatorRows(rows:RefObject<Map<number,IndicatorBar>>,version:number,scope:string,asOf:string,replay:boolean){
-  const cache=useRef<{key:string;entries:Entries;asOf:string}|null>(null);
+  const cache=useRef<IndicatorSnapshot|null>(null);
   return useMemo(()=>{
     const cutoff=Date.parse(asOf);
     const entries=[...rows.current.entries()].filter(([,b])=>Date.parse(b.close_time)<=cutoff).sort((a,b)=>a[0]-b[0]).slice(-20000);
     // Closed history within one replay revision is immutable. Ignore partial-bar updates.
     const key=[scope,entries.length,entries[0]?.[0],entries.at(-1)?.[0],replay?'closed':version].join('|');
     if(cache.current?.key===key)return cache.current;
-    const value={key,entries,asOf:entries.at(-1)?.[1].close_time??asOf};
+    const value={key,entries,visibleIndex:0,asOf:entries.at(-1)?.[1].close_time??asOf};
     cache.current=value;
     return value;
   },[rows,version,scope,asOf,replay]);
 }
-type Props={chart:RefObject<IChartApi|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;snapshot:{key:string;entries:Entries;asOf:string};scope:string;exchange:string;onIchimoku:()=>void;fib:()=>void};
+type Props={chart:RefObject<IChartApi|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;snapshot:IndicatorSnapshot;scope:string;exchange:string;onIchimoku:()=>void;fib:()=>void;onActive:(active:boolean)=>void};
 type Series=ISeriesApi<'Line'>|ISeriesApi<'Histogram'>;
 type Result={bars:number;indicators:Record<string,{kind:Kind;lines:Record<string,(number|null)[]>}>};
 
-export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchimoku,fib}:Props){
+export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchimoku,fib,onActive}:Props){
   const [configs,setConfigs]=useState<Config[]>([]);
   const [menu,setMenu]=useState(false);
   const [draft,setDraft]=useState<Config|null>(null);
@@ -74,6 +74,7 @@ export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchi
   const inFlight=useRef<AbortController|null>(null);
   const visible=useMemo(()=>configs.filter(c=>c.visible&&Object.values(c.styles).some(s=>s.visible)),[configs]);
   const panes=visible.filter(c=>defs[c.kind].pane).length;
+  useEffect(()=>onActive(visible.length>0),[visible.length,onActive]);
 
   // Native series share the main time scale and use separate oscillator panes.
   useLayoutEffect(()=>{
@@ -138,8 +139,8 @@ export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchi
           for(const [key,series] of rendered.current.get(config.id)??[]){
             const values=calculated[key];
             if(!values||values.length!==entries.length)throw new Error('Несогласованная линия '+key);
-            series.setData(values.map((value,i)=>{
-              const [time,bar]=entries[i];
+            series.setData(values.slice(job.snapshot.visibleIndex).map((value,i)=>{
+              const [time,bar]=entries[i+job.snapshot.visibleIndex];
               if(value===null)return {time:time as UTCTimestamp};
               const histogram=defs[config.kind].lines.find(l=>l.key===key)?.histogram;
               const color=histogram&&(config.kind==='volume'?bar.close<bar.open:value<0)?'#ef5350':undefined;
@@ -160,10 +161,8 @@ export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchi
   useLayoutEffect(()=>{
     const next={snapshot,scope,exchange,visible};
     const previous=desired.current;
-    const entries=snapshot.entries,oldEntries=previous?.snapshot.entries;
     const invalid=!previous||previous.scope!==scope||previous.exchange!==exchange||previous.visible!==visible
-      ||!entries.length||entries[0]?.[0]!==oldEntries?.[0]?.[0]
-      ||(entries.at(-1)?.[0]??-Infinity)<(oldEntries?.at(-1)?.[0]??-Infinity);
+      ||invalidated(previous.snapshot,snapshot);
     desired.current=next;
     if(invalid){
       inFlight.current?.abort();inFlight.current=null;
@@ -203,7 +202,7 @@ export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchi
         <button className="secondary" title={c.visible?'Скрыть':'Показать'} onClick={()=>toggle(c)}>{c.visible?'◉':'○'}</button>
         <button className="secondary" title={'Удалить '+label(c)} onClick={()=>setConfigs(prev=>prev.filter(x=>x.id!==c.id))}>✕</button>
       </div>)}
-      {loading&&<small>Расчёт…</small>}{error&&<small role="alert">{error}</small>}
+      {loading&&<small>Расчёт…</small>}{error&&<small role="alert">{error}</small>}{!loading&&!error&&visible.some(c=>{const p=c.params;const need=c.kind==="macd"?p.slow+p.signal-1:c.kind==="dmi"?p.period+p.adx_period:c.kind==="rsi"||c.kind==="volatility"?p.period+1:p.period??1;return snapshot.entries.length<need;})&&<small>Недостаточно закрытых свечей для части индикаторов: {snapshot.entries.length}.</small>}
     </div>}
     {menu&&<div className="replay-overlay" onClick={()=>setMenu(false)}>
       <div className="replay-dialog indicator-dialog" role="dialog" aria-modal="true" aria-label="Индикаторы" onClick={e=>e.stopPropagation()} onKeyDown={e=>{if(e.key==='Escape')setMenu(false);}}>

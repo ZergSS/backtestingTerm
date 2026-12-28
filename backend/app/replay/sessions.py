@@ -1,5 +1,4 @@
-from calendar import monthrange
-from datetime import UTC, datetime
+import asyncio
 from time import monotonic
 from typing import Literal
 from uuid import uuid4
@@ -10,13 +9,7 @@ from app.models.market import Exchange, Timeframe
 from app.replay.engine import ReplayEngine
 
 
-def replay_deadline(start: datetime) -> datetime:
-    """Three calendar months in UTC, clamped to the last day of the month."""
-    start = start.astimezone(UTC)
-    year, month = divmod(start.year * 12 + start.month - 1 + 3, 12)
-    month += 1
-    return start.replace(year=year, month=month,
-                         day=min(start.day, monthrange(year, month)[1]))
+from app.history_period import history_deadline as replay_deadline
 
 
 class CreateReplay(BaseModel):
@@ -49,7 +42,7 @@ class SessionRegistry:
         now = monotonic()
         for key, (_, touched) in list(self.sessions.items()):
             if now - touched >= self.ttl:
-                del self.sessions[key]
+                self.delete(key)
 
     def reserve(self):
         self.prune()
@@ -69,7 +62,16 @@ class SessionRegistry:
         return engine
 
     def delete(self, key):
-        self.sessions.pop(key, None)
+        item=self.sessions.pop(key, None)
+        if item and item[0].buffer_task is not None:
+            item[0].buffer_task.cancel()
+
+    async def close_all(self):
+        tasks=[engine.buffer_task for engine,_ in self.sessions.values() if engine.buffer_task is not None]
+        for key in list(self.sessions):
+            self.delete(key)
+        if tasks:
+            await asyncio.gather(*tasks,return_exceptions=True)
 
 
 def apply_command(engine: ReplayEngine, command: ReplayCommand):

@@ -23,6 +23,11 @@ from app.trading import OrderRequest, ProtectionMode, TradingEngine
 EXECUTION_VERSION = "candle-v1"
 
 
+class BacktestCancelled(Exception):
+    """Cooperative cancellation; never return a partial run as completed."""
+
+
+
 class Submit(FrozenModel):
     request: OrderRequest
 
@@ -149,13 +154,18 @@ class BacktestRun:
     warmup_start: datetime
     account_config_json: str
     strategy_spec: StrategySpec | None = None
+    signal_timeframe: Timeframe | None = None
+
+    @property
+    def effective_signal_timeframe(self) -> Timeframe:
+        return self.signal_timeframe or self.base_timeframe
 
     @property
     def run_id(self) -> str | None:
         # Without a declared implementation identity, the input ID cannot identify a run.
         if self.strategy_spec is None:
             return None
-        payload = [self.input_id, self.execution_version, self.base_timeframe.value,
+        payload = [self.input_id, self.execution_version, self.effective_signal_timeframe.value,
                    self.strategy_spec.model_dump()]
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return sha256(encoded.encode()).hexdigest()
@@ -214,7 +224,10 @@ def _apply(account: TradingEngine, command: Command, now: datetime, index: int) 
 
 
 def run_backtest(inputs: BacktestInput, strategy_factory: Callable[[], ClosedBarStrategy],
-                 *, strategy_spec: StrategySpec | None = None) -> BacktestRun:
+                 *, strategy_spec: StrategySpec | None = None,
+                 signal_timeframe: Timeframe | None = None,
+                 cancelled: Callable[[], bool] | None = None,
+                 progress: Callable[[int], None] | None = None) -> BacktestRun:
     """Process closed base candles once, without timers, HTTP, or market-data requests.
 
     A factory must return a fresh deterministic strategy each run. Signals are
@@ -222,6 +235,9 @@ def run_backtest(inputs: BacktestInput, strategy_factory: Callable[[], ClosedBar
     Positions and pending orders are not forcibly closed at the end.
     """
     dataset = inputs.dataset
+    signal_timeframe = Timeframe(signal_timeframe or dataset.instrument.base_timeframe)
+    if signal_timeframe == Timeframe.S30 and dataset.instrument.base_timeframe != Timeframe.S30:
+        raise ValueError("Signal timeframe cannot be smaller than base timeframe")
     # Match the default Decimal precision of Replay, independent of caller context.
     with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
         with localcontext():
@@ -229,6 +245,8 @@ def run_backtest(inputs: BacktestInput, strategy_factory: Callable[[], ClosedBar
         warmup_bars = 0
         mark = None
         for candle in dataset.warmup_candles():
+            if cancelled is not None and cancelled():
+                raise BacktestCancelled()
             with localcontext():
                 if strategy.on_warmup(candle) is not None:
                     raise ValueError("Warmup must not return trading commands")
@@ -247,6 +265,8 @@ def run_backtest(inputs: BacktestInput, strategy_factory: Callable[[], ClosedBar
         outcomes = []
         processed_bars = 0
         for index, candle in enumerate(dataset.trading_candles()):
+            if cancelled is not None and cancelled():
+                raise BacktestCancelled()
             account.on_candle(candle)
             point = equity_point(account, candle.close_time)
             equity.append(point)
@@ -258,12 +278,18 @@ def run_backtest(inputs: BacktestInput, strategy_factory: Callable[[], ClosedBar
             for command in commands:
                 outcomes.append(_apply(account, command, candle.close_time, index))
             processed_bars += 1
+            if progress is not None and processed_bars % 256 == 0:
+                progress(processed_bars)
 
+        if cancelled is not None and cancelled():
+            raise BacktestCancelled()
+        if progress is not None:
+            progress(processed_bars)
         dataset_id, input_id = inputs.identities()
         return BacktestRun(
             dataset_id, input_id, EXECUTION_VERSION, dataset.instrument.base_timeframe,
             dataset.start, dataset.end, equity[-1].time, warmup_bars, processed_bars,
             tuple(equity), tuple({**asdict(o), "request": o.request.model_dump()} for o in account.orders),
             tuple(dict(t) for t in account.trades), account.snapshot(), tuple(outcomes),
-            dataset.instrument, dataset.warmup_start, inputs.account_config_json, strategy_spec,
+            dataset.instrument, dataset.warmup_start, inputs.account_config_json, strategy_spec, signal_timeframe,
         )

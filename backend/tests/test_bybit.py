@@ -69,3 +69,66 @@ def test_history_over_100_pages(monkeypatch):
 
     asyncio.run(run())
     assert calls == 101
+
+
+def test_http_and_payload_diagnostics():
+    import pytest
+    from app.providers.base import ProviderError
+
+    cases = [
+        (403, {"secret": "DO_NOT_EXPOSE"}, "Bybit HTTP 403"),
+        (429, {}, "Bybit HTTP 429"),
+        (503, {}, "Bybit HTTP 503"),
+        (200, {"retCode": 10006, "retMsg": "DO_NOT_EXPOSE"}, "Bybit error 10006"),
+        (200, {"retCode": "0"}, "missing/invalid retCode"),
+        (200, {"retCode": 0, "result": []}, "missing/invalid result"),
+        (200, ["DO_NOT_EXPOSE"], "missing/invalid retCode"),
+    ]
+
+    async def run():
+        for status, payload, expected in cases:
+            async with httpx.AsyncClient(
+                base_url="https://api.bybit.com",
+                transport=httpx.MockTransport(lambda r: httpx.Response(status, json=payload)),
+            ) as client:
+                with pytest.raises(ProviderError, match=expected) as caught:
+                    await BybitProvider(client)._get("/v5/market/kline", {"secret": "DO_NOT_EXPOSE"})
+                assert "endpoint=api.bybit.com/v5/market/kline" in str(caught.value)
+                assert "DO_NOT_EXPOSE" not in str(caught.value)
+        async with httpx.AsyncClient(
+            base_url="https://api.bybit.com",
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, text="DO_NOT_EXPOSE")),
+        ) as client:
+            with pytest.raises(ProviderError, match="Bybit invalid JSON") as caught:
+                await BybitProvider(client)._get("/v5/market/kline", {})
+            assert "DO_NOT_EXPOSE" not in str(caught.value)
+
+    asyncio.run(run())
+
+
+def test_network_diagnostics():
+    import ssl
+    import pytest
+    from app.providers.base import ProviderError
+
+    def tls_failure(request):
+        try:
+            raise ssl.SSLCertVerificationError("certificate verify failed DO_NOT_EXPOSE")
+        except ssl.SSLError as exc:
+            raise httpx.ConnectError("DO_NOT_EXPOSE", request=request) from exc
+
+    def timeout(request):
+        raise httpx.ReadTimeout("DO_NOT_EXPOSE", request=request)
+
+    async def run():
+        for handler, expected in [(tls_failure, "TLS/certificate verification failure"),
+                                  (timeout, "ReadTimeout")]:
+            async with httpx.AsyncClient(
+                base_url="https://api.bybit.com", transport=httpx.MockTransport(handler),
+            ) as client:
+                with pytest.raises(ProviderError, match=expected) as caught:
+                    await BybitProvider(client)._get("/v5/market/kline", {})
+                assert "endpoint=api.bybit.com/v5/market/kline" in str(caught.value)
+                assert "DO_NOT_EXPOSE" not in str(caught.value)
+
+    asyncio.run(run())

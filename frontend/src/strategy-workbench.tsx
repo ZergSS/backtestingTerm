@@ -1,0 +1,170 @@
+import {useEffect,useRef,useState} from 'react';
+import {createChart,ColorType,LineSeries,type UTCTimestamp} from 'lightweight-charts';
+import {DateTimeField} from './date-time-field';
+import {StrategyEditor} from './strategy-editor';
+import {blankPython,endAfterDays,makeRun,marketOptions,normalizeUtcMinute,preset,template,validatePeriod,maxBacktestEnd,MAX_BACKTEST_WARMUP_DAYS,type Draft,type Scenario} from './strategy-model';
+import {metricLabels, type MetricKey} from './metric-labels';
+import './strategy-workbench.css';
+
+type StrategyRow={id:string;name:string;revision:number;kind:Draft['kind']};
+type Saved=StrategyRow&{selected_revision?:number;draft:Draft};
+type Revision={revision:number;created_at:string};
+type Run={id:string;strategy_id:string;revision:number;status:string;processed_bars:number;total_bars:number|null;error:string|null;cancel_requested:boolean;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string};summary?:Summary|null};
+type Scalar=string|number|null;
+type Summary={metadata:Record<string,Scalar>;account:Record<string,Scalar>;statistics:Record<string,unknown>;execution:Record<string,unknown>};
+type CurvePoint={time:string;equity:Scalar;balance:Scalar};
+type Report=Summary&{statistics:Summary['statistics']&{curve:CurvePoint[];overall:Record<string,Scalar>;long:Record<string,Scalar>;short:Record<string,Scalar>};trades:Record<string,Scalar>[]};
+const statusNames:Record<string,string>={queued:'В очереди',preparing:'Загрузка истории',running:'Расчёт',reporting:'Отчёт',completed:'Готово',failed:'Ошибка',cancelled:'Отменён'};
+const active=(r:Run)=>['queued','preparing','running','reporting'].includes(r.status);
+function errorText(e:unknown){return e instanceof Error?e.message:String(e);}
+async function api<T>(path:string,method='GET',body?:unknown,signal?:AbortSignal):Promise<T>{
+  const response=await fetch('/api'+path,{method,signal,headers:body===undefined?undefined:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+  if(!response.ok){const e=await response.json().catch(()=>null);const d=e?.detail;throw Error(typeof d==='string'?d:Array.isArray(d)?d.map((x:{loc?:unknown[];msg?:string})=>[x.loc?.join('.'),x.msg].filter(Boolean).join(': ')).join('\n'):'HTTP '+response.status);}
+  if(response.status===204)return undefined as T;
+  return response.json();
+}
+const fmt=(v:unknown,digits=2)=>v===null||v===undefined||v===''?'—':Number.isFinite(Number(v))?Number(v).toLocaleString('ru-RU',{maximumFractionDigits:digits}):String(v);
+const when=(v:unknown)=>typeof v==='string'?v.slice(0,16).replace('T',' '):'—';
+const labels:Record<string,string>={balance:'Начальный баланс',fee_rate:'Комиссия (доля)',max_leverage:'Макс. плечо',quantity_step:'Шаг количества',min_quantity:'Мин. количество',price_step:'Шаг цены',slippage_bps:'Проскальзывание, bps',min_notional:'Мин. номинал',contract_margin:'ГО на контракт',tick_value:'Стоимость шага'};
+function ScenarioEditor({scenario,switchMarket,setScenario}:{scenario:Scenario;switchMarket:(e:string,m:string)=>void;setScenario:(s:Scenario)=>void}){
+  const max=new Date().toISOString().slice(0,16);
+  const period=validatePeriod(scenario);
+  const maxEnd=maxBacktestEnd(scenario.start,scenario.warmupDays);
+  const rangeOptions=[1,7,30,90,180,365].map(days=>{const end=endAfterDays(scenario.start,days);return {days,end:end&&maxEnd&&end<=maxEnd?end:null};});
+  return <section className="sw-setup"><h3>Параметры Backtest</h3><div className="sw-fields"><label>Биржа<select value={scenario.exchange} onChange={e=>switchMarket(e.target.value,marketOptions[e.target.value][0])}><option value="bybit">Bybit</option><option value="moex">Московская биржа</option></select></label>
+    <label>Рынок<select value={scenario.market} onChange={e=>switchMarket(scenario.exchange,e.target.value)}>{marketOptions[scenario.exchange].map(m=><option key={m}>{m}</option>)}</select></label><label>Тикер<input value={scenario.symbol} onChange={e=>setScenario({...scenario,symbol:e.target.value.toUpperCase()})}/></label>
+    <label>Начало (UTC)<DateTimeField required max={max} retainInvalidText normalizeText={normalizeUtcMinute} ariaLabel="Начало (UTC)" value={scenario.start} onChange={start=>setScenario({...scenario,start})}/></label>
+    <label>Конец (UTC, не включается)<DateTimeField required max={max} retainInvalidText normalizeText={normalizeUtcMinute} ariaLabel="Конец (UTC)" value={scenario.end} onChange={end=>setScenario({...scenario,end})}/></label>
+    <label>Прогрев, дней<input type="number" min={0} max={MAX_BACKTEST_WARMUP_DAYS} step={1} value={Number.isFinite(scenario.warmupDays)?scenario.warmupDays:''} onChange={e=>setScenario({...scenario,warmupDays:e.target.valueAsNumber})}/></label></div>
+    <div className="sw-range"><span>Установить конец от начала:</span><div className="sw-create">{rangeOptions.map(({days,end})=><button type="button" className="secondary" key={days} disabled={!end} onClick={()=>end&&setScenario({...scenario,end})}>{days} {days===1?'день':'дней'}</button>)}<button type="button" className="secondary" disabled={!maxEnd} onClick={()=>maxEnd&&setScenario({...scenario,end:maxEnd})}>Максимум 2 года</button></div></div>
+    <p className="sw-note">Дату можно ввести без времени (00:00 UTC). Например, 1 декабря: начало 2025-12-01, конец 2025-12-02.</p>
+    {period.ok?<p className="sw-period-ok" role="status">Торги: {fmt(period.tradingDays,4)} дн. · с прогревом: {fmt(period.totalDays,4)} / {fmt(period.maxDays,0)} дн.</p>:<p className="sw-error sw-period-error" role="alert">{period.message}</p>}
+    <p className="sw-note">Базовые свечи 1m. Исторический период вместе с прогревом до 24 календарных месяцев (2 года).</p><h3>Сценарные условия исполнения</h3><p className="sw-note">Параметры вводятся вручную; шаблон не подтверждает историческую спецификацию инструмента. Все операции виртуальные.</p>
+    <div className="sw-fields">{Object.entries(scenario.config).map(([k,v])=><label key={k}>{labels[k]??k}<input type="number" step="any" value={v} onChange={e=>setScenario({...scenario,config:{...scenario.config,[k]:e.target.value}})}/></label>)}</div>
+  </section>;
+}
+function EquityChart({curve}:{curve:CurvePoint[]}){
+  const host=useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    if(!host.current||!curve.length)return;
+    const chart=createChart(host.current,{autoSize:true,layout:{background:{type:ColorType.Solid,color:'#111827'},textColor:'#aab8ca'},grid:{vertLines:{color:'#233043'},horzLines:{color:'#233043'}},timeScale:{timeVisible:true,secondsVisible:false},rightPriceScale:{borderColor:'#37465b'}});
+    // Deduplicate equal timestamps (initial point) before handing ordered points to the chart.
+    const rows=new Map<number,{time:UTCTimestamp;value:number}>();
+    for(const p of curve){const time=(Date.parse(p.time)/1000) as UTCTimestamp,value=Number(p.equity);if(p.equity!==null&&Number.isFinite(time)&&Number.isFinite(value))rows.set(time,{time,value});}
+    const data=[...rows.values()].sort((a,b)=>a.time-b.time);
+    const line=chart.addSeries(LineSeries,{color:'#2dd4bf',lineWidth:2,priceLineVisible:false});
+    line.setData(data);chart.timeScale().fitContent();return()=>chart.remove();
+  },[curve]);
+  return <div ref={host} className="sw-equity" aria-label="Кривая капитала (Equity Curve)"/>;
+}
+function ResultView({run,report,error,loading}:{run:Run|null;report:Report|null;error:string;loading:boolean}){
+  const [page,setPage]=useState(0);
+  useEffect(()=>setPage(0),[run?.id]);
+  if(!run)return error?<p className="sw-error" role="alert">{error}</p>:<p className="sw-note">Выберите запуск в истории.</p>;
+  const s=run.summary;
+  const stats=s?.statistics??{};
+  const overall=(stats.overall??{}) as Record<string,unknown>;
+  const cards:[MetricKey,unknown][]=[['final_equity',s?.account.final_equity],['equity_change',s?.account.equity_change],['return_pct',stats.return_pct],['closed_execution_count',s?.execution.closed_execution_count],['win_rate',overall.win_rate],['profit_factor',overall.profit_factor],['max_drawdown_pct',stats.max_drawdown_pct],['total_commissions',s?.account.total_commissions]];
+  return <section className="sw-results"><div className="sw-row"><h3>{run.request.instrument.symbol} · v{run.revision}</h3><span className={'sw-status '+run.status}>{statusNames[run.status]??run.status}</span></div>
+    <p className="sw-note">{run.request.instrument.exchange.toUpperCase()} / {run.request.instrument.market} · {when(run.request.start)} — {when(run.request.end)} UTC</p>
+    <p>{run.processed_bars} / {run.total_bars??'…'} свечей {run.cancel_requested&&' · отмена запрошена'}</p>
+    {active(run)&&<progress max={run.total_bars??1} value={run.total_bars?run.processed_bars:undefined}/>}
+    {run.error&&<p role="alert" className="sw-error">{run.error}</p>}
+    {s&&<><div className="sw-metrics">{cards.map(([key,value])=><div key={key}><span>{metricLabels[key]}</span><strong>{fmt(value)}</strong></div>)}</div>
+      <p className="sw-note">Валюта (Currency): {s.metadata.currency} · {metricLabels.open_position_count}: {fmt(s.execution.open_position_count,0)} · {metricLabels.closed_net_pnl}: {fmt(s.account.closed_net_pnl)}</p>
+      <div className="sw-exports">{['report','input','trades','equity','statistics','orders','commands'].map(k=><a key={k} href={'/api/backtests/'+run.id+'/export/'+k} download>{k}.{['report','input'].includes(k)?'json':'csv'}</a>)}</div></>}
+    {loading&&<p>Загрузка отчёта…</p>}{error&&<p className="sw-error" role="alert">{error}</p>}
+    {report&&<><h3>Кривая капитала (Equity Curve)</h3>{Number(report.metadata.sample_count)>report.statistics.curve.length&&<p className="sw-note">График: {report.statistics.curve.length.toLocaleString('ru-RU')} из {fmt(report.metadata.sample_count,0)} точек. Полная история — в экспорте.</p>}<EquityChart curve={report.statistics.curve}/><h3>Закрытые исполнения</h3>
+      <div className="sw-table-wrap"><table><thead><tr>{['№',...(['side','opened_at','closed_at','entry','exit','quantity','net_pnl','reason'] as const).map(k=>metricLabels[k])].map(h=><th key={h}>{h}</th>)}</tr></thead><tbody>{report.trades.slice(page*50,(page+1)*50).map((t,i)=><tr key={i}><td>{t.execution_number}</td><td>{t.side==='long'?'Лонг (Long)':t.side==='short'?'Шорт (Short)':t.side}</td><td>{when(t.opened_at)}</td><td>{when(t.closed_at)}</td><td>{fmt(t.entry,8)}</td><td>{fmt(t.exit,8)}</td><td>{fmt(t.quantity,8)}</td><td className={Number(t.net_pnl)<0?'sw-negative':'sw-positive'}>{fmt(t.net_pnl)}</td><td>{t.reason}</td></tr>)}</tbody></table>{!report.trades.length&&<p>Закрытых сделок нет.</p>}</div>
+      <div className="sw-row"><button className="secondary" disabled={!page} onClick={()=>setPage(p=>p-1)}>←</button><span>{report.trades.length?Math.min(page*50+1,report.trades.length):0}–{Math.min((page+1)*50,report.trades.length)} из {report.trades.length}</span><button className="secondary" disabled={(page+1)*50>=report.trades.length} onClick={()=>setPage(p=>p+1)}>→</button></div>
+      <details><summary>Статистика длинных (Long) и коротких (Short) позиций</summary><div className="sw-table-wrap"><table><thead><tr><th>Показатель (Metric)</th><th>Лонг (Long)</th><th>Шорт (Short)</th></tr></thead><tbody>{(['trade_count','net_profit','win_rate','profit_factor','commissions','expectancy'] as const).map(k=><tr key={k}><td>{metricLabels[k]}</td><td>{fmt(report.statistics.long[k])}</td><td>{fmt(report.statistics.short[k])}</td></tr>)}</tbody></table></div></details></>}
+  </section>;
+}
+export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:string;market:string;symbol:string;onClose:()=>void}){
+  const [draft,setDraft]=useState<Draft>(()=>template(exchange));
+  const [saved,setSaved]=useState<Saved|null>(null);
+  const [baseline,setBaseline]=useState(()=>JSON.stringify(template(exchange)));
+  const [scenario,setScenario]=useState(()=>preset(exchange,market,symbol));
+  const [strategies,setStrategies]=useState<StrategyRow[]>([]);
+  const [revisions,setRevisions]=useState<Revision[]>([]);
+  const [runs,setRuns]=useState<Run[]>([]);
+  const [offset,setOffset]=useState(0);
+  const [runId,setRunId]=useState('');
+  const [run,setRun]=useState<Run|null>(null);
+  const [report,setReport]=useState<Report|null>(null);
+  const [reportError,setReportError]=useState('');
+  const [error,setError]=useState('');
+  const [notice,setNotice]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [loadingReport,setLoadingReport]=useState(false);
+  const [tab,setTab]=useState<'editor'|'results'>('editor');
+  const lock=useRef(false);
+  const dialogRef=useRef<HTMLElement>(null);
+  useEffect(()=>{const previous=document.activeElement;dialogRef.current?.focus();return()=>{if(previous instanceof HTMLElement&&previous.isConnected)previous.focus();};},[]);
+  const changed=JSON.stringify(draft)!==baseline;
+  const dirty=!saved||changed;
+  const version=saved?.selected_revision??saved?.revision;
+  const older=!!saved&&version!==saved.revision;
+  const strategyKind=draft.kind;
+  const period=validatePeriod(scenario);
+  function allowDiscard(){return !changed||window.confirm('Несохранённые изменения будут потеряны. Продолжить?');}
+  const close=()=>{if(!lock.current&&allowDiscard())onClose();};
+  async function refreshStrategies(){setStrategies(await api<StrategyRow[]>('/strategies'));}
+  async function refreshRuns(page=offset){setRuns(await api<Run[]>('/backtests?limit=50&offset='+page));}
+  useEffect(()=>{const c=new AbortController();api<StrategyRow[]>('/strategies','GET',undefined,c.signal).then(setStrategies).catch(e=>{if(!c.signal.aborted)setError(errorText(e));});return()=>c.abort();},[]);
+  useEffect(()=>{
+    let stop=false;let timer:number|undefined;const c=new AbortController();
+    const poll=async()=>{try{const rows=await api<Run[]>('/backtests?limit=50&offset='+offset,'GET',undefined,c.signal);if(!stop)setRuns(rows);}catch(e){if(!stop)setError(errorText(e));}finally{if(!stop)timer=window.setTimeout(poll,2500);}};
+    void poll();return()=>{stop=true;c.abort();window.clearTimeout(timer);};
+  },[offset]);
+  useEffect(()=>{
+    setRun(null);setReport(null);setReportError('');
+    if(!runId)return;
+    let stop=false;let timer:number|undefined;const c=new AbortController();
+    const poll=async()=>{try{const r=await api<Run>('/backtests/'+runId,'GET',undefined,c.signal);if(stop)return;setRun(r);setReportError('');if(active(r))timer=window.setTimeout(poll,800);}catch(e){if(!stop){setReportError(errorText(e));timer=window.setTimeout(poll,3000);}}};
+    void poll();return()=>{stop=true;c.abort();window.clearTimeout(timer);};
+  },[runId]);
+  useEffect(()=>{
+    if(run?.status!=='completed')return;
+    const c=new AbortController();setLoadingReport(true);setReportError('');
+    api<Report>('/backtests/'+run.id+'/preview','GET',undefined,c.signal).then(r=>{if(!c.signal.aborted)setReport(r);}).catch(e=>{if(!c.signal.aborted)setReportError(errorText(e));}).finally(()=>{if(!c.signal.aborted)setLoadingReport(false);});
+    return()=>{c.abort();setLoadingReport(false);};
+  },[run?.id,run?.status]);
+  async function action(fn:()=>Promise<void>){if(lock.current)return;lock.current=true;setBusy(true);setError('');setNotice('');try{await fn();}catch(e){setError(errorText(e));}finally{lock.current=false;setBusy(false);}}
+  function adopt(row:Saved){setSaved(row);setDraft(row.draft);setBaseline(JSON.stringify(row.draft));}
+  async function load(id:string,revision?:number){if(!allowDiscard())return;await action(async()=>{const row=await api<Saved>('/strategies/'+id+(revision?'/revisions/'+revision:''));const versions=await api<Revision[]>('/strategies/'+id+'/revisions');adopt(row);setRevisions(versions);setTab('editor');});}
+  function create(kind:Draft['kind']){if(!allowDiscard())return;const next=kind==='visual'?template(scenario.exchange):blankPython();setSaved(null);setBaseline(JSON.stringify(next));setRevisions([]);setDraft(next);setTab('editor');setError('');setNotice('');}
+  async function save(){await action(async()=>{const row=await api<Saved>(saved?'/strategies/'+saved.id:'/strategies',saved?'PUT':'POST',saved?{expected_revision:saved.revision,draft}:draft);adopt(row);setNotice('Сохранена версия '+row.revision);setRevisions(await api<Revision[]>('/strategies/'+row.id+'/revisions'));await refreshStrategies();});}
+  async function archive(){if(!saved||!window.confirm('Архивировать стратегию? Несохранённые правки будут потеряны. История запусков сохранится.'))return;await action(async()=>{await api('/strategies/'+saved.id,'DELETE');const next=template(scenario.exchange);setSaved(null);setDraft(next);setBaseline(JSON.stringify(next));setRevisions([]);await refreshStrategies();setNotice('Стратегия архивирована.');});}
+  async function launch(){if(!saved||draft.kind!=='visual'||dirty||!version)return;await action(async()=>{const body=makeRun(saved.id,version,scenario,draft.definition);const r=await api<Run>('/backtests','POST',body);setRunId(r.id);setTab('results');setOffset(0);setNotice('Запуск поставлен в очередь.');await refreshRuns(0);});}
+  async function cancel(){if(!run)return;await action(async()=>{const r=await api<Run>('/backtests/'+run.id+'/cancel','POST');setRun(r);await refreshRuns();});}
+  function switchMarket(e:string,m:string){setError('');setScenario(prev=>({...preset(e,m),start:prev.start,end:prev.end,warmupDays:prev.warmupDays}));}
+  return <div className="sw-overlay"><section ref={dialogRef} tabIndex={-1} className="sw-window" role="dialog" aria-modal="true" aria-label="Стратегии и Backtest" onKeyDown={e=>{
+    e.stopPropagation();
+    if(e.key==='Escape'){e.preventDefault();close();}
+    if(e.key==='Tab'){
+      const items=Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href],summary')??[]).filter(el=>el.getClientRects().length>0);
+      if(!items.length){e.preventDefault();return;}
+      if(e.shiftKey&&(document.activeElement===items[0]||document.activeElement===dialogRef.current)){e.preventDefault();items.at(-1)?.focus();}
+      else if(!e.shiftKey&&document.activeElement===items.at(-1)){e.preventDefault();items[0].focus();}
+    }
+  }}>
+    <div className="sw-top"><h2>Стратегии и Backtest</h2><div className="sw-row"><button className={tab==='editor'?'active':'secondary'} onClick={()=>setTab('editor')}>Конструктор</button><button className={tab==='results'?'active':'secondary'} onClick={()=>setTab('results')}>Результаты</button><button className="secondary" disabled={busy} onClick={close}>Закрыть ×</button></div></div>
+    {error&&<div className="sw-error sw-message" role="alert">{error}</div>}{notice&&<div className="sw-message" role="status">{notice}</div>}
+    <div className="sw-layout">
+      <aside className="sw-side"><div className="sw-row"><h3>Стратегии</h3><button className="secondary" disabled={busy} onClick={()=>void action(refreshStrategies)}>↻</button></div>
+        <div className="sw-create"><button disabled={busy} onClick={()=>create('visual')}>+ Визуальная</button><button className="secondary" disabled={busy} onClick={()=>create('python')}>+ Python</button></div>
+        <div className="sw-list">{strategies.map(s=><button key={s.id} disabled={busy} className={saved?.id===s.id?'active':'secondary'} onClick={()=>void load(s.id)}><b>{s.name}</b><small>{s.kind} · v{s.revision}</small></button>)}{!strategies.length&&<p className="sw-note">Нет сохранённых стратегий.</p>}</div>
+        <h3>История запусков</h3><div className="sw-list">{runs.map(r=><button key={r.id} className={runId===r.id?'active':'secondary'} onClick={()=>{setRunId(r.id);setTab('results');}}><b>{r.request.instrument.symbol} · v{r.revision}</b><small>{strategies.find(s=>s.id===r.strategy_id)?.name??r.strategy_id.slice(0,8)}</small><small>{when(r.created_at)} UTC</small><span className={'sw-status '+r.status}>{statusNames[r.status]??r.status}</span></button>)}</div>
+        <div className="sw-row"><button className="secondary" disabled={!offset} onClick={()=>setOffset(x=>Math.max(0,x-50))}>←</button><span>{runs.length?offset+1:0}–{runs.length?offset+runs.length:0}</span><button className="secondary" disabled={runs.length<50} onClick={()=>setOffset(x=>x+50)}>→</button></div>
+      </aside>
+      <div className="sw-center">{tab==='editor'?<><div className="sw-row sw-editor-heading"><strong>{strategyKind==='visual'?'Визуальный редактор':'Python редактор'}{dirty?' · не сохранено':''}</strong>
+        {saved&&<select aria-label="Версия стратегии" disabled={busy} value={version} onChange={e=>void load(saved.id,Number(e.target.value))}>{revisions.map(v=><option key={v.revision} value={v.revision}>v{v.revision}</option>)}</select>}
+        <button disabled={busy||older||!dirty} onClick={()=>void save()}>{saved?'Сохранить версию':'Сохранить'}</button>{saved&&<button className="secondary" disabled={busy} onClick={()=>void archive()}>В архив</button>}</div>
+        {older&&<p className="sw-note">Историческая версия доступна для просмотра и запуска. Для редактирования выберите текущую.</p>}
+        <StrategyEditor draft={draft} setDraft={setDraft} disabled={older||busy}/></>:<><ResultView run={run} report={report} error={reportError} loading={loadingReport}/>{run&&active(run)&&<button disabled={busy||run.cancel_requested} className="secondary" onClick={()=>void cancel()}>Отменить запуск</button>}</>}</div>
+      <aside className="sw-config"><ScenarioEditor scenario={scenario} switchMarket={switchMarket} setScenario={next=>{setScenario(next);setError('');}}/><button className="sw-launch" disabled={busy||!saved||dirty||strategyKind==='python'||!period.ok} onClick={()=>void launch()}>Запустить Backtest</button>
+        {strategyKind==='python'?<p className="sw-note">Выполнение Python будет доступно после изоляции.</p>:dirty?<p className="sw-note">Сохраните стратегию перед запуском.</p>:saved&&<p className="sw-note">Будет выполнена версия v{version}.</p>}</aside>
+    </div>
+  </section></div>;
+}
