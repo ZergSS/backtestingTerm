@@ -2,7 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import {createChart,ColorType,LineSeries,type UTCTimestamp} from 'lightweight-charts';
 import {DateTimeField} from './date-time-field';
 import {StrategyEditor} from './strategy-editor';
-import {blankPython,endAfterDays,makeRun,marketOptions,normalizeUtcMinute,preset,template,validatePeriod,maxBacktestEnd,MAX_BACKTEST_WARMUP_DAYS,type Draft,type Scenario} from './strategy-model';
+import {blankPython,endAfterDays,makeRun,marketOptions,normalizeUtcMinute,preset,template,validatePeriod,maxBacktestEnd,MAX_BACKTEST_WARMUP_DAYS,type Draft,type Scenario,type PythonEnvironment} from './strategy-model';
 import {metricLabels, type MetricKey} from './metric-labels';
 import './strategy-workbench.css';
 
@@ -98,6 +98,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   const [notice,setNotice]=useState('');
   const [busy,setBusy]=useState(false);
   const [pythonEnabled,setPythonEnabled]=useState(false);
+  const [environments,setEnvironments]=useState<PythonEnvironment[]>([]);
   const [loadingReport,setLoadingReport]=useState(false);
   const [tab,setTab]=useState<'editor'|'results'>('editor');
   const lock=useRef(false);
@@ -109,6 +110,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   const older=!!saved&&version!==saved.revision;
   const archived=!!saved?.archived;
   const strategyKind=draft.kind;
+  const environmentMissing=draft.kind==='python'&&!!draft.environment_image&&!environments.some(p=>p.image_id===draft.environment_image);
   const period=validatePeriod(scenario);
   function allowDiscard(){return !changed||window.confirm('Несохранённые изменения будут потеряны. Продолжить?');}
   const close=()=>{if(!lock.current&&allowDiscard())onClose();};
@@ -117,7 +119,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   useEffect(()=>{const c=new AbortController();api<StrategyRow[]>('/strategies?archived='+showArchived,'GET',undefined,c.signal).then(setStrategies).catch(e=>{if(!c.signal.aborted)setError(errorText(e));});return()=>c.abort();},[showArchived]);
   useEffect(()=>{
     let stopped=false;let timer:number|undefined;const c=new AbortController();
-    const poll=async()=>{try{const caps=await api<{python_enabled:boolean}>('/strategies/capabilities','GET',undefined,c.signal);if(!stopped)setPythonEnabled(caps.python_enabled===true);}catch{if(!stopped)setPythonEnabled(false);}finally{if(!stopped)timer=window.setTimeout(poll,5000);}};
+    const poll=async()=>{try{const caps=await api<{python_enabled:boolean}>('/strategies/capabilities','GET',undefined,c.signal);if(!stopped)setPythonEnabled(caps.python_enabled===true);const profiles=await api<PythonEnvironment[]>('/strategies/environments','GET',undefined,c.signal);if(!stopped)setEnvironments(profiles);}catch{if(!stopped){setPythonEnabled(false);setEnvironments([]);}}finally{if(!stopped)timer=window.setTimeout(poll,5000);}};
     void poll();return()=>{stopped=true;c.abort();window.clearTimeout(timer);};
   },[]);
   useEffect(()=>{
@@ -148,7 +150,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   async function archive(){if(!saved||!window.confirm('Переместить стратегию в архив? Несохранённые правки будут потеряны. История запусков сохранится.'))return;await action(async()=>{await api('/strategies/'+saved.id,'DELETE');clearSelection();await refreshStrategies();setNotice('Стратегия перемещена в архив.');});}
   async function restore(){if(!saved||!archived)return;await action(async()=>{await api('/strategies/'+saved.id+'/restore','POST');clearSelection();await refreshStrategies();setNotice('Стратегия восстановлена.');});}
   async function purge(){if(!saved||!archived||!window.confirm('Удалить навсегда «'+saved.name+'»? Будут удалены все её версии, результаты Backtest и файлы отчётов в базе. Это действие нельзя отменить.'))return;await action(async()=>{await api('/strategies/'+saved.id+'/permanent','DELETE');setRunId('');setRun(null);setReport(null);clearSelection();await refreshStrategies();setOffset(0);await refreshRuns(0);setNotice('Стратегия и её история удалены.');});}
-  async function launch(){if(!saved||archived||dirty||!version||(draft.kind==='python'&&!pythonEnabled))return;await action(async()=>{const body=makeRun(saved.id,version,scenario,draft.kind==='visual'?draft.definition:undefined);const r=await api<Run>('/backtests','POST',body);setRunId(r.id);setTab('results');setOffset(0);setNotice('Запуск поставлен в очередь.');await refreshRuns(0);});}
+  async function launch(){if(!saved||archived||dirty||!version||environmentMissing||(draft.kind==='python'&&!pythonEnabled))return;await action(async()=>{const body=makeRun(saved.id,version,scenario,draft.kind==='visual'?draft.definition:undefined);const r=await api<Run>('/backtests','POST',body);setRunId(r.id);setTab('results');setOffset(0);setNotice('Запуск поставлен в очередь.');await refreshRuns(0);});}
   async function cancel(){if(!run)return;await action(async()=>{const r=await api<Run>('/backtests/'+run.id+'/cancel','POST');setRun(r);await refreshRuns();});}
   function switchMarket(e:string,m:string){setError('');setScenario(prev=>({...preset(e,m),start:prev.start,end:prev.end,warmupDays:prev.warmupDays}));}
   return <div className="sw-overlay"><section ref={dialogRef} tabIndex={-1} className="sw-window" role="dialog" aria-modal="true" aria-label="Стратегии и Backtest" onKeyDown={e=>{
@@ -175,9 +177,9 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
         <button disabled={busy||older||archived||!dirty} onClick={()=>void save()}>{saved?'Сохранить версию':'Сохранить'}</button>{saved&&(archived?<><button className="secondary" disabled={busy} onClick={()=>void restore()}>Восстановить</button><button className="secondary sw-delete" disabled={busy} onClick={()=>void purge()}>Удалить навсегда</button></>:<button className="secondary" disabled={busy} onClick={()=>void archive()}>В архив</button>)}</div>
         {archived&&<p className="sw-note">Стратегия в архиве. Восстановите её для редактирования и запуска.</p>}
         {older&&!archived&&<p className="sw-note">Историческая версия доступна для просмотра и запуска. Для редактирования выберите текущую.</p>}
-        <StrategyEditor draft={draft} setDraft={setDraft} disabled={older||archived||busy} documentKey={(saved?.id??'new')+':'+(version??0)} onSave={()=>{if(dirty&&!older&&!archived&&!busy)void save();}}/></>:<><ResultView run={run} report={report} error={reportError} loading={loadingReport}/>{run&&active(run)&&<button disabled={busy||run.cancel_requested} className="secondary" onClick={()=>void cancel()}>Отменить запуск</button>}</>}</div>
-      <aside className="sw-config"><ScenarioEditor scenario={scenario} switchMarket={switchMarket} setScenario={next=>{setScenario(next);setError('');}}/><button className="sw-launch" disabled={busy||!saved||archived||dirty||(strategyKind==='python'&&!pythonEnabled)||!period.ok} onClick={()=>void launch()}>Запустить Backtest</button>
-        {strategyKind==='python'&&!pythonEnabled?<p className="sw-note">Для запуска Python подключите локальный брокер исполнителя. Визуальные стратегии остаются доступны.</p>:dirty?<p className="sw-note">Сохраните стратегию перед запуском.</p>:saved&&<p className="sw-note">Будет выполнена версия v{version}.</p>}</aside>
+        <StrategyEditor draft={draft} setDraft={setDraft} disabled={older||archived||busy} environments={environments} documentKey={(saved?.id??'new')+':'+(version??0)} onSave={()=>{if(dirty&&!older&&!archived&&!busy)void save();}}/></>:<><ResultView run={run} report={report} error={reportError} loading={loadingReport}/>{run&&active(run)&&<button disabled={busy||run.cancel_requested} className="secondary" onClick={()=>void cancel()}>Отменить запуск</button>}</>}</div>
+      <aside className="sw-config"><ScenarioEditor scenario={scenario} switchMarket={switchMarket} setScenario={next=>{setScenario(next);setError('');}}/><button className="sw-launch" disabled={busy||!saved||archived||dirty||environmentMissing||(strategyKind==='python'&&!pythonEnabled)||!period.ok} onClick={()=>void launch()}>Запустить Backtest</button>
+        {strategyKind==='python'&&!pythonEnabled?<p className="sw-note">Для запуска Python подключите локальный брокер исполнителя. Визуальные стратегии остаются доступны.</p>:environmentMissing?<p className="sw-note">Выбранное окружение недоступно. Установите его на хосте или выберите другое и сохраните версию.</p>:dirty?<p className="sw-note">Сохраните стратегию перед запуском.</p>:saved&&<p className="sw-note">Будет выполнена версия v{version}.</p>}</aside>
     </div>
   </section></div>;
 }

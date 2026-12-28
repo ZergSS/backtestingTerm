@@ -56,6 +56,11 @@ async def capabilities(request:Request):
             "python_enabled":runner.python_available()}
 
 
+@router.get("/strategies/environments")
+async def python_environments(request:Request):
+    return [p.model_dump(mode="json") for p in service(request).environments()]
+
+
 @router.get("/strategies/{key}")
 async def get_strategy(request:Request,key:str):
     return await call(service(request).store.get(key))

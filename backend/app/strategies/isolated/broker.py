@@ -1,7 +1,7 @@
 """Private Unix-socket bridge to one fixed Docker sandbox at a time.
 
 Run as a trusted local operator, never in the API container. No TCP listener,
-arbitrary docker arguments, paths or images in the client protocol.
+arbitrary docker arguments or paths; images must be operator-approved.
 """
 import argparse
 from contextlib import contextmanager
@@ -22,6 +22,7 @@ from app.strategies.isolated.protocol import (
     MAX_REQUEST, MAX_REPLY, VERSION, SandboxError, decode, encode, validate_message,
 )
 from app.strategies.isolated.transport import DEFAULT_IMAGE, DockerSandbox, _docker
+from app.strategies.isolated.environment_registry import IMAGE_PATTERN, read_registry, registry_path
 
 log = logging.getLogger(__name__)
 BROKER_VERSION = 1
@@ -89,7 +90,7 @@ def _pending(sock):
     return True
 
 
-def handle_connection(sock, image_id, *, stopping, sandbox_factory=DockerSandbox):
+def handle_connection(sock, image_id, *, stopping, sandbox_factory=DockerSandbox, profile_registry=None):
     lines = SocketLines(sock, stopping.is_set)
     deadline = monotonic() + TOTAL_SECONDS
     def remaining(timeout):
@@ -97,8 +98,19 @@ def handle_connection(sock, image_id, *, stopping, sandbox_factory=DockerSandbox
     def cancelled():
         return stopping.is_set() or _pending(sock)
     try:
-        if decode(lines.read(MAX_REQUEST, remaining(5)), MAX_REQUEST) != OPEN:
-            raise SandboxError("Invalid broker open request")
+        request=decode(lines.read(MAX_REQUEST, remaining(5)), MAX_REQUEST)
+        if request!=OPEN:
+            if (set(request)!=set(OPEN)|{"profile_image"} or request.get("broker")!=BROKER_VERSION
+                    or request.get("op")!="open" or not isinstance(request.get("profile_image"),str)
+                    or not re.fullmatch(IMAGE_PATTERN,request["profile_image"]) or profile_registry is None):
+                raise SandboxError("Invalid broker open request")
+            try:
+                allowed={p.image_id for p in read_registry(profile_registry,owner=os.getuid())}
+            except (OSError,ValueError) as exc:
+                raise SandboxError("Python environment registry unavailable") from exc
+            if request["profile_image"] not in allowed:
+                raise SandboxError("Python environment not approved by operator")
+            image_id=request["profile_image"]
         with sandbox_factory(image_id, cancelled=cancelled, total_seconds=TOTAL_SECONDS) as sandbox:
             lines.write(encode({"broker": BROKER_VERSION, "op": "ready", "image_id": sandbox.image_id},
                                MAX_REPLY), remaining(5))
@@ -200,7 +212,8 @@ def serve(path, image=DEFAULT_IMAGE, *, stopping=None, ready=None, sandbox_facto
                     except TimeoutError:
                         continue
                     with sock:
-                        handle_connection(sock, image_id, stopping=stopping, sandbox_factory=sandbox_factory)
+                        handle_connection(sock, image_id, stopping=stopping, sandbox_factory=sandbox_factory,
+                                          profile_registry=registry_path(path))
             finally:
                 path.unlink(missing_ok=True)
 

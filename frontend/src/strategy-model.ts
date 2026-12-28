@@ -5,7 +5,7 @@ export type Group = {match:'all'|'any';conditions:Condition[]};
 export type RuleKey = 'long_entry'|'long_exit'|'short_entry'|'short_exit';
 export type Indicator = {id:string;kind:string;[key:string]:string|number|null};
 export type Definition = {name:string;description:string;signal_timeframe:string;require_full_coverage:boolean;indicators:Indicator[];risk:{margin:string;leverage:number;stop_loss_pct:string|null;take_profit_pct:string|null}} & Record<RuleKey,Group|null>;
-export type Draft = {kind:'visual';definition:Definition}|{kind:'python';name:string;description:string;source:string;signal_timeframe:string;require_full_coverage:boolean};
+export type Draft = {kind:'visual';definition:Definition}|{kind:'python';name:string;description:string;source:string;signal_timeframe:string;require_full_coverage:boolean;environment_image?:string|null};
 export const rules: [RuleKey,string][] = [['long_entry','Вход Long'],['long_exit','Выход Long'],['short_entry','Вход Short'],['short_exit','Выход Short']];
 export const frames = ['1m','5m','15m','30m','1h','4h','1d','1w','1M'];
 export const priceFields = ['open','high','low','close','volume'];
@@ -25,6 +25,7 @@ export function template(exchange:string):Draft {
   const cross=(operator:string):Group=>({match:'all',conditions:[{left:indicatorOperand(fast),operator,right:indicatorOperand(slow)}]});
   return {kind:'visual',definition:{name:'EMA 9 / 21',description:'Демонстрационная стратегия пересечения EMA.',signal_timeframe:'5m',require_full_coverage:false,indicators:[fast,slow],long_entry:cross('cross_above'),long_exit:cross('cross_below'),short_entry:null,short_exit:null,risk:{margin:exchange==='moex'?'10000':'1000',leverage:1,stop_loss_pct:null,take_profit_pct:null}}};
 }
+export type PythonEnvironment={name:string;image_id:string;base_image_id:string;requirements:string[];imports:string[];packages:Record<string,string>;created_at:string};
 export function blankPython():Draft {
   return {kind:'python',name:'Python стратегия',description:'',signal_timeframe:'5m',require_full_coverage:false,source:`from app.strategies.sdk import SignalStrategy
 

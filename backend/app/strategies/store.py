@@ -149,7 +149,7 @@ class StrategyStore:
             await conn.execute(revisions.delete().where(revisions.c.strategy_id==key))
             await conn.execute(strategies.delete().where(strategies.c.id==key))
 
-    async def enqueue(self,request:RunRequest,capacity=4,*,allow_python=False):
+    async def enqueue(self,request:RunRequest,capacity=4,*,allow_python=False,approved_images=()):
         async with self.engine.begin() as conn:
             # Serialize queue-capacity checks in PostgreSQL, even with concurrent requests.
             if conn.dialect.name=="postgresql":
@@ -165,6 +165,8 @@ class StrategyStore:
                     raise Conflict("Python execution requires the isolated runner broker (not available)")
                 from app.strategies.models import PythonDraft
                 draft=PythonDraft.model_validate(row["payload"])
+                if draft.environment_image and draft.environment_image not in approved_images:
+                    raise Conflict("Python environment not approved or unavailable")
                 if draft.signal_timeframe.value=="30s":
                     raise Conflict("30s signals require 30s base history")
             else:

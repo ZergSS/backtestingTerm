@@ -46,6 +46,7 @@ class PythonDraft(FrozenModel):
     source: str = Field(min_length=1,max_length=65536)
     signal_timeframe: Timeframe = Timeframe.M5
     require_full_coverage: bool = False
+    environment_image: str | None = Field(default=None,pattern=r"^sha256:[a-f0-9]{64}$")
 
     @property
     def title(self):

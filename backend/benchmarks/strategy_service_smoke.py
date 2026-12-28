@@ -16,9 +16,15 @@ def main():
     parser.add_argument("--exchange",choices=("bybit","moex"),required=True)
     parser.add_argument("--date",type=date.fromisoformat,required=True)
     parser.add_argument("--kind",choices=("visual","python"),default="visual")
+    parser.add_argument("--environment-image",help="Approved Python environment image ID")
+    parser.add_argument("--check-talib",action="store_true",help="Assert TA-Lib works inside selected environment")
     parser.add_argument("--timeout",type=float,default=300)
     parser.add_argument("--report-dir",type=Path)
     args=parser.parse_args()
+    if (args.environment_image or args.check_talib) and args.kind!="python":
+        parser.error("Environment options require --kind python")
+    if args.check_talib and not args.environment_image:
+        parser.error("--check-talib requires an approved --environment-image")
     start=datetime.combine(args.date,time.min,tzinfo=UTC)
     end=start+timedelta(days=1)
     if end>datetime.now(UTC) or args.timeout<=0:
@@ -59,8 +65,12 @@ class RoundTrip(SignalStrategy):
             self.submitted = True
             return [Submit(request=OrderRequest(side="long", margin=Decimal("{margin}")))]
 """
+            if args.check_talib:
+                source=("import numpy as np\nimport talib\n"
+                        "assert float(talib.EMA(np.array([1.,2.,3.,4.,5.]), timeperiod=3)[-1]) == 4.0\n"
+                        +source)
             draft={"kind":"python","name":f"Python API smoke {args.exchange} {uuid4().hex[:6]}",
-                   "source":source,"signal_timeframe":"5m"}
+                   "source":source,"signal_timeframe":"5m","environment_image":args.environment_image}
         else:
             draft={"kind":"visual","definition":definition}
         strategy=call("POST","/api/strategies",json=draft).json()
@@ -95,6 +105,10 @@ class RoundTrip(SignalStrategy):
             assert meta["strategy_name"]=="isolated-python",meta
             assert meta["strategy_parameters"]["source_sha256"]==sha256(source.encode()).hexdigest()
             assert meta["strategy_parameters"]["image_id"].startswith("sha256:")
+            if args.environment_image:
+                assert meta["strategy_parameters"]["image_id"]==args.environment_image
+            if args.check_talib:
+                print("PASS: TA-Lib EMA executed inside selected environment")
             assert len(report["trades"])==1,"Expected one completed virtual round-trip"
             print("PASS: persisted Python revision, source digest, runner image and one virtual trade")
         print(f"Trades: {len(report['trades'])}; Equity: {report['account']['final_equity']}; "

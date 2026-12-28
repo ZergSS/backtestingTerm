@@ -15,6 +15,7 @@ from app.backtest.runner import BacktestCancelled
 from app.strategies.models import PythonDraft, RunRequest
 from app.strategies.isolated.host import run_isolated
 from app.strategies.isolated.protocol import SandboxError
+from app.strategies.isolated.environment_registry import read_registry, registry_path
 from app.strategies.store import StrategyStore
 from app.strategies.visual import VisualStrategyDefinition, run_visual
 
@@ -71,8 +72,18 @@ class StrategyService:
         except OSError:
             return False
 
+    def environments(self):
+        if self.broker_socket is None:
+            return []
+        try:
+            return read_registry(registry_path(self.broker_socket))
+        except (OSError,ValueError):
+            log.warning("Python environment registry unavailable")
+            return []
+
     async def enqueue(self,request):
-        row=await self.store.enqueue(request,self.capacity,allow_python=self.python_available())
+        row=await self.store.enqueue(request,self.capacity,allow_python=self.python_available(),
+            approved_images={p.image_id for p in self.environments()})
         self.wake.set()
         return row
 
@@ -131,6 +142,8 @@ class StrategyService:
                 if not self.python_available():
                     raise SandboxError("Python isolated runner broker unavailable")
                 definition=PythonDraft.model_validate(row["draft"])
+                if definition.environment_image and definition.environment_image not in {p.image_id for p in self.environments()}:
+                    raise SandboxError("Python environment not approved or unavailable")
                 if definition.signal_timeframe.value=="30s":
                     raise ValueError("30s signals require 30s base history")
             else:
@@ -158,7 +171,8 @@ class StrategyService:
                 work=asyncio.to_thread(run_isolated,inputs,definition.source,
                     signal_timeframe=definition.signal_timeframe,
                     require_full_coverage=definition.require_full_coverage,
-                    broker_socket=self.broker_socket,cancelled=event.is_set,progress=progress)
+                    broker_socket=self.broker_socket,profile_image=definition.environment_image,
+                    cancelled=event.is_set,progress=progress)
             else:
                 work=asyncio.to_thread(run_visual,inputs,definition,
                     cancelled=event.is_set,progress=progress)

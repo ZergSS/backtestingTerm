@@ -1,6 +1,6 @@
 import {type Dispatch,type SetStateAction} from 'react';
 import {PythonCodeEditor} from './python-code-editor';
-import {type Definition,type Draft,type Operand,type Indicator,type Condition,type Group,type RuleKey,condition,frames,indicatorKinds,indicatorOperand,operators,priceFields,references,rules} from './strategy-model';
+import {type Definition,type Draft,type PythonEnvironment,type Operand,type Indicator,type Condition,type Group,type RuleKey,condition,frames,indicatorKinds,indicatorOperand,operators,priceFields,references,rules} from './strategy-model';
 
 const paramLabels:Record<string,string>={period:'Период',fast:'Быстрый',slow:'Медленный',signal:'Сигнал',adx_period:'ADX',multiplier:'Множитель',tenkan:'Tenkan',kijun:'Kijun',span_b:'Span B',displacement:'Сдвиг'};
 function OperandEditor({value,indicators,onChange}:{value:Operand;indicators:Indicator[];onChange:(o:Operand)=>void}){
@@ -20,7 +20,7 @@ function GroupEditor({title,group,disabled,indicators,onChange}:{title:string;gr
     <button type="button" className="secondary" disabled={group.conditions.length>=20} onClick={()=>onChange({...group,conditions:[...group.conditions,condition()]})}>+ Условие</button></>}
   </section>;
 }
-export function StrategyEditor({draft,setDraft,disabled,documentKey,onSave}:{draft:Draft;setDraft:Dispatch<SetStateAction<Draft>>;disabled:boolean;documentKey:string;onSave:()=>void}){
+export function StrategyEditor({draft,setDraft,disabled,documentKey,onSave,environments}:{draft:Draft;setDraft:Dispatch<SetStateAction<Draft>>;disabled:boolean;documentKey:string;onSave:()=>void;environments:PythonEnvironment[]}){
   const base=draft.kind==='visual'?draft.definition:draft;
   function setBase(patch:Partial<typeof base>){setDraft(d=>d.kind==='visual'?{...d,definition:{...d.definition,...patch}}:{...d,...patch});}
   const def=draft.kind==='visual'?draft.definition:null;
@@ -31,7 +31,14 @@ export function StrategyEditor({draft,setDraft,disabled,documentKey,onSave}:{dra
     <label>Таймфрейм сигнала<select disabled={disabled} value={base.signal_timeframe} onChange={e=>setBase({signal_timeframe:e.target.value})}>{!frames.includes(base.signal_timeframe)&&<option>{base.signal_timeframe}</option>}{frames.map(f=><option key={f}>{f}</option>)}</select></label></div>
     <label>Описание<textarea disabled={disabled} rows={2} maxLength={2000} value={base.description} onChange={e=>setBase({description:e.target.value})}/></label>
     <label className="sw-check"><input type="checkbox" disabled={disabled} checked={base.require_full_coverage} onChange={e=>setBase({require_full_coverage:e.target.checked})}/> Только полностью покрытые свечи сигнала</label>
-    {draft.kind==='python'?<><p className="sw-note">Python SDK: код выполняется через локальный изолированный брокер. Сохраняйте версию перед запуском.</p><PythonCodeEditor documentKey={documentKey} value={draft.source} disabled={disabled} onSave={onSave} onChange={source=>setDraft(d=>d.kind==='python'?{...d,source}:d)}/></>:def&&<>
+    {draft.kind==='python'?<><label>Python-окружение<select disabled={disabled} value={draft.environment_image??''} onChange={e=>{
+      const image=e.target.value||null;setDraft(d=>d.kind==='python'?{...d,environment_image:image}:d);
+    }}><option value="">Базовый SDK (без дополнительных библиотек)</option>
+      {draft.environment_image&&!environments.some(p=>p.image_id===draft.environment_image)&&<option value={draft.environment_image}>Недоступно · {draft.environment_image.slice(7,19)}</option>}
+      {environments.map(p=><option key={p.image_id} value={p.image_id}>{p.name} · {p.image_id.slice(7,19)}</option>)}
+    </select></label>
+    {environments.find(p=>p.image_id===draft.environment_image)&&<p className="sw-note">{environments.find(p=>p.image_id===draft.environment_image)?.requirements.join(' · ')}</p>}
+    <p className="sw-note">Python SDK: код выполняется через локальный изолированный брокер. Сохраняйте версию перед запуском.</p><PythonCodeEditor documentKey={documentKey} value={draft.source} disabled={disabled} onSave={onSave} onChange={source=>setDraft(d=>d.kind==='python'?{...d,source}:d)}/></>:def&&<>
       <div className="sw-row"><h3>Индикаторы</h3><button type="button" className="secondary" disabled={def.indicators.length>=14} onClick={()=>{let n=1;while(def.indicators.some(i=>i.id==='i'+n))n++;update({indicators:[...def.indicators,{id:'i'+n,kind:'ema',period:20}]});}}>+ Индикатор</button></div>
       {def.indicators.map(i=><div className="sw-indicator" key={i.id}><b>{i.id}</b><select aria-label={i.id+' тип'} value={i.kind} disabled={references(def,i.id)} title={references(def,i.id)?'Сначала удалите ссылки из условий':''} onChange={e=>update({indicators:def.indicators.map(x=>x.id===i.id?{id:i.id,kind:e.target.value,...indicatorKinds[e.target.value].params}:x)})}>{Object.keys(indicatorKinds).map(k=><option key={k} value={k}>{k.toUpperCase()}</option>)}</select>
         {Object.entries(indicatorKinds[i.kind]?.params??{}).map(([k,v])=><label key={k}>{paramLabels[k]??k}<input type="number" min={k==='multiplier'?0:1} max={k==='multiplier'?20:500} step={k==='multiplier'?'any':1} value={i[k]??v} onChange={e=>update({indicators:def.indicators.map(x=>x.id===i.id?{...x,[k]:Number(e.target.value)}:x)})}/></label>)}

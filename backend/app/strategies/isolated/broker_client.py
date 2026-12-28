@@ -11,8 +11,9 @@ from app.strategies.isolated.protocol import MAX_REPLY, MAX_REQUEST, SandboxErro
 
 
 class BrokerSandbox:
-    def __init__(self, path, *, cancelled=None, total_seconds=900):
+    def __init__(self, path, *, cancelled=None, total_seconds=900, profile_image=None):
         self.path = path
+        self.profile_image=profile_image
         self.cancelled = cancelled
         self.deadline = monotonic() + total_seconds
         self.image_id = None
@@ -39,12 +40,15 @@ class BrokerSandbox:
         try:
             self.sock.connect(str(self.path))
             self.lines = SocketLines(self.sock, self.cancelled)
-            self.lines.write(encode(OPEN, MAX_REQUEST), self._deadline(5))
+            request={**OPEN,"profile_image":self.profile_image} if self.profile_image else OPEN
+            self.lines.write(encode(request, MAX_REQUEST), self._deadline(5))
             _, response = self._read(self._deadline(45))
             if (set(response) != {"broker", "op", "image_id"} or response["broker"] != BROKER_VERSION
                     or response["op"] != "ready" or not isinstance(response["image_id"], str)
                     or not re.fullmatch(r"sha256:[a-f0-9]{64}", response["image_id"])):
                 raise SandboxError("Invalid broker ready response")
+            if self.profile_image and response["image_id"]!=self.profile_image:
+                raise SandboxError("Broker returned unexpected environment image")
             self.image_id = response["image_id"]
             return self
         except (OSError, EOFError) as exc:

@@ -267,6 +267,40 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
         job=await self.service.enqueue(request(visual_row["id"]))
         self.assertEqual((await await_status(self.store,job["id"]))["status"],"completed")
 
+    async def test_python_environment_selected_by_revision_and_approved(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from app.strategies.isolated.environment_registry import PythonEnvironment
+        from app.strategies.isolated.environments import publish
+        from app.strategies.sdk import SignalStrategy,run_strategy
+        from app.backtest.data import StrategySpec
+        directory=Path(self.temp.name)
+        image="sha256:"+"b"*64
+        self.service.broker_socket=directory/"runner.sock"
+        self.service.python_available=lambda:True
+        draft=PythonDraft(kind="python",name="Profile",source="class Example: pass",environment_image=image)
+        row=await self.store.create(draft)
+        req=request(row["id"])
+        with self.assertRaisesRegex(Conflict,"environment"):
+            await self.service.enqueue(req)
+        profile=PythonEnvironment(name="technical",image_id=image,base_image_id="sha256:"+"a"*64,
+            requirements=["numpy==2.2.6"],imports=["numpy"],packages={"numpy":"2.2.6"},created_at="2026-01-01")
+        publish(directory,profile)
+        api=FastAPI();api.state.strategy_service=self.service;api.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api),base_url="http://test") as client:
+            response=await client.get("/api/strategies/environments")
+            self.assertEqual(response.json()[0]["image_id"],image)
+        def run(inputs,source,**kwargs):
+            self.assertEqual(kwargs["profile_image"],image)
+            return run_strategy(inputs,SignalStrategy,signal_timeframe="1m",
+                strategy_spec=StrategySpec.from_parameters("isolated-python","1",{"image_id":image}))
+        self.service.start()
+        with patch("app.strategies.service.run_isolated",side_effect=run):
+            job=await self.service.enqueue(req)
+            done=await await_status(self.store,job["id"])
+            self.assertEqual(done["status"],"completed",done)
+            self.assertEqual(done["summary"]["metadata"]["strategy_parameters"]["image_id"],image)
+
     async def test_python_30s_rejected_for_one_minute_history(self):
         row=await self.store.create(PythonDraft(kind="python",name="Code",source="class Code: pass",
                                                signal_timeframe="30s"))
