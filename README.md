@@ -2,7 +2,7 @@
 
 Терминал для тестирования торговых стратегий и воспроизведения исторических рыночных данных с интерфейсом, ориентированным на опыт работы с TradingView.
 
-> Статус: ручной Replay Player v0.5.4 — контрольная версия; v0.6.0 Backtesting Core — релиз-кандидат (headless). Strategy SDK и интерфейс автоматического Backtest — следующие этапы.
+> Статус: ручной Replay Player v0.5.4 — контрольная версия; v0.6.0 Backtesting Core (headless) — программная приёмка пройдена. Strategy SDK и интерфейс автоматического Backtest — следующие этапы.
 
 Контрольная версия и ограничения: [v0.5.4](docs/release-v0.5.4.md), [v0.6.0](docs/release-v0.6.0.md), [архитектура Core](docs/architecture/backtesting-core-v0.6.0.md).
 
@@ -181,4 +181,4 @@ Backtest и Replay должны использовать согласованн�
 
 ## TLS для MOEX
 
-Если ISS возвращает ошибку проверки сертификата, скачайте корневой и выпускающий сертификаты Минцифры с официального портала https://www.gosuslugi.ru/crt и проверьте их происхождение. Преобразуйте при необходимости в PEM, объедините в `certs/moex-ca.pem` и установите в локальном `.env` значение `MOEX_CA_BUNDLE=/run/moex-certs/moex-ca.pem`. Пересоздайте backend командой `docker compose up --build -d backend`. Проверка TLS и имени хоста остаётся включённой; дополнительные CA используются только клиентом MOEX. Сертификаты не включаются в Git.
+Если ISS возвращает ошибку проверки сертификата, скачайте корневой и выпускающий сертификаты Минцифры с официального портала https://www.gosuslugi.ru/crt и проверьте их происхождение. Преобразуйте при необходимости в PEM, объедините в `certs/moex-ca.pem` и установите в локальном `.env` значение `MOEX_CA_BUNDLE=/run/moex-certs/moex-ca.pem`. Пересоздайте backend командой `docker compose up --build -d backend`. Проверка TLS и имени хоста остаётся включённой; дополнительные CA используются только клиентом MOEX. Сертификаты не включаются в Git. При локальном запуске CLI из backend передайте путь к уже проверенному CA bundle на хосте: `MOEX_CA_BUNDLE="$(realpath ../certs/moex-ca.pem)" uv run python -m benchmarks.backtest_history_smoke --exchange moex --date 2025-12-01 --paper-round-trip short`.
