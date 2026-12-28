@@ -251,3 +251,5 @@ footer { flex: none; font-size: 10px; }
 .indicator-picker { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
 .indicator-picker button { text-align:left; }
 .indicator-note { color:#9aa9bd; font-size:12px; }
+.stats-table th:first-child{white-space:normal;min-width:155px;overflow-wrap:anywhere}
+.stats-kpis small{overflow-wrap:anywhere;line-height:1.35}

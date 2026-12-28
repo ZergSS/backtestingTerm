@@ -50,3 +50,6 @@
 .sw-period-ok,.sw-period-error{padding:7px;border:1px solid #37465b;border-radius:4px;font-size:12px;line-height:1.4;margin:8px 0}
 .sw-period-ok{color:#90d5d0;background:#1c3143}
 .sw-period-error{background:#30212c}
+/* Bilingual metric labels can take two lines; keep numbers on one line. */
+.sw-metrics span{overflow-wrap:anywhere;line-height:1.35}
+.sw-results details .sw-table-wrap td:first-child{white-space:normal;min-width:150px;overflow-wrap:anywhere}

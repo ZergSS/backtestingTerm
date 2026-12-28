@@ -3,6 +3,7 @@ import {createChart,ColorType,LineSeries,type UTCTimestamp} from 'lightweight-ch
 import {DateTimeField} from './date-time-field';
 import {StrategyEditor} from './strategy-editor';
 import {blankPython,endAfterDays,makeRun,marketOptions,normalizeUtcMinute,preset,template,validatePeriod,type Draft,type Scenario} from './strategy-model';
+import {metricLabels, type MetricKey} from './metric-labels';
 import './strategy-workbench.css';
 
 type StrategyRow={id:string;name:string;revision:number;kind:Draft['kind']};
@@ -53,7 +54,7 @@ function EquityChart({curve}:{curve:CurvePoint[]}){
     const line=chart.addSeries(LineSeries,{color:'#2dd4bf',lineWidth:2,priceLineVisible:false});
     line.setData(data);chart.timeScale().fitContent();return()=>chart.remove();
   },[curve]);
-  return <div ref={host} className="sw-equity" aria-label="График equity"/>;
+  return <div ref={host} className="sw-equity" aria-label="Кривая капитала (Equity Curve)"/>;
 }
 function ResultView({run,report,error,loading}:{run:Run|null;report:Report|null;error:string;loading:boolean}){
   const [page,setPage]=useState(0);
@@ -62,20 +63,20 @@ function ResultView({run,report,error,loading}:{run:Run|null;report:Report|null;
   const s=run.summary;
   const stats=s?.statistics??{};
   const overall=(stats.overall??{}) as Record<string,unknown>;
-  const cards=[['Итоговый equity',s?.account.final_equity],['Изменение equity',s?.account.equity_change],['Доходность, %',stats.return_pct],['Закрытые сделки',s?.execution.closed_execution_count],['Win rate, %',overall.win_rate],['Profit factor',overall.profit_factor],['Макс. просадка, %',stats.max_drawdown_pct],['Комиссии',s?.account.total_commissions]];
+  const cards:[MetricKey,unknown][]=[['final_equity',s?.account.final_equity],['equity_change',s?.account.equity_change],['return_pct',stats.return_pct],['closed_execution_count',s?.execution.closed_execution_count],['win_rate',overall.win_rate],['profit_factor',overall.profit_factor],['max_drawdown_pct',stats.max_drawdown_pct],['total_commissions',s?.account.total_commissions]];
   return <section className="sw-results"><div className="sw-row"><h3>{run.request.instrument.symbol} · v{run.revision}</h3><span className={'sw-status '+run.status}>{statusNames[run.status]??run.status}</span></div>
     <p className="sw-note">{run.request.instrument.exchange.toUpperCase()} / {run.request.instrument.market} · {when(run.request.start)} — {when(run.request.end)} UTC</p>
     <p>{run.processed_bars} / {run.total_bars??'…'} свечей {run.cancel_requested&&' · отмена запрошена'}</p>
     {active(run)&&<progress max={run.total_bars??1} value={run.total_bars?run.processed_bars:undefined}/>}
     {run.error&&<p role="alert" className="sw-error">{run.error}</p>}
-    {s&&<><div className="sw-metrics">{cards.map(([name,value])=><div key={String(name)}><span>{String(name)}</span><strong>{fmt(value)}</strong></div>)}</div>
-      <p className="sw-note">Валюта: {s.metadata.currency} · Открытых позиций: {fmt(s.execution.open_position_count,0)} · Закрытый PnL: {fmt(s.account.closed_net_pnl)}</p>
+    {s&&<><div className="sw-metrics">{cards.map(([key,value])=><div key={key}><span>{metricLabels[key]}</span><strong>{fmt(value)}</strong></div>)}</div>
+      <p className="sw-note">Валюта (Currency): {s.metadata.currency} · {metricLabels.open_position_count}: {fmt(s.execution.open_position_count,0)} · {metricLabels.closed_net_pnl}: {fmt(s.account.closed_net_pnl)}</p>
       <div className="sw-exports">{['report','input','trades','equity','statistics','orders','commands'].map(k=><a key={k} href={'/api/backtests/'+run.id+'/export/'+k} download>{k}.{['report','input'].includes(k)?'json':'csv'}</a>)}</div></>}
     {loading&&<p>Загрузка отчёта…</p>}{error&&<p className="sw-error" role="alert">{error}</p>}
-    {report&&<><h3>Кривая капитала (Equity)</h3><EquityChart curve={report.statistics.curve}/><h3>Закрытые исполнения</h3>
-      <div className="sw-table-wrap"><table><thead><tr>{['№','Сторона','Вход UTC','Выход UTC','Цена входа','Цена выхода','Кол-во','PnL net','Причина'].map(h=><th key={h}>{h}</th>)}</tr></thead><tbody>{report.trades.slice(page*50,(page+1)*50).map((t,i)=><tr key={i}><td>{t.execution_number}</td><td>{t.side}</td><td>{when(t.opened_at)}</td><td>{when(t.closed_at)}</td><td>{fmt(t.entry,8)}</td><td>{fmt(t.exit,8)}</td><td>{fmt(t.quantity,8)}</td><td className={Number(t.net_pnl)<0?'sw-negative':'sw-positive'}>{fmt(t.net_pnl)}</td><td>{t.reason}</td></tr>)}</tbody></table>{!report.trades.length&&<p>Закрытых сделок нет.</p>}</div>
+    {report&&<><h3>Кривая капитала (Equity Curve)</h3><EquityChart curve={report.statistics.curve}/><h3>Закрытые исполнения</h3>
+      <div className="sw-table-wrap"><table><thead><tr>{['№',...(['side','opened_at','closed_at','entry','exit','quantity','net_pnl','reason'] as const).map(k=>metricLabels[k])].map(h=><th key={h}>{h}</th>)}</tr></thead><tbody>{report.trades.slice(page*50,(page+1)*50).map((t,i)=><tr key={i}><td>{t.execution_number}</td><td>{t.side==='long'?'Лонг (Long)':t.side==='short'?'Шорт (Short)':t.side}</td><td>{when(t.opened_at)}</td><td>{when(t.closed_at)}</td><td>{fmt(t.entry,8)}</td><td>{fmt(t.exit,8)}</td><td>{fmt(t.quantity,8)}</td><td className={Number(t.net_pnl)<0?'sw-negative':'sw-positive'}>{fmt(t.net_pnl)}</td><td>{t.reason}</td></tr>)}</tbody></table>{!report.trades.length&&<p>Закрытых сделок нет.</p>}</div>
       <div className="sw-row"><button className="secondary" disabled={!page} onClick={()=>setPage(p=>p-1)}>←</button><span>{report.trades.length?Math.min(page*50+1,report.trades.length):0}–{Math.min((page+1)*50,report.trades.length)} из {report.trades.length}</span><button className="secondary" disabled={(page+1)*50>=report.trades.length} onClick={()=>setPage(p=>p+1)}>→</button></div>
-      <details><summary>Статистика Long / Short</summary><div className="sw-table-wrap"><table><thead><tr><th>Метрика</th><th>Long</th><th>Short</th></tr></thead><tbody>{['trade_count','net_profit','win_rate','profit_factor','commissions','expectancy'].map(k=><tr key={k}><td>{k}</td><td>{fmt(report.statistics.long[k])}</td><td>{fmt(report.statistics.short[k])}</td></tr>)}</tbody></table></div></details></>}
+      <details><summary>Статистика длинных (Long) и коротких (Short) позиций</summary><div className="sw-table-wrap"><table><thead><tr><th>Показатель (Metric)</th><th>Лонг (Long)</th><th>Шорт (Short)</th></tr></thead><tbody>{(['trade_count','net_profit','win_rate','profit_factor','commissions','expectancy'] as const).map(k=><tr key={k}><td>{metricLabels[k]}</td><td>{fmt(report.statistics.long[k])}</td><td>{fmt(report.statistics.short[k])}</td></tr>)}</tbody></table></div></details></>}
   </section>;
 }
 export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:string;market:string;symbol:string;onClose:()=>void}){
