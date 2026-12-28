@@ -93,6 +93,7 @@ def run_strategy(
     factory: Callable[[StrategyEnvironment], SignalStrategy],
     *, signal_timeframe: Timeframe | str | None = None,
     require_full_coverage: bool = False, strategy_spec: StrategySpec | None = None,
+    cancelled: Callable[[],bool] | None = None, progress: Callable[[int],None] | None = None,
 ):
     """Execute a fresh trusted strategy over a fixed historical input."""
     frame = Timeframe(signal_timeframe or inputs.dataset.instrument.base_timeframe)
@@ -112,7 +113,8 @@ def run_strategy(
             {**strategy_spec.parameters(), "sdk_version": SDK_VERSION,
              "require_full_coverage": require_full_coverage},
         )
-    return run_backtest(inputs, fresh, strategy_spec=strategy_spec, signal_timeframe=frame)
+    return run_backtest(inputs, fresh, strategy_spec=strategy_spec, signal_timeframe=frame,
+                        cancelled=cancelled, progress=progress)
 
 
 __all__ = ["SDK_VERSION", "StrategyEnvironment", "SignalContext", "SignalStrategy", "run_strategy",

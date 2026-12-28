@@ -80,3 +80,53 @@ uv run python -m app.strategies.cli \
 ```
 
 Для MOEX: --exchange moex --market shares --symbol SBER; примеры ema_cross_moex.json и moex_scenario.json, проверенный пользовательский MOEX_CA_BUNDLE как прежде; Python parameter margin=10000. Даты без времени означают полночь UTC, end исключительное, торговый плюс warmup не длиннее 90 календарных дней на один онлайн CLI-запуск. Загрузка 1m; сохранённый вход может иметь 30s. Python source hash фиксирует файл класса, но не полный граф зависимостей. Запуски с одинаковыми данными и правилами должны иметь одинаковый экономический результат, не обязательно одинаковый run_id. CLI не запускается из HTTP, не требует Docker или новой БД.
+
+## Этап 8.2 — версия стратегии, фоновый запуск и постоянные результаты
+
+Backend StrategyStore работает через существующий PostgreSQL/SQLAlchemy AsyncEngine. Миграция 0001_strategy_workbench создаёт strategies, strategy_revisions, strategy_runs, strategy_run_exports. Compose backend теперь выполняет `alembic upgrade head` перед uvicorn. Это первая миграция, она не меняет существующие данные PostgreSQL/исторического кеша. Не использовать `docker compose down -v`: он удаляет volume. Ручной Replay сохраняет прежний механизм; его текущий in-memory сеанс теряется при перезапуске backend как раньше.
+
+- Название и тип текущей стратегии, архивирование; новые версии неизменяемы и создаются с expected_revision. Исторический запуск ссылается на выбранную версию, не на изменяемую текущую стратегию. Архив скрывает стратегию из списка, но оставляет отчёты и версии; архивную нельзя запустить заново.
+- В локальном deployment один worker, не более четырёх queued/active запусков. PostgreSQL транзакция с advisory lock сериализует проверку ёмкости очереди; claim через FOR UPDATE SKIP LOCKED. Запуск сохраняет параметры UTC, AccountConfig, инструмент, конкретную версию; текущая загрузка 1m, общий период <=90 дней, строго исторический end. Параметры исполнения сценарные, включая пользовательскую спецификацию; получение актуальной спецификации/настройки из UI — следующий этап.
+- Статусы queued/preparing/running/reporting/completed/failed/cancelled. Прогресс по обработанным базовым свечам; отмена queued сразу, preparing отменяет загрузку, running — кооперативная остановка Core, reporting — между экспортами. Никакой частичный результат не публикуется как completed. При перезапуске queued остаются, прерванные working помечаются failed/cancelled и не продолжаются с невалидным состоянием. Один процесс uvicorn/worker на deployment — обязательное допущение; распределённые leases/оркестрация позже.
+- Постоянные артефакты: gzip полного BacktestInput (данные и конфигурация), отчёта JSON, оригинальных CSV trades/equity/statistics/orders/commands. Экспорт формируется из оригинального BacktestReport (до преобразования Decimal в JSON-строки), сохраняется вместе с completed в транзакции. Не пересчитывается при чтении. Сводка без curve доступна через список/статус. Полный отчёт/вход выдаются отдельным запросом; отображение большой кривой и pagination сделок — этап UI. Автоматического удаления исторических запусков пока нет.
+- Python draft хранится с проверкой AST syntax, без выполнения; API отклоняет запуск Python HTTP 409 до изолированного исполнителя. Возможность загружать произвольный код намеренно не входит в эту фазу.
+
+### HTTP API
+
+| Метод | URL | Назначение |
+|---|---|---|
+| GET / POST | /api/strategies | список активных / создать draft версии 1 |
+| GET / PUT / DELETE | /api/strategies/{id} | текущая / новая версия / архивировать |
+| GET | /api/strategies/{id}/revisions | список версий |
+| GET | /api/strategies/{id}/revisions/{version} | неизменяемый draft |
+| GET / POST | /api/backtests | история / enqueue с HTTP 202 |
+| GET | /api/backtests/{id} | статус, прогресс, request, summary |
+| POST | /api/backtests/{id}/cancel | запрос отмены |
+| GET | /api/backtests/{id}/report | полный JSON готового результата |
+| GET | /api/backtests/{id}/export/{kind} | report/input или trades/equity/statistics/orders/commands CSV |
+
+Draft visual: `{"kind":"visual","definition":{...}}`, содержимое definition см. strategy_examples/ema_cross.json. Python: `{"kind":"python","name":"Example","source":"...","signal_timeframe":"5m"}`. PUT: `{"expected_revision":1,"draft":{...}}`. RunRequest: strategy_id, revision, instrument, warmup_start/start/end, config. HTTP 404 отсутствующее, 409 конфликт/неготовый артефакт/Python, 429 очередь заполнена, 503 БД недоступна/не мигрирована, 422 неверная схема.
+
+### Приёмка этапа 8.2
+Полный локальный suite в среде разработки: 214 passed, 1 skipped (реальная PostgreSQL только в CI), 107 subtests. Portable тесты используют отдельный временный SQLite-файл лишь как test harness, production остаётся PostgreSQL. Отдельная проверка в CI запускает PostgreSQL 17, выполняет Alembic upgrade и реальный round trip с отчётом/экспортом. Прогон миграции --sql в среде разработки также проверен.
+
+Из корня:
+```bash
+cd backend
+uv sync
+uv run pytest -q
+uv run python -m benchmarks.strategy_workbench
+cd ..
+docker compose up -d --build backend
+docker compose exec backend uv run --no-sync alembic current
+```
+Ожидаем версию миграции 0001_strategy_workbench (head). Проверить Swagger: http://localhost:8005/docs, секция strategy-workbench. PostgreSQL-тест локально по умолчанию пропущен во избежание записи в рабочую БД; WORKBENCH_TEST_POSTGRES=1 только в выделенной мигрированной тестовой БД. Frontend сервиса пока не добавлен, следующий этап — оба редактора и кнопка тестера.
+
+После запуска Docker необязательная проверка сервиса на публичной истории (создаёт сохранённую демонстрационную стратегию и запуск; ничего не удаляет):
+```bash
+cd backend
+OUT=$(mktemp -d /tmp/strategy-service.XXXXXX)
+uv run python -m benchmarks.strategy_service_smoke --exchange bybit --date 2025-12-01 --report-dir "$OUT"
+ls -lh "$OUT"
+```
+Для MOEX повторить с новым OUT и --exchange moex. Используется CA bundle контейнера backend из .env; локальный CA для CLI в данном сценарии не нужен. При timeout идентификатор задания остаётся доступен, запуск не отменяется автоматически.

@@ -1,0 +1,106 @@
+"""HTTP boundary for the local versioned strategy service."""
+import asyncio
+import gzip
+
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.backtest.reporting import CSV_KINDS
+from app.strategies.models import ReviseStrategy, RunRequest, StrategyDraft
+from app.strategies.store import Conflict, NotFound, QueueFull
+
+router=APIRouter(prefix="/api",tags=["strategy-workbench"])
+
+
+def service(request:Request):
+    return request.app.state.strategy_service
+
+
+async def call(operation):
+    try:
+        return await operation
+    except NotFound as exc:
+        raise HTTPException(404,str(exc)) from exc
+    except Conflict as exc:
+        raise HTTPException(409,str(exc)) from exc
+    except QueueFull as exc:
+        raise HTTPException(429,str(exc)) from exc
+    except (SQLAlchemyError,OSError) as exc:
+        raise HTTPException(503,"Strategy database unavailable; apply migrations and check PostgreSQL") from exc
+
+
+@router.get("/strategies")
+async def strategies(request:Request,limit:int=Query(100,ge=1,le=100),offset:int=Query(0,ge=0)):
+    return await call(service(request).store.list_strategies(limit,offset))
+
+
+@router.post("/strategies",status_code=201)
+async def create_strategy(request:Request,body:StrategyDraft):
+    return await call(service(request).store.create(body))
+
+
+@router.get("/strategies/{key}")
+async def get_strategy(request:Request,key:str):
+    return await call(service(request).store.get(key))
+
+
+@router.put("/strategies/{key}")
+async def revise_strategy(request:Request,key:str,body:ReviseStrategy):
+    return await call(service(request).store.revise(key,body.expected_revision,body.draft))
+
+
+@router.delete("/strategies/{key}",status_code=204)
+async def archive_strategy(request:Request,key:str):
+    await call(service(request).store.archive(key))
+    return Response(status_code=204)
+
+
+@router.get("/strategies/{key}/revisions")
+async def revisions(request:Request,key:str,limit:int=Query(100,ge=1,le=100),offset:int=Query(0,ge=0)):
+    return await call(service(request).store.list_revisions(key,limit,offset))
+
+
+@router.get("/strategies/{key}/revisions/{version}")
+async def get_revision(request:Request,key:str,version:int):
+    return await call(service(request).store.get(key,version))
+
+
+@router.get("/backtests")
+async def list_backtests(request:Request,strategy_id:str|None=None,
+                        limit:int=Query(50,ge=1,le=100),offset:int=Query(0,ge=0)):
+    return await call(service(request).store.list_runs(strategy_id,limit,offset))
+
+
+@router.post("/backtests",status_code=202)
+async def start_backtest(request:Request,body:RunRequest):
+    return await call(service(request).enqueue(body))
+
+
+@router.get("/backtests/{key}")
+async def get_backtest(request:Request,key:str):
+    return await call(service(request).store.get_run(key))
+
+
+@router.post("/backtests/{key}/cancel")
+async def cancel_backtest(request:Request,key:str):
+    return await call(service(request).cancel(key))
+
+
+@router.get("/backtests/{key}/report")
+async def get_report(request:Request,key:str):
+    packed=await call(service(request).store.artifact(key,"report"))
+    return Response(await asyncio.to_thread(gzip.decompress,packed),media_type="application/json",
+                    headers={"Cache-Control":"no-store"})
+
+
+@router.get("/backtests/{key}/export/{kind}")
+async def export_backtest(request:Request,key:str,kind:str):
+    if kind not in ("report","input",*CSV_KINDS):
+        raise HTTPException(422,"Unsupported export kind")
+    artifact=kind if kind in ("report","input") else "csv:"+kind
+    packed=await call(service(request).store.artifact(key,artifact))
+    extension="json" if kind in ("report","input") else "csv"
+    return Response(await asyncio.to_thread(gzip.decompress,packed),
+        media_type="application/json" if extension=="json" else "text/csv; charset=utf-8",
+        headers={"Content-Disposition":f'attachment; filename="backtest-{kind}.{extension}"',
+                 "Cache-Control":"no-store"})

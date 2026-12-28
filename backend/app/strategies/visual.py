@@ -163,7 +163,7 @@ class VisualStrategy(SignalStrategy):
         ))]
 
 
-def run_visual(inputs: BacktestInput, definition: VisualStrategyDefinition):
+def run_visual(inputs: BacktestInput, definition: VisualStrategyDefinition, *, cancelled=None, progress=None):
     # Detach editable input and validate again before constructing fresh state.
     definition = VisualStrategyDefinition.model_validate_json(definition.model_dump_json())
     market = inputs.dataset.instrument.market
@@ -177,5 +177,6 @@ def run_visual(inputs: BacktestInput, definition: VisualStrategyDefinition):
     identity=StrategySpec.from_parameters("visual-rules",VISUAL_VERSION,definition.model_dump(mode="json"))
     return run_strategy(inputs,lambda environment:VisualStrategy(environment,definition),
                         signal_timeframe=definition.signal_timeframe,
-                        require_full_coverage=definition.require_full_coverage,strategy_spec=identity)
+                        require_full_coverage=definition.require_full_coverage,strategy_spec=identity,
+                        cancelled=cancelled,progress=progress)
 

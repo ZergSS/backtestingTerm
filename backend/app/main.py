@@ -35,24 +35,38 @@ from app.replay.clock import VirtualClock
 from app.replay.aggregator import bucket_bounds
 from app.replay.engine import ReplayEngine
 from app.replay.sessions import CreateReplay, ReplayCommand, SessionRegistry, apply_command, replay_deadline
+from app.strategies.http import router as strategy_router
+from app.strategies.service import StrategyService
+from app.strategies.store import StrategyStore
+from app.strategies.models import RunRequest
+from app.backtest.preparation import prepare_backtest_input
+
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.db = create_async_engine(Settings().database_url, pool_pre_ping=True)
+    app.state.db = create_async_engine(Settings().database_url, pool_pre_ping=True, connect_args={"timeout": 5})
     app.state.replays = SessionRegistry()
     app.state.pacers = {Exchange.BYBIT: RequestPacer(0.2), Exchange.MOEX: RequestPacer(0.5)}
     directory = os.getenv("HISTORY_CACHE_DIR")
     app.state.history = HistoryLoader(
         CandleCache(), disk=ParquetCache(directory) if directory else None,
     )
+    app.state.strategy_service = StrategyService(
+        StrategyStore(app.state.db), lambda body: prepare_strategy_run(app, body),
+    )
+    app.state.strategy_service.start()
     try:
         yield
     finally:
-        await app.state.db.dispose()
+        try:
+            await app.state.strategy_service.stop()
+        finally:
+            await app.state.db.dispose()
 
 
 app = FastAPI(title="backtestingTerm", version="0.1.0", lifespan=lifespan)
+app.include_router(strategy_router)
 
 
 @app.get("/api/health")
@@ -105,6 +119,10 @@ async def bybit_candles(
 
 
 def moex_client(request: Request) -> httpx.AsyncClient:
+    return moex_client_for_app(request.app)
+
+
+def moex_client_for_app(app: FastAPI) -> httpx.AsyncClient:
     bundle = os.getenv("MOEX_CA_BUNDLE")
     try:
         context = ssl.create_default_context(cafile=certifi.where())
@@ -114,9 +132,26 @@ def moex_client(request: Request) -> httpx.AsyncClient:
         raise HTTPException(503, "MOEX CA bundle is missing or invalid") from exc
     return httpx.AsyncClient(
         base_url="https://iss.moex.com", timeout=30,
-        transport=ReliableTransport(request.app.state.pacers[Exchange.MOEX], verify=context),
+        transport=ReliableTransport(app.state.pacers[Exchange.MOEX], verify=context),
         follow_redirects=False,
     )
+
+
+async def prepare_strategy_run(app: FastAPI, body: RunRequest):
+    instrument=body.instrument
+    if instrument.exchange==Exchange.MOEX:
+        try:
+            client=moex_client_for_app(app)
+        except HTTPException as exc:
+            raise ValueError(str(exc.detail)) from exc
+    else:
+        client=httpx.AsyncClient(base_url="https://api.bybit.com",timeout=30,
+            transport=ReliableTransport(app.state.pacers[Exchange.BYBIT]))
+    async with client:
+        provider=MoexProvider(client) if instrument.exchange==Exchange.MOEX else BybitProvider(client)
+        return await prepare_backtest_input(
+            app.state.history,provider,instrument=instrument,warmup_start=body.warmup_start,
+            start=body.start,end=body.end,config=body.config)
 
 
 @app.get("/api/market/moex/instruments")
