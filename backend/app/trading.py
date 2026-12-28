@@ -126,6 +126,7 @@ class TradingEngine:
 
     def __init__(self, config: AccountConfig, now: datetime, mark: Decimal | None = None):
         self.config = config
+        self.order_id_factory = lambda: uuid4().hex
         self.cash = config.balance
         self.mark = mark
         self.mark_price = None
@@ -256,6 +257,9 @@ class TradingEngine:
     def pending(self):
         return next(iter(self.active_orders.values()), None)
 
+    def new_order_id(self):
+        return self.order_id_factory()
+
     def submit(self, request: OrderRequest, now: datetime):
         if len(self.positions) + len(self.pending_orders()) >= 100:
             raise ValueError("Maximum 100 active lots and orders")
@@ -275,7 +279,7 @@ class TradingEngine:
             self.check_quantity(self.quantity_for(request, reference), reference, request.kind)
             sl, tp = resolve_protection(request, request.side, reference, request.leverage, request.margin, request.margin * request.leverage / reference)
             self._validate_levels(request.side, reference, sl, tp)
-        order = Order(uuid4().hex, request, now)
+        order = Order(self.new_order_id(), request, now)
         self.orders.append(order)
         self.active_orders[order.id] = order
         return order

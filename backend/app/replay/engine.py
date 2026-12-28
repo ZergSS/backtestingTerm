@@ -7,9 +7,7 @@ from collections.abc import Iterable
 from app.models.market import Candle, Exchange, Timeframe
 from app.trading import TradingEngine, AccountConfig
 from app.statistics import EquityPoint
-from app.spot import SpotEngine
-from app.moex_futures import MoexFuturesEngine
-from app.inverse import InverseEngine
+from app.execution import create_trading_engine, equity_point
 from decimal import Decimal
 from app.replay.aggregator import ReplayBar, TimeframeAggregator, bucket_bounds
 from app.replay.clock import ClockSnapshot, ClockState, VirtualClock
@@ -145,15 +143,14 @@ class ReplayEngine:
         account = self.trading
         if account is None:
             return
-        balance = account.cash + sum((p.margin for p in account.positions.values()), Decimal(0))
-        self.equity_history.append(EquityPoint(time, account.equity(), balance))
+        self.equity_history.append(equity_point(account, time))
 
     def initialize_trading(self, config: AccountConfig):
         state = self.snapshot()
         self.trade_cursor = bisect_right(self._closes, state.clock.current)
         mark = Decimal(str(self._minutes[self.trade_cursor - 1].close)) if self.trade_cursor else None
-        model = {'spot': SpotEngine, 'shares': TradingEngine, 'futures': MoexFuturesEngine, 'inverse': InverseEngine}.get(getattr(getattr(self,'stream_spec',None),'market',None), TradingEngine)
-        self.trading = model(config, state.clock.current, mark)
+        market = getattr(getattr(self, 'stream_spec', None), 'market', None)
+        self.trading = create_trading_engine(market, config, state.clock.current, mark)
         self.equity_history = []
         self.record_equity(state.clock.current)
         return self.trading.snapshot()

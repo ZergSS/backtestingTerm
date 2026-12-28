@@ -284,8 +284,14 @@ class BacktestInput(FrozenModel):
         """Each run owns a newly validated config, including nested risk tiers."""
         return AccountConfig.model_validate_json(self.account_config_json)
 
+    def identities(self) -> tuple[str, str]:
+        # Hash the history once when both identifiers are needed.
+        dataset_id = self.dataset.dataset_id
+        input_id = sha256(_json([SCHEMA_VERSION, dataset_id,
+                                self.account_config_json]).encode()).hexdigest()
+        return dataset_id, input_id
+
     @property
     def input_id(self) -> str:
         # Strategy identity and signal timeframe are separate, future run metadata.
-        return sha256(_json([SCHEMA_VERSION, self.dataset.dataset_id,
-                             self.account_config_json]).encode()).hexdigest()
+        return self.identities()[1]
