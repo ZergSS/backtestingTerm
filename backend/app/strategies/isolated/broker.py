@@ -4,6 +4,8 @@ Run as a trusted local operator, never in the API container. No TCP listener,
 arbitrary docker arguments, paths or images in the client protocol.
 """
 import argparse
+from contextlib import contextmanager
+import fcntl
 import logging
 import os
 from pathlib import Path
@@ -130,6 +132,46 @@ def handle_connection(sock, image_id, *, stopping, sandbox_factory=DockerSandbox
             pass
 
 
+@contextmanager
+def _socket_owner(path):
+    """Exclusive operator-owned lock; recover only a verified stale socket."""
+    lock=path.with_name(path.name+".lock")
+    fd=os.open(lock,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077:
+            raise SandboxError("Invalid broker lock file")
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SandboxError("Broker socket already exists or broker is running") from exc
+        try:
+            stale=path.lstat()
+        except FileNotFoundError:
+            stale=None
+        if stale is not None:
+            if not stat.S_ISSOCK(stale.st_mode) or stale.st_uid!=os.getuid():
+                raise SandboxError("Broker path already exists and is not an owned socket")
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as probe:
+                probe.settimeout(.5)
+                try:
+                    probe.connect(str(path))
+                except ConnectionRefusedError:
+                    # Only a refused connection and the same inode prove staleness;
+                    # timeout, permission errors, or a responding broker never unlink.
+                    current=path.lstat()
+                    if (current.st_dev,current.st_ino)!=(stale.st_dev,stale.st_ino):
+                        raise SandboxError("Broker socket changed during startup")
+                    path.unlink()
+                except OSError as exc:
+                    raise SandboxError("Broker socket already exists; inspect before removing") from exc
+                else:
+                    raise SandboxError("Broker socket already exists; broker is running")
+        yield
+    finally:
+        os.close(fd)
+
+
 def serve(path, image=DEFAULT_IMAGE, *, stopping=None, ready=None, sandbox_factory=DockerSandbox):
     """Serve sequentially. The private parent dir is the access-control boundary."""
     stopping = stopping if stopping is not None else Event()
@@ -138,30 +180,29 @@ def serve(path, image=DEFAULT_IMAGE, *, stopping=None, ready=None, sandbox_facto
     info = parent.stat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise SandboxError("Broker directory must be owned by operator and private (0700)")
-    if path.exists() or path.is_symlink():
-        raise SandboxError("Broker socket already exists; inspect before removing")
-    image_id = image
-    if sandbox_factory is DockerSandbox:
-        image_id = _docker(["docker", "image", "inspect", "--format", "{{.Id}}", image]).decode("ascii").strip()
-    if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
-        raise SandboxError("Expected local immutable runner image ID")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-        listener.bind(str(path))
-        try:
-            path.chmod(0o600)
-            listener.listen(1)
-            listener.settimeout(.2)
-            if ready is not None:
-                ready.set()
-            while not stopping.is_set():
-                try:
-                    sock, _ = listener.accept()
-                except TimeoutError:
-                    continue
-                with sock:
-                    handle_connection(sock, image_id, stopping=stopping, sandbox_factory=sandbox_factory)
-        finally:
-            path.unlink(missing_ok=True)
+    with _socket_owner(path):
+        image_id = image
+        if sandbox_factory is DockerSandbox:
+            image_id = _docker(["docker", "image", "inspect", "--format", "{{.Id}}", image]).decode("ascii").strip()
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
+            raise SandboxError("Expected local immutable runner image ID")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            try:
+                path.chmod(0o600)
+                listener.listen(1)
+                listener.settimeout(.2)
+                if ready is not None:
+                    ready.set()
+                while not stopping.is_set():
+                    try:
+                        sock, _ = listener.accept()
+                    except TimeoutError:
+                        continue
+                    with sock:
+                        handle_connection(sock, image_id, stopping=stopping, sandbox_factory=sandbox_factory)
+            finally:
+                path.unlink(missing_ok=True)
 
 
 def main():

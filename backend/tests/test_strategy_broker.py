@@ -178,3 +178,40 @@ class BrokerProtocolTests(unittest.TestCase):
         self.assertEqual(lines.out[0]["image_id"], IMAGE)
         self.assertTrue(lines.out[1]["ok"])
         self.assertEqual(lines.out[2], CLOSED)
+
+
+class BrokerOwnerTests(unittest.TestCase):
+    def test_owner_lock_refuses_second_broker_and_foreign_path(self):
+        from app.strategies.isolated.broker import _socket_owner
+        with TemporaryDirectory() as directory:
+            path=Path(directory)/"runner.sock"
+            with _socket_owner(path):
+                with self.assertRaisesRegex(SandboxError,"already exists"):
+                    with _socket_owner(path):
+                        pass
+            path.write_text("not a socket")
+            with self.assertRaisesRegex(SandboxError,"not an owned socket"):
+                with _socket_owner(path):
+                    pass
+            self.assertEqual(path.read_text(),"not a socket")
+
+    def test_recover_stale_socket_but_keep_live_socket(self):
+        from app.strategies.isolated.broker import _socket_owner
+        with TemporaryDirectory() as directory:
+            path=Path(directory)/"runner.sock"
+            try:
+                stale=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+            except PermissionError:
+                self.skipTest("Unix sockets forbidden in this execution environment")
+            with stale:
+                stale.bind(str(path))
+            self.assertTrue(path.is_socket())
+            with _socket_owner(path):
+                self.assertFalse(path.exists())
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as live:
+                live.bind(str(path))
+                live.listen(1)
+                with self.assertRaisesRegex(SandboxError,"running"):
+                    with _socket_owner(path):
+                        pass
+                self.assertTrue(path.is_socket())

@@ -6,7 +6,7 @@ import {blankPython,endAfterDays,makeRun,marketOptions,normalizeUtcMinute,preset
 import {metricLabels, type MetricKey} from './metric-labels';
 import './strategy-workbench.css';
 
-type StrategyRow={id:string;name:string;revision:number;kind:Draft['kind']};
+type StrategyRow={id:string;name:string;revision:number;kind:Draft['kind'];archived:boolean};
 type Saved=StrategyRow&{selected_revision?:number;draft:Draft};
 type Revision={revision:number;created_at:string};
 type Run={id:string;strategy_id:string;revision:number;status:string;processed_bars:number;total_bars:number|null;error:string|null;cancel_requested:boolean;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string};summary?:Summary|null};
@@ -86,6 +86,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   const [baseline,setBaseline]=useState(()=>JSON.stringify(template(exchange)));
   const [scenario,setScenario]=useState(()=>preset(exchange,market,symbol));
   const [strategies,setStrategies]=useState<StrategyRow[]>([]);
+  const [showArchived,setShowArchived]=useState(false);
   const [revisions,setRevisions]=useState<Revision[]>([]);
   const [runs,setRuns]=useState<Run[]>([]);
   const [offset,setOffset]=useState(0);
@@ -106,13 +107,14 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   const dirty=!saved||changed;
   const version=saved?.selected_revision??saved?.revision;
   const older=!!saved&&version!==saved.revision;
+  const archived=!!saved?.archived;
   const strategyKind=draft.kind;
   const period=validatePeriod(scenario);
   function allowDiscard(){return !changed||window.confirm('Несохранённые изменения будут потеряны. Продолжить?');}
   const close=()=>{if(!lock.current&&allowDiscard())onClose();};
-  async function refreshStrategies(){setStrategies(await api<StrategyRow[]>('/strategies'));}
+  async function refreshStrategies(){setStrategies(await api<StrategyRow[]>('/strategies?archived='+showArchived));}
   async function refreshRuns(page=offset){setRuns(await api<Run[]>('/backtests?limit=50&offset='+page));}
-  useEffect(()=>{const c=new AbortController();api<StrategyRow[]>('/strategies','GET',undefined,c.signal).then(setStrategies).catch(e=>{if(!c.signal.aborted)setError(errorText(e));});return()=>c.abort();},[]);
+  useEffect(()=>{const c=new AbortController();api<StrategyRow[]>('/strategies?archived='+showArchived,'GET',undefined,c.signal).then(setStrategies).catch(e=>{if(!c.signal.aborted)setError(errorText(e));});return()=>c.abort();},[showArchived]);
   useEffect(()=>{
     let stopped=false;let timer:number|undefined;const c=new AbortController();
     const poll=async()=>{try{const caps=await api<{python_enabled:boolean}>('/strategies/capabilities','GET',undefined,c.signal);if(!stopped)setPythonEnabled(caps.python_enabled===true);}catch{if(!stopped)setPythonEnabled(false);}finally{if(!stopped)timer=window.setTimeout(poll,5000);}};
@@ -139,10 +141,14 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   async function action(fn:()=>Promise<void>){if(lock.current)return;lock.current=true;setBusy(true);setError('');setNotice('');try{await fn();}catch(e){setError(errorText(e));}finally{lock.current=false;setBusy(false);}}
   function adopt(row:Saved){setSaved(row);setDraft(row.draft);setBaseline(JSON.stringify(row.draft));}
   async function load(id:string,revision?:number){if(!allowDiscard())return;await action(async()=>{const row=await api<Saved>('/strategies/'+id+(revision?'/revisions/'+revision:''));const versions=await api<Revision[]>('/strategies/'+id+'/revisions');adopt(row);setRevisions(versions);setTab('editor');});}
-  function create(kind:Draft['kind']){if(!allowDiscard())return;const next=kind==='visual'?template(scenario.exchange):blankPython();setSaved(null);setBaseline(JSON.stringify(next));setRevisions([]);setDraft(next);setTab('editor');setError('');setNotice('');}
-  async function save(){await action(async()=>{const row=await api<Saved>(saved?'/strategies/'+saved.id:'/strategies',saved?'PUT':'POST',saved?{expected_revision:saved.revision,draft}:draft);adopt(row);setNotice('Сохранена версия '+row.revision);setRevisions(await api<Revision[]>('/strategies/'+row.id+'/revisions'));await refreshStrategies();});}
-  async function archive(){if(!saved||!window.confirm('Архивировать стратегию? Несохранённые правки будут потеряны. История запусков сохранится.'))return;await action(async()=>{await api('/strategies/'+saved.id,'DELETE');const next=template(scenario.exchange);setSaved(null);setDraft(next);setBaseline(JSON.stringify(next));setRevisions([]);await refreshStrategies();setNotice('Стратегия архивирована.');});}
-  async function launch(){if(!saved||dirty||!version||(draft.kind==='python'&&!pythonEnabled))return;await action(async()=>{const body=makeRun(saved.id,version,scenario,draft.kind==='visual'?draft.definition:undefined);const r=await api<Run>('/backtests','POST',body);setRunId(r.id);setTab('results');setOffset(0);setNotice('Запуск поставлен в очередь.');await refreshRuns(0);});}
+  function create(kind:Draft['kind']){if(!allowDiscard())return;setShowArchived(false);const next=kind==='visual'?template(scenario.exchange):blankPython();setSaved(null);setBaseline(JSON.stringify(next));setRevisions([]);setDraft(next);setTab('editor');setError('');setNotice('');}
+  async function save(){if(archived)return;await action(async()=>{const row=await api<Saved>(saved?'/strategies/'+saved.id:'/strategies',saved?'PUT':'POST',saved?{expected_revision:saved.revision,draft}:draft);adopt(row);setNotice('Сохранена версия '+row.revision);setRevisions(await api<Revision[]>('/strategies/'+row.id+'/revisions'));await refreshStrategies();});}
+  function clearSelection(){const next=template(scenario.exchange);setSaved(null);setDraft(next);setBaseline(JSON.stringify(next));setRevisions([]);}
+  function switchArchive(value:boolean){if(value===showArchived||!allowDiscard())return;clearSelection();setStrategies([]);setShowArchived(value);setTab('editor');setError('');setNotice('');}
+  async function archive(){if(!saved||!window.confirm('Переместить стратегию в архив? Несохранённые правки будут потеряны. История запусков сохранится.'))return;await action(async()=>{await api('/strategies/'+saved.id,'DELETE');clearSelection();await refreshStrategies();setNotice('Стратегия перемещена в архив.');});}
+  async function restore(){if(!saved||!archived)return;await action(async()=>{await api('/strategies/'+saved.id+'/restore','POST');clearSelection();await refreshStrategies();setNotice('Стратегия восстановлена.');});}
+  async function purge(){if(!saved||!archived||!window.confirm('Удалить навсегда «'+saved.name+'»? Будут удалены все её версии, результаты Backtest и файлы отчётов в базе. Это действие нельзя отменить.'))return;await action(async()=>{await api('/strategies/'+saved.id+'/permanent','DELETE');setRunId('');setRun(null);setReport(null);clearSelection();await refreshStrategies();setOffset(0);await refreshRuns(0);setNotice('Стратегия и её история удалены.');});}
+  async function launch(){if(!saved||archived||dirty||!version||(draft.kind==='python'&&!pythonEnabled))return;await action(async()=>{const body=makeRun(saved.id,version,scenario,draft.kind==='visual'?draft.definition:undefined);const r=await api<Run>('/backtests','POST',body);setRunId(r.id);setTab('results');setOffset(0);setNotice('Запуск поставлен в очередь.');await refreshRuns(0);});}
   async function cancel(){if(!run)return;await action(async()=>{const r=await api<Run>('/backtests/'+run.id+'/cancel','POST');setRun(r);await refreshRuns();});}
   function switchMarket(e:string,m:string){setError('');setScenario(prev=>({...preset(e,m),start:prev.start,end:prev.end,warmupDays:prev.warmupDays}));}
   return <div className="sw-overlay"><section ref={dialogRef} tabIndex={-1} className="sw-window" role="dialog" aria-modal="true" aria-label="Стратегии и Backtest" onKeyDown={e=>{
@@ -159,17 +165,18 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
     {error&&<div className="sw-error sw-message" role="alert">{error}</div>}{notice&&<div className="sw-message" role="status">{notice}</div>}
     <div className="sw-layout">
       <aside className="sw-side"><div className="sw-row"><h3>Стратегии</h3><button className="secondary" disabled={busy} onClick={()=>void action(refreshStrategies)}>↻</button></div>
-        <div className="sw-create"><button disabled={busy} onClick={()=>create('visual')}>+ Визуальная</button><button className="secondary" disabled={busy} onClick={()=>create('python')}>+ Python</button></div>
-        <div className="sw-list">{strategies.map(s=><button key={s.id} disabled={busy} className={saved?.id===s.id?'active':'secondary'} onClick={()=>void load(s.id)}><b>{s.name}</b><small>{s.kind} · v{s.revision}</small></button>)}{!strategies.length&&<p className="sw-note">Нет сохранённых стратегий.</p>}</div>
+        <div className="sw-row sw-archive-tabs"><button className={!showArchived?'active':'secondary'} disabled={busy} onClick={()=>switchArchive(false)}>Активные</button><button className={showArchived?'active':'secondary'} disabled={busy} onClick={()=>switchArchive(true)}>Архив</button></div><div className="sw-create"><button disabled={busy} onClick={()=>create('visual')}>+ Визуальная</button><button className="secondary" disabled={busy} onClick={()=>create('python')}>+ Python</button></div>
+        <div className="sw-list">{strategies.map(s=><button key={s.id} disabled={busy} className={saved?.id===s.id?'active':'secondary'} onClick={()=>void load(s.id)}><b>{s.name}</b><small>{s.kind} · v{s.revision}</small></button>)}{!strategies.length&&<p className="sw-note">{showArchived?'Архив пуст.':'Нет сохранённых стратегий.'}</p>}</div>
         <h3>История запусков</h3><div className="sw-list">{runs.map(r=><button key={r.id} className={runId===r.id?'active':'secondary'} onClick={()=>{setRunId(r.id);setTab('results');}}><b>{r.request.instrument.symbol} · v{r.revision}</b><small>{strategies.find(s=>s.id===r.strategy_id)?.name??r.strategy_id.slice(0,8)}</small><small>{when(r.created_at)} UTC</small><span className={'sw-status '+r.status}>{statusNames[r.status]??r.status}</span></button>)}</div>
         <div className="sw-row"><button className="secondary" disabled={!offset} onClick={()=>setOffset(x=>Math.max(0,x-50))}>←</button><span>{runs.length?offset+1:0}–{runs.length?offset+runs.length:0}</span><button className="secondary" disabled={runs.length<50} onClick={()=>setOffset(x=>x+50)}>→</button></div>
       </aside>
       <div className="sw-center">{tab==='editor'?<><div className="sw-row sw-editor-heading"><strong>{strategyKind==='visual'?'Визуальный редактор':'Python редактор'}{dirty?' · не сохранено':''}</strong>
         {saved&&<select aria-label="Версия стратегии" disabled={busy} value={version} onChange={e=>void load(saved.id,Number(e.target.value))}>{revisions.map(v=><option key={v.revision} value={v.revision}>v{v.revision}</option>)}</select>}
-        <button disabled={busy||older||!dirty} onClick={()=>void save()}>{saved?'Сохранить версию':'Сохранить'}</button>{saved&&<button className="secondary" disabled={busy} onClick={()=>void archive()}>В архив</button>}</div>
-        {older&&<p className="sw-note">Историческая версия доступна для просмотра и запуска. Для редактирования выберите текущую.</p>}
-        <StrategyEditor draft={draft} setDraft={setDraft} disabled={older||busy} documentKey={(saved?.id??'new')+':'+(version??0)} onSave={()=>{if(dirty&&!older&&!busy)void save();}}/></>:<><ResultView run={run} report={report} error={reportError} loading={loadingReport}/>{run&&active(run)&&<button disabled={busy||run.cancel_requested} className="secondary" onClick={()=>void cancel()}>Отменить запуск</button>}</>}</div>
-      <aside className="sw-config"><ScenarioEditor scenario={scenario} switchMarket={switchMarket} setScenario={next=>{setScenario(next);setError('');}}/><button className="sw-launch" disabled={busy||!saved||dirty||(strategyKind==='python'&&!pythonEnabled)||!period.ok} onClick={()=>void launch()}>Запустить Backtest</button>
+        <button disabled={busy||older||archived||!dirty} onClick={()=>void save()}>{saved?'Сохранить версию':'Сохранить'}</button>{saved&&(archived?<><button className="secondary" disabled={busy} onClick={()=>void restore()}>Восстановить</button><button className="secondary sw-delete" disabled={busy} onClick={()=>void purge()}>Удалить навсегда</button></>:<button className="secondary" disabled={busy} onClick={()=>void archive()}>В архив</button>)}</div>
+        {archived&&<p className="sw-note">Стратегия в архиве. Восстановите её для редактирования и запуска.</p>}
+        {older&&!archived&&<p className="sw-note">Историческая версия доступна для просмотра и запуска. Для редактирования выберите текущую.</p>}
+        <StrategyEditor draft={draft} setDraft={setDraft} disabled={older||archived||busy} documentKey={(saved?.id??'new')+':'+(version??0)} onSave={()=>{if(dirty&&!older&&!archived&&!busy)void save();}}/></>:<><ResultView run={run} report={report} error={reportError} loading={loadingReport}/>{run&&active(run)&&<button disabled={busy||run.cancel_requested} className="secondary" onClick={()=>void cancel()}>Отменить запуск</button>}</>}</div>
+      <aside className="sw-config"><ScenarioEditor scenario={scenario} switchMarket={switchMarket} setScenario={next=>{setScenario(next);setError('');}}/><button className="sw-launch" disabled={busy||!saved||archived||dirty||(strategyKind==='python'&&!pythonEnabled)||!period.ok} onClick={()=>void launch()}>Запустить Backtest</button>
         {strategyKind==='python'&&!pythonEnabled?<p className="sw-note">Для запуска Python подключите локальный брокер исполнителя. Визуальные стратегии остаются доступны.</p>:dirty?<p className="sw-note">Сохраните стратегию перед запуском.</p>:saved&&<p className="sw-note">Будет выполнена версия v{version}.</p>}</aside>
     </div>
   </section></div>;

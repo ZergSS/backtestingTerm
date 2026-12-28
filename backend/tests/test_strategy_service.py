@@ -122,6 +122,40 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.store.get(key,1))["draft"]["definition"]["name"],"old")
         with self.assertRaises(Conflict): await self.store.enqueue(request(key),capacity=1)
 
+    async def test_archive_restore_and_permanent_delete(self):
+        from app.strategies.store import NotFound
+        row=await self.store.create(visual("To delete"))
+        key=row["id"]
+        await self.store.revise(key,1,visual("New version"))
+        api=FastAPI(); api.state.strategy_service=self.service; api.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api),base_url="http://test") as client:
+            self.assertEqual((await client.delete(f"/api/strategies/{key}/permanent")).status_code,409)
+            self.assertEqual((await client.delete(f"/api/strategies/{key}")).status_code,204)
+            self.assertEqual((await client.get("/api/strategies")).json(),[])
+            self.assertEqual((await client.get("/api/strategies?archived=true")).json()[0]["id"],key)
+            self.assertEqual((await client.post(f"/api/strategies/{key}/restore")).status_code,204)
+            self.assertFalse((await self.store.get(key))["archived"])
+            self.service.start()
+            job=await self.service.enqueue(request(key))
+            self.assertEqual((await await_status(self.store,job["id"]))["status"],"completed")
+            await self.store.artifact(job["id"],"report")
+            self.assertEqual((await client.delete(f"/api/strategies/{key}")).status_code,204)
+            self.assertEqual((await client.delete(f"/api/strategies/{key}/permanent")).status_code,204)
+            self.assertEqual((await client.get(f"/api/strategies/{key}")).status_code,404)
+            self.assertEqual((await client.get(f"/api/backtests/{job['id']}/report")).status_code,404)
+        self.assertEqual(await self.store.list_runs(),[])
+        with self.assertRaises(NotFound): await self.store.get(key,1)
+
+    async def test_permanent_delete_refuses_active_runs(self):
+        row=await self.store.create(visual())
+        job=await self.store.enqueue(request(row["id"]))
+        await self.store.archive(row["id"])
+        with self.assertRaisesRegex(Conflict,"active"):
+            await self.store.purge(row["id"])
+        await self.store.request_cancel(job["id"])
+        await self.store.purge(row["id"])
+        self.assertEqual(await self.store.list_strategies(archived=True),[])
+
     async def test_python_saved_but_never_executed(self):
         source='raise RuntimeError("must never execute in backend")'
         draft=PythonDraft(kind="python",name="Code",source=source)

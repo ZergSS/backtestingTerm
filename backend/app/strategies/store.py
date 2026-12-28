@@ -83,9 +83,9 @@ class StrategyStore:
                                                          payload=dumped(draft),created_at=stamp))
         return {**row,"draft":dumped(draft)}
 
-    async def list_strategies(self,limit=100,offset=0):
+    async def list_strategies(self,limit=100,offset=0,*,archived=False):
         async with self.engine.connect() as conn:
-            query=sa.select(strategies).where(strategies.c.archived==False).order_by(
+            query=sa.select(strategies).where(strategies.c.archived==archived).order_by(
                 strategies.c.updated_at.desc(),strategies.c.id).limit(limit).offset(offset)
             return [dict(row) for row in (await conn.execute(query)).mappings()]
 
@@ -126,6 +126,28 @@ class StrategyStore:
             result=await conn.execute(strategies.update().where(strategies.c.id==key)
                                       .values(archived=True,updated_at=now()))
             if result.rowcount!=1: raise NotFound("Strategy not found")
+
+    async def restore(self,key):
+        async with self.engine.begin() as conn:
+            result=await conn.execute(strategies.update().where(strategies.c.id==key)
+                                      .values(archived=False,updated_at=now()))
+            if result.rowcount!=1: raise NotFound("Strategy not found")
+
+    async def purge(self,key):
+        """Explicit irreversible deletion. Archive first and never delete active jobs."""
+        async with self.engine.begin() as conn:
+            row=(await conn.execute(sa.select(strategies.c.archived).where(strategies.c.id==key)
+                                    .with_for_update())).one_or_none()
+            if row is None: raise NotFound("Strategy not found")
+            if not row[0]: raise Conflict("Archive the strategy before permanent deletion")
+            active=(await conn.execute(sa.select(sa.func.count()).select_from(runs)
+                .where(runs.c.strategy_id==key,runs.c.status.in_(ACTIVE)))).scalar_one()
+            if active: raise Conflict("Cancel or finish active backtests before deletion")
+            await conn.execute(exports.delete().where(exports.c.run_id.in_(
+                sa.select(runs.c.id).where(runs.c.strategy_id==key))))
+            await conn.execute(runs.delete().where(runs.c.strategy_id==key))
+            await conn.execute(revisions.delete().where(revisions.c.strategy_id==key))
+            await conn.execute(strategies.delete().where(strategies.c.id==key))
 
     async def enqueue(self,request:RunRequest,capacity=4,*,allow_python=False):
         async with self.engine.begin() as conn:

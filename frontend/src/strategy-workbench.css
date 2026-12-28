@@ -58,3 +58,23 @@
 .sw-python-tools{border-bottom:1px solid #293548;padding-bottom:7px}
 .sw-monaco{height:clamp(340px,56vh,720px);min-width:0;width:100%;border:1px solid #37465b;border-radius:4px;overflow:hidden}
 .sw-diagnostic{text-align:left;white-space:normal;overflow-wrap:anywhere}
+
+.sw-archive-tabs{margin-top:5px}
+.sw-archive-tabs button{flex:1}
+.sw-delete{color:#fca5a5!important;border-color:#82434a!important}
+.sw-code-frame{position:relative;min-width:0}
+.sw-code-frame .sw-python-tools{padding-right:36px;min-height:32px}
+.sw-code-frame .sw-code-expand{position:absolute;right:0;top:0;width:30px;height:30px;padding:0;display:grid;place-items:center;z-index:5}
+.sw-code-frame.is-expanded{position:fixed;inset:12px;z-index:200;background:#111827;border:1px solid #37465b;border-radius:8px;padding:12px;box-shadow:0 12px 50px #000b;display:flex;flex-direction:column;overflow:auto}
+.sw-code-frame.is-expanded .sw-code-expand{right:12px;top:12px}
+.sw-code-frame.is-expanded .sw-python{display:flex;flex-direction:column;flex:1;min-height:0}
+.sw-code-frame.is-expanded .sw-monaco{height:auto;flex:1;min-height:220px}
+.sw-code-frame.is-expanded>.sw-code{flex:1}
+.sw-code-frame.is-expanded>label{display:flex;flex-direction:column;flex:1;min-height:0}
+.sw-code-frame.is-expanded>label textarea{flex:1;min-height:220px}
+.sw-window:has(.sw-code-frame.is-expanded) .sw-side,
+.sw-window:has(.sw-code-frame.is-expanded) .sw-config,
+.sw-window:has(.sw-code-frame.is-expanded) .sw-top,
+.sw-window:has(.sw-code-frame.is-expanded) .sw-editor-heading,
+.sw-window:has(.sw-code-frame.is-expanded) .sw-editor>:not(.sw-code-frame),
+.sw-window:has(.sw-code-frame.is-expanded) .sw-message{visibility:hidden}

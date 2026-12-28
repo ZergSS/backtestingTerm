@@ -34,8 +34,8 @@ async def call(operation):
 
 
 @router.get("/strategies")
-async def strategies(request:Request,limit:int=Query(100,ge=1,le=100),offset:int=Query(0,ge=0)):
-    return await call(service(request).store.list_strategies(limit,offset))
+async def strategies(request:Request,limit:int=Query(100,ge=1,le=100),offset:int=Query(0,ge=0),archived:bool=False):
+    return await call(service(request).store.list_strategies(limit,offset,archived=archived))
 
 
 @router.post("/strategies",status_code=201)
@@ -69,6 +69,18 @@ async def revise_strategy(request:Request,key:str,body:ReviseStrategy):
 @router.delete("/strategies/{key}",status_code=204)
 async def archive_strategy(request:Request,key:str):
     await call(service(request).store.archive(key))
+    return Response(status_code=204)
+
+
+@router.post("/strategies/{key}/restore",status_code=204)
+async def restore_strategy(request:Request,key:str):
+    await call(service(request).store.restore(key))
+    return Response(status_code=204)
+
+
+@router.delete("/strategies/{key}/permanent",status_code=204)
+async def purge_strategy(request:Request,key:str):
+    await call(service(request).store.purge(key))
     return Response(status_code=204)
 
 
