@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts';
 
 import {TechnicalIndicators,useClosedIndicatorRows,type IndicatorBar} from './technical-indicators';
+import {addWarmup,invalidated,projectedIndex,type IndicatorSnapshot} from './indicator-history';
 type Key='tenkan'|'kijun'|'span_a'|'span_b'|'chikou';
 type Point={index:number;value:number;source:number};
 type Result=Record<Key,Point[]>;
@@ -10,10 +11,10 @@ const keys:Key[]=['tenkan','kijun','span_a','span_b','chikou'];
 const names:Record<Key,string>={tenkan:'Tenkan-sen',kijun:'Kijun-sen',span_a:'Senkou Span A',span_b:'Senkou Span B',chikou:'Chikou Span'};
 const defaults={tenkan:9,kijun:26,span_b:52,displacement:26};
 const defaultStyles=()=>Object.fromEntries(keys.map((key,i)=>[key,{color:['#2962ff','#ef5350','#26a69a','#ef5350','#ab47bc'][i],width:1,visible:true}])) as Record<Key,{color:string;width:number;visible:boolean}>;
-type Props={host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;rows:RefObject<Map<number,IndicatorBar>>;version:number;scope:string;exchange:string;asOf:string;replay:boolean;fib:()=>void};
+type Props={host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;rows:RefObject<Map<number,IndicatorBar>>;version:number;scope:string;exchange:string;market:string;symbol:string;timeframe:string;asOf:string;replay:boolean;fib:()=>void};
 
-export function Indicators({host,chart,prices,rows,version,scope,exchange,asOf,replay,fib}:Props){
-  const snapshot=useClosedIndicatorRows(rows,version,scope,asOf,replay);
+export function Indicators({host,chart,prices,rows,version,scope,exchange,market,symbol,timeframe,asOf,replay,fib}:Props){
+  const base=useClosedIndicatorRows(rows,version,scope,asOf,replay);
   const [dialog,setDialog]=useState(false);
   const [settings,setSettings]=useState(false);
   const [enabled,setEnabled]=useState(false);
@@ -27,28 +28,67 @@ export function Indicators({host,chart,prices,rows,version,scope,exchange,asOf,r
   const canvas=useRef<HTMLCanvasElement>(null);
   const [target,setTarget]=useState<HTMLDivElement|null>(null);
   useEffect(()=>{setTarget(host.current);},[host]);
-  const data=useRef<{times:number[];result:Result;scope:string;version:string}|null>(null);
-  const display=useRef({enabled,visible,styles,cloud,opacity,scope,version:snapshot.key});
-  display.current={enabled,visible,styles,cloud,opacity,scope,version:snapshot.key};
+  const [technicalActive,setTechnicalActive]=useState(false);
+  const [warmup,setWarmup]=useState<{key:string;bars:IndicatorBar[]}|null>(null);
+  const [warmupError,setWarmupError]=useState('');
+  const [warming,setWarming]=useState(false);
+  const before=base.entries[0]?.[1].open_time;
+  const warmKey=[scope,before].join('|');
+  const needsHistory=!replay&&timeframe!=='30s'&&!!before&&base.entries.length<20000&&(technicalActive||enabled&&visible);
   useEffect(()=>{
-    data.current=null;
-    setError('');
-    if(!enabled||!visible){setLoading(false);return;}
-    const entries=snapshot.entries;
-    if(!entries.length){setLoading(false);return;}
-    const controller=new AbortController();
-    const timer=window.setTimeout(async()=>{
-      setLoading(true);
+    setWarmupError('');setWarming(false);
+    if(!needsHistory||!before)return;
+    const c=new AbortController();
+    setWarming(true);
+    const query=new URLSearchParams({market,symbol:symbol.trim().toUpperCase(),timeframe,before});
+    void fetch('/api/market/'+exchange+'/indicator-history?'+query,{signal:c.signal})
+      .then(async r=>{if(!r.ok){const body=await r.json().catch(()=>null);throw Error(body?.detail??'HTTP '+r.status);}return r.json() as Promise<IndicatorBar[]>;})
+      .then(bars=>{if(!c.signal.aborted)setWarmup({key:warmKey,bars});})
+      .catch(e=>{if(!c.signal.aborted)setWarmupError('Предыстория: '+String(e));})
+      .finally(()=>{if(!c.signal.aborted)setWarming(false);});
+    return()=>c.abort();
+  },[needsHistory,warmKey,exchange,market,symbol,timeframe,before]);
+  const snapshot=useMemo(()=>!replay&&warmup?.key===warmKey?addWarmup(base,warmup.bars):base,[base,warmup,warmKey,replay]);
+  const data=useRef<{times:number[];result:Result;scope:string;visibleIndex:number}|null>(null);
+  const display=useRef({enabled,visible,styles,cloud,opacity,scope});
+  display.current={enabled,visible,styles,cloud,opacity,scope};
+  type Job={snapshot:IndicatorSnapshot;scope:string;periods:typeof defaults};
+  const desired=useRef<Job|null>(null);
+  const inFlight=useRef<AbortController|null>(null);
+  function runLatest(){
+    const job=desired.current;
+    if(inFlight.current||!job?.snapshot.entries.length)return;
+    const c=new AbortController();inFlight.current=c;setLoading(true);setError('');
+    const {entries,visibleIndex}=job.snapshot;
+    void (async()=>{
       try{
-        const response=await fetch('/api/indicators/ichimoku',{method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,body:JSON.stringify({...periods,bars:entries.map(([,bar])=>({high:bar.high,low:bar.low,close:bar.close}))})});
-        if(!response.ok)throw new Error('HTTP '+response.status);
+        const response=await fetch('/api/indicators/ichimoku',{method:'POST',headers:{'Content-Type':'application/json'},signal:c.signal,body:JSON.stringify({...job.periods,bars:entries.map(([,bar])=>({high:bar.high,low:bar.low,close:bar.close}))})});
+        if(!response.ok)throw Error('HTTP '+response.status);
         const result:Result=await response.json();
-        if(!controller.signal.aborted)data.current={times:entries.map(([time])=>time),result,scope,version:snapshot.key};
-      }catch(e){if(!controller.signal.aborted)setError(String(e));}
-      finally{if(!controller.signal.aborted)setLoading(false);}
-    },80);
-    return()=>{clearTimeout(timer);controller.abort();};
+        if(!c.signal.aborted)data.current={times:entries.map(([time])=>time),result,scope:job.scope,visibleIndex};
+      }catch(e){if(!c.signal.aborted)setError(String(e));}
+      finally{if(inFlight.current===c){inFlight.current=null;if(desired.current!==job)runLatest();else setLoading(false);}}
+    })();
+  }
+  useLayoutEffect(()=>{
+    const previous=desired.current;
+    const next=enabled&&visible?{snapshot,scope,periods}:null;
+    desired.current=next;
+    if(!next||!previous||previous.scope!==scope||previous.periods!==periods||invalidated(previous.snapshot,snapshot)){
+      inFlight.current?.abort();inFlight.current=null;data.current=null;setError('');setLoading(false);
+    }
+    runLatest();
   },[enabled,visible,periods,snapshot,scope]);
+  useLayoutEffect(()=>()=>{desired.current=null;inFlight.current?.abort();inFlight.current=null;data.current=null;},[]);
+  // Senkou spans are forecasts of indicator values, not future market candles.
+  // Reserve chart space so the projected cloud is visible right of the price.
+  useEffect(()=>{
+    const scale=chart.current?.timeScale();
+    if(!scale||!enabled||!visible)return;
+    const previous=scale.options().rightOffset;
+    scale.applyOptions({rightOffset:Math.min(periods.displacement,26)});
+    return()=>{if(chart.current)scale.applyOptions({rightOffset:previous});};
+  },[chart,enabled,visible,periods.displacement]);
   useEffect(()=>{
     let frame=0,previous='';
     function render(){
@@ -59,11 +99,15 @@ export function Indicators({host,chart,prices,rows,version,scope,exchange,asOf,r
         type XY={x:number;y:number};
         const points:Record<Key,XY[]>={tenkan:[],kijun:[],span_a:[],span_b:[],chikou:[]};
         const bands:{a:XY;b:XY}[]=[];
-        if(s.enabled&&s.visible&&d&&d.scope===s.scope&&d.version===s.version){
-          const first=scale.timeToIndex(d.times[0] as UTCTimestamp);
+        if(s.enabled&&s.visible&&d&&d.scope===s.scope){
+          const first=scale.timeToIndex(d.times[d.visibleIndex] as UTCTimestamp);
           if(first!=null){
+            const range=scale.getVisibleLogicalRange();
             const project=(p:Point):XY|null=>{
-              const x=scale.logicalToCoordinate((first+p.index) as Parameters<typeof scale.logicalToCoordinate>[0]);
+              const index=projectedIndex(p.index,d.visibleIndex,first);
+              if(index===null)return null;
+              if(range&&(index<range.from-1||index>range.to+1))return null;
+              const x=scale.logicalToCoordinate(index as Parameters<typeof scale.logicalToCoordinate>[0]);
               const y=series.priceToCoordinate(p.value);
               return x==null||y==null?null:{x,y};
             };
@@ -98,7 +142,8 @@ export function Indicators({host,chart,prices,rows,version,scope,exchange,asOf,r
           for(const key of keys){
             if(!s.styles[key].visible)continue;
             ctx.strokeStyle=s.styles[key].color;ctx.lineWidth=s.styles[key].width;ctx.beginPath();
-            points[key].forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));ctx.stroke();
+            if(points[key].length===1){const p=points[key][0];ctx.fillStyle=s.styles[key].color;ctx.arc(p.x,p.y,Math.max(1.5,s.styles[key].width),0,2*Math.PI);ctx.fill();}
+            else{points[key].forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));ctx.stroke();}
           }
         }
       }
@@ -107,8 +152,9 @@ export function Indicators({host,chart,prices,rows,version,scope,exchange,asOf,r
     frame=requestAnimationFrame(render);return()=>cancelAnimationFrame(frame);
   },[chart,prices,enabled,visible,target]);
   return <>
-    <TechnicalIndicators chart={chart} prices={prices} snapshot={snapshot} scope={scope} exchange={exchange} onIchimoku={()=>{setEnabled(true);setVisible(true);setSettings(true);setDialog(true);}} fib={fib}/>
-    {enabled&&<div className="indicator-legend"><span>Ichimoku {periods.tenkan}/{periods.kijun}/{periods.span_b}/{periods.displacement}</span><button className="secondary" title="Настройки" onClick={()=>{setSettings(true);setDialog(true);}}>⚙</button><button className="secondary" title="Видимость" onClick={()=>setVisible(!visible)}>{visible?'◉':'○'}</button><button className="secondary" title="Удалить" onClick={()=>setEnabled(false)}>✕</button>{loading&&<small>Расчёт…</small>}{error&&<small role="alert">{error}</small>}</div>}
+    <TechnicalIndicators chart={chart} prices={prices} snapshot={snapshot} scope={scope} exchange={exchange} onActive={setTechnicalActive} onIchimoku={()=>{setEnabled(true);setVisible(true);setSettings(true);setDialog(true);}} fib={fib}/>
+    {warming&&<small>Загрузка предыстории индикаторов…</small>}{warmupError&&<small role="alert">{warmupError}</small>}
+    {enabled&&<div className="indicator-legend"><span>Ichimoku {periods.tenkan}/{periods.kijun}/{periods.span_b}/{periods.displacement}</span><button className="secondary" title="Настройки" onClick={()=>{setSettings(true);setDialog(true);}}>⚙</button><button className="secondary" title="Видимость" onClick={()=>setVisible(!visible)}>{visible?'◉':'○'}</button><button className="secondary" title="Удалить" onClick={()=>setEnabled(false)}>✕</button>{loading&&<small>Расчёт…</small>}{error&&<small role="alert">{error}</small>}{!loading&&!warming&&visible&&snapshot.entries.length<Math.max(periods.tenkan,periods.kijun,periods.span_b)+periods.displacement&&<small>Закрытых свечей: {snapshot.entries.length}; для полного облака нужно {Math.max(periods.tenkan,periods.kijun,periods.span_b)+periods.displacement}.</small>}</div>}
     {enabled&&visible&&target&&createPortal(<canvas ref={canvas} className="ichimoku-overlay" aria-hidden="true"/>,target)}
     {dialog&&<div className="replay-overlay" onClick={()=>setDialog(false)}>
       <div className="replay-dialog indicator-dialog" role="dialog" aria-modal="true" aria-label="Индикаторы" onClick={e=>e.stopPropagation()} onKeyDown={e=>{if(e.key==='Escape')setDialog(false);}}>

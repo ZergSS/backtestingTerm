@@ -32,8 +32,8 @@ from app.providers.bybit_risk import historical_risk, validate_marks
 from app.providers.moex import MoexProvider
 from app.providers.network import ReliableTransport, RequestPacer, bybit_verify
 from app.replay.clock import VirtualClock
-from app.replay.aggregator import bucket_bounds
 from app.replay.engine import ReplayEngine
+from app.replay.warmup import WARMUP_BARS, recent_closed, replay_context
 from app.replay.sessions import CreateReplay, ReplayCommand, SessionRegistry, apply_command, replay_deadline
 from app.strategies.http import router as strategy_router
 from app.strategies.service import StrategyService
@@ -187,6 +187,24 @@ async def moex_candles(
             raise HTTPException(502, str(exc)) from exc
 
 
+@app.get("/api/market/{exchange}/indicator-history")
+async def indicator_history(request: Request, exchange: Exchange, market: str,
+                            symbol: str, timeframe: Timeframe, before: datetime):
+    if before.utcoffset() is None or before > datetime.now(UTC):
+        raise HTTPException(422, "Expected historical timezone-aware cutoff")
+    if timeframe == Timeframe.S30:
+        return []  # archived 30-second history already comes from chart pages
+    try:
+        async with (moex_client(request) if exchange == Exchange.MOEX else bybit_client(request.app)) as client:
+            provider = MoexProvider(client) if exchange == Exchange.MOEX else BybitProvider(client)
+            async with request.app.state.history.limits[exchange]:
+                return await until_disconnect(request,recent_closed(provider,exchange,market,symbol,timeframe,before))
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
+    except ProviderError as exc:
+        raise HTTPException(502,str(exc)) from exc
+
+
 @app.get("/api/market/cache")
 async def cache_stats(request: Request):
     return history_stats(request.app.state.history)
@@ -249,10 +267,9 @@ async def create_replay(request: Request, body: CreateReplay):
                 provider, body.exchange, body.market, body.symbol, base,
                 body.start, first_end,
             ))
-        # Include the elapsed part of the opening target bucket, plus a bounded
-        # minute warmup for the chart. Never publish minutes after virtual time.
-        bucket_start, _ = bucket_bounds(body.start, body.exchange, body.timeframe)
-        warmup = min(bucket_start, body.start - timedelta(days=2))
+        # Keep the execution tape on the base resolution; higher-timeframe
+        # warmup is separate and does not expand the execution tape by months.
+        warmup = body.start - timedelta(days=2)
         async with (moex_client(request) if body.exchange == Exchange.MOEX else
                     bybit_client(request.app)) as warm_client:
             warm_provider = MoexProvider(warm_client) if body.exchange == Exchange.MOEX else BybitProvider(warm_client)
@@ -266,9 +283,11 @@ async def create_replay(request: Request, body: CreateReplay):
                               body.exchange, body.timeframe, prior + minutes, base_seconds=seconds,
                               snapshot_limit=5000)
         engine.initialize_buffer(first_end)
-        engine.set_skip_gaps(body.skip_gaps)
         engine.stream_spec = body
+        engine.warmup_start = warmup
         engine.stream_lock = asyncio.Lock()
+        await prepare_replay_chart(request,engine,body.timeframe)
+        engine.set_skip_gaps(body.skip_gaps)
         state = engine.snapshot()
         return {"id": registry.add(engine), "state": state}
     except ValueError as exc:
@@ -277,6 +296,25 @@ async def create_replay(request: Request, body: CreateReplay):
         raise HTTPException(502, str(exc)) from exc
     finally:
         registry.loading -= 1
+
+
+async def prepare_replay_chart(request,engine,timeframe):
+    if engine.has_chart_context(timeframe):
+        return
+    base = Timeframe.S30 if engine.base_seconds==30 else Timeframe.M1
+    if timeframe==Timeframe.S30 and base!=Timeframe.S30:
+        raise ValueError("Restart replay in 30s mode to use archived trades")
+    rows = engine.prestart_rows()
+    if timeframe==base and (timeframe==Timeframe.S30 or len(rows)>=WARMUP_BARS):
+        return  # full original base tape is already available
+    spec=engine.stream_spec
+    async with (moex_client(request) if spec.exchange==Exchange.MOEX else bybit_client(request.app)) as client:
+        provider=MoexProvider(client) if spec.exchange==Exchange.MOEX else BybitProvider(client)
+        async with request.app.state.history.limits[spec.exchange]:
+            context=await until_disconnect(request,replay_context(
+                provider,spec.exchange,spec.market,spec.symbol,timeframe,engine.clock.start,
+                rows,engine.warmup_start,engine.base_seconds))
+    engine.install_chart_context(timeframe,context)
 
 
 def replay_engine(request: Request, session_id: str):
@@ -320,7 +358,16 @@ async def replay_command(request: Request, session_id: str, body: ReplayCommand)
                 state = engine.snapshot()
                 if engine.buffered_until - state.clock.current <= timedelta(hours=4):
                     await extend_replay(request, engine)
+            if body.action == "timeframe" and body.timeframe is not None:
+                # Freeze virtual time during the first historical context load.
+                playing = engine.clock.snapshot().state == "playing"
+                engine.pause()
+                await prepare_replay_chart(request,engine,body.timeframe)
+                result = apply_command(engine,body)
+                return engine.play() if playing else result
             return apply_command(engine, body)
+    except ProviderError as exc:
+        raise HTTPException(502,str(exc)) from exc
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(422, str(exc)) from exc
 

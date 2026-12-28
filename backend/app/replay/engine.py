@@ -61,6 +61,7 @@ class ReplayEngine:
             previous = row.close_time
         self._minutes.append_validated(rows)
         self._cursor = 0
+        self._chart_context: dict[Timeframe, tuple[ReplayBar, ...]] = {}
         self.buffered_until = clock.end
         self._aggregator = TimeframeAggregator(exchange, timeframe, self.base_seconds, snapshot_limit)
 
@@ -83,10 +84,27 @@ class ReplayEngine:
         self.clock.set_limit(until)
         self.buffered_until = until
 
+    def prestart_rows(self):
+        return tuple(self._minutes[i] for i in range(self._minutes.index_at(self.clock.start)))
+
+    def has_chart_context(self, timeframe: Timeframe):
+        return timeframe in self._chart_context
+
+    def install_chart_context(self, timeframe: Timeframe, bars: tuple[ReplayBar, ...]):
+        # Validate before saving; do not modify trading, the base tape or clock.
+        validator=TimeframeAggregator(self.exchange,timeframe,self.base_seconds,self.snapshot_limit)
+        validator.seed(bars,self.clock.start)
+        self._chart_context[timeframe]=bars
+        if timeframe==self.timeframe:
+            self._reset()
+
     def _reset(self):
         self.revision += 1
         self._cursor = 0
         self._aggregator = TimeframeAggregator(self.exchange, self.timeframe, self.base_seconds, self.snapshot_limit)
+        if self.timeframe in self._chart_context:
+            self._aggregator.seed(self._chart_context[self.timeframe],self.clock.start)
+            self._cursor=self._minutes.index_at(self.clock.start)
 
     def _sync(self, clock: ClockSnapshot) -> ReplaySnapshot:
         target = self._minutes.index_at(clock.current)
@@ -177,8 +195,9 @@ class ReplayEngine:
         index = self._minutes.index_at(state.current)
         # A bucket already containing known minutes still needs to close,
         # even if no additional trades occur before its boundary.
-        previous = self._minutes[index - 1] if index else None
-        has_current = previous is not None and previous.open_time >= start
+        self._sync(state)
+        latest = self._aggregator.snapshot(state.current, 1)
+        has_current = bool(latest and latest[-1].candle.open_time == start)
         if not has_current and index < len(self._minutes):
             row = self._minutes[index]
             _, finish = bucket_bounds(row.open_time, self.exchange, self.timeframe)

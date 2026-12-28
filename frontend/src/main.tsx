@@ -460,7 +460,7 @@ function App() {
     clearChart();
     const controller=new AbortController();replayPending.current=controller;setReplayBusy(true);
     replayTick.current=instruments.find(x=>x.symbol===symbol.trim().toUpperCase())?.tick_size;
-    setStatus('Подготовка минутных данных Replay…');
+    setStatus('Подготовка базовых свечей и предыстории Replay…');
     try{
       const result=await replayRequest<{id:string;state:ReplayState}>('/api/replay',controller.signal,{exchange,market,symbol:symbol.trim().toUpperCase(),timeframe,start:from.toISOString(),end:to.toISOString(),speed:replaySpeed,skip_gaps:skipGaps});
       if(controller.signal.aborted){void fetch('/api/replay/'+result.id,{method:'DELETE'}).catch(()=>{});return;}
@@ -477,7 +477,7 @@ function App() {
     }
     polling.current=!body;
     const controller=new AbortController();replayPending.current=controller;
-    if(body)setReplayBusy(true);
+    if(body){setReplayBusy(true);if('timeframe' in body)setStatus('Подготовка истории выбранного таймфрейма…');}
     try{
       const url='/api/replay/'+id;
       if(body){
@@ -532,7 +532,7 @@ function App() {
       <label>Инструмент<input list="symbols" placeholder="Тикер" value={symbol} onChange={e=>{clearChart();setSymbol(e.target.value);if(timeframe==='30s'&&!e.target.value.trim().toUpperCase().endsWith('USDT'))setTimeframe('1m');}}/>
         <datalist id="symbols">{instruments.map(x=><option key={x.symbol} value={x.symbol}>{x.base_currency} {x.quote_currency}</option>)}</datalist>
       </label>
-      <label>Таймфрейм<select value={timeframe} onChange={e=>chooseFrame(e.target.value)}>
+      <label>Таймфрейм<select disabled={replayBusy} value={timeframe} onChange={e=>chooseFrame(e.target.value)}>
         {(options?.timeframes ?? frames).map(x=><option key={x} disabled={x==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)}>{x}</option>)}
       </select></label>
       <label>Часовой пояс<select value={zone} onChange={e=>changeZone(e.target.value as Zone)}>
@@ -556,7 +556,7 @@ function App() {
       {replay&&replayId.current&&((exchange==='moex'&&(market==='shares'||market==='futures'))||(exchange==='bybit'&&(((market==='linear'||market==='spot')&&symbol.trim().toUpperCase().endsWith('USDT'))||(market==='inverse'&&symbol.trim().toUpperCase().endsWith('USD')))))&&<Trading riskDraft={riskDraft?.session===replayId.current?riskDraft:undefined} futures={exchange==='moex'&&market==='futures'} moex={exchange==='moex'} spot={market==='spot'} inverse={market==='inverse'} symbol={symbol.trim()} key={replayId.current} session={replayId.current} host={host} chart={chart} bottom={bottomRef} prices={prices} playing={replay.clock.state==='playing'} current={replay.clock.current} onActive={setTradingActive}/>}
     </aside>
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь загруженный участок</button>{hasEarlier && <button className="secondary" disabled={busy} onClick={()=>void loadPage()}>Ранее</button>}</div>
-      <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}<Indicators host={host} chart={chart} prices={prices} rows={rowsByTime} version={indicatorVersion} scope={exchange+'|'+market+'|'+symbol+'|'+timeframe+'|'+(replay?replayId.current+'|'+replay.revision:'history')} exchange={exchange} replay={!!replay} asOf={replay?.clock.current??new Date(history.current?.end??Date.now()).toISOString()} fib={()=>setFibRequest(v=>v+1)}/></div>
+      <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={replayBusy||frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}<Indicators host={host} chart={chart} prices={prices} rows={rowsByTime} version={indicatorVersion} scope={exchange+'|'+market+'|'+symbol+'|'+timeframe+'|'+(replay?replayId.current+'|'+replay.revision:'history')} exchange={exchange} market={market} symbol={symbol} timeframe={timeframe} replay={!!replay} asOf={replay?.clock.current??new Date(history.current?.end??Date.now()).toISOString()} fib={()=>setFibRequest(v=>v+1)}/></div>
       <div className="ohlcv">{hover ? <><span>{formatTime(Math.floor(Date.parse(hover.open_time)/1000) as UTCTimestamp,zone,exchange)}</span>{(["open","high","low","close"] as const).map((key,i)=><span key={key}>{["O","H","L","C"][i]} <b>{hover[key].toFixed(precision.current)}</b></span>)}<span>V <b>{hover.volume.toLocaleString("ru-RU",{maximumFractionDigits:8})}</b></span></> : "OHLCV —"}</div>
       {picking&&<div className="pick-banner">Выберите свечу на графике <button className="secondary" onClick={()=>{cancelPick();setStatus("Выбор свечи отменён.");}}>Отмена</button></div>}
       <div className="drawing-workspace"><Drawings timeframe={timeframe} chart={chart} prices={prices} instrument={exchange+"|"+market+"|"+symbol.trim().toUpperCase()} mode={replay?"replay":"history"} picking={picking||replayBusy} count={count} rows={rowsByTime} fibRequest={fibRequest}/><div className={"chart"+(picking?" picking":"")} ref={host}/></div>

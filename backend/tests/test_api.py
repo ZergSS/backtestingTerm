@@ -61,6 +61,11 @@ def test_two_year_replay_starts_with_one_day_buffer(monkeypatch):
     payload=dict(exchange="bybit",market="linear",symbol="BTCUSDT",timeframe="1m",
                  start=start.isoformat(),end=end.isoformat(),speed=60)
     monkeypatch.delenv("BYBIT_CA_BUNDLE",raising=False)
+    from app.providers.bybit import BybitProvider
+    async def native(self,market,symbol,timeframe,start,end):
+        calls.append((timeframe,start,end))
+        return []
+    monkeypatch.setattr(BybitProvider,"get_candles",native)
     with TestClient(app) as client:
         monkeypatch.setattr(app.state.history,"load",history)
         response=client.post("/api/replay",json=payload)
@@ -68,11 +73,62 @@ def test_two_year_replay_starts_with_one_day_buffer(monkeypatch):
         result=response.json()
         assert datetime.fromisoformat(result["state"]["clock"]["end"])==end
         assert datetime.fromisoformat(result["state"]["buffered_until"])==start+timedelta(days=1)
-        assert calls==[(Timeframe.M1,start,start+timedelta(days=1)),
+        assert calls[:2]==[(Timeframe.M1,start,start+timedelta(days=1)),
                        (Timeframe.M1,start-timedelta(days=2),start)]
+        assert calls[2][0]==Timeframe.M1 and calls[2][2]==start
         payload["end"]=(end+timedelta(minutes=1)).isoformat()
         response=client.post("/api/replay",json=payload)
         assert response.status_code==422
         assert "24 calendar months" in response.json()["detail"]
-        assert len(calls)==2
+        assert len(calls)==3
         client.delete("/api/replay/"+result["id"])
+
+
+def test_replay_timeframe_context_is_lazy_cached_and_historical(monkeypatch):
+    from datetime import UTC,datetime,timedelta
+    from app.models.market import Candle,Exchange,Timeframe
+    from app.providers.bybit import BybitProvider
+    from app.replay.aggregator import bucket_bounds
+
+    start=datetime(2025,6,18,12,34,tzinfo=UTC)
+    calls=[]
+    async def native(self,market,symbol,timeframe,begin,end):
+        calls.append((timeframe,begin,end))
+        rows=[]
+        cursor,_=bucket_bounds(begin,Exchange.BYBIT,timeframe)
+        while cursor<end:
+            _,finish=bucket_bounds(cursor,Exchange.BYBIT,timeframe)
+            if begin<=cursor and finish<=end:
+                rows.append(Candle(open_time=cursor,close_time=finish,open=100,
+                                   high=102,low=99,close=101,volume=1))
+            cursor=finish
+        return rows
+    async def base(provider,exchange,market,symbol,timeframe,begin,end):
+        return await native(provider,market,symbol,timeframe,begin,end)
+    monkeypatch.setattr(BybitProvider,"get_candles",native)
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state.history,"load",base)
+        payload=dict(exchange="bybit",market="linear",symbol="BTCUSDT",timeframe="1m",
+                     start=start.isoformat(),end=(start+timedelta(days=1)).isoformat())
+        created=client.post("/api/replay",json=payload)
+        assert created.status_code==200,created.text
+        key=created.json()["id"]
+        assert len(calls)==2
+        url=f"/api/replay/{key}/command"
+        monthly=client.post(url,json={"action":"timeframe","timeframe":"1M"})
+        assert monthly.status_code==200,monthly.text
+        data=monthly.json()
+        assert len(data["bars"])>=256
+        assert all(datetime.fromisoformat(b["available_at"])<=start for b in data["bars"])
+        assert all(end<=start for _,_,end in calls[2:])
+        assert [f for f,_,_ in calls[2:]]==[Timeframe.MONTH,Timeframe.D1]
+        assert client.post(url,json={"action":"timeframe","timeframe":"1m"}).status_code==200
+        cached=client.post(url,json={"action":"timeframe","timeframe":"1M"})
+        assert cached.status_code==200 and cached.json()["bars"]==data["bars"]
+        assert len(calls)==4
+        prior=client.get("/api/market/bybit/indicator-history",params=dict(
+            market="linear",symbol="BTCUSDT",timeframe="1w",before=start.isoformat()))
+        assert prior.status_code==200
+        assert len(prior.json())==256
+        assert all(datetime.fromisoformat(b["close_time"])<=start for b in prior.json())
+        client.delete(f"/api/replay/{key}")
