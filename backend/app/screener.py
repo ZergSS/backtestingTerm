@@ -6,7 +6,7 @@ import httpx
 from app.providers.bybit import BybitProvider, MARKETS as BYBIT_MARKETS
 from app.providers.moex import MoexProvider
 from app.providers.base import ProviderError
-from app.technical import ATR, RSI, RVOL, LogVolatility
+from app.technical import ATR, RSI, RVOL, LogVolatility, Ichimoku
 
 
 def number(value):
@@ -93,19 +93,17 @@ def technical_metrics(candles):
         return result
     atr_state, rsi_state = ATR(14), RSI(14)
     rvol_state, volatility_state = RVOL(20), LogVolatility(20)
+    ichimoku_state = Ichimoku()
     for row in rows:
+        cloud = ichimoku_state.update(row.high, row.low, row.close)
         result["atr"] = atr_state.update(row.high, row.low, row.close)
         result["rsi"] = rsi_state.update(row.close)
         result["rvol"] = rvol_state.update(row.volume)
         result["volatility"] = volatility_state.update(row.close)
     atr = result["atr"]
     result["atr_pct"] = atr/closes[-1]*100 if atr is not None else None
-    # Compare current close with cloud projected from 26 bars earlier.
-    if len(rows) >= 78:
-        past = rows[:-26]
-        def mid(n):
-            return (max(r.high for r in past[-n:])+min(r.low for r in past[-n:]))/2
-        a,b = (mid(9)+mid(26))/2,mid(52)
+    # At the current bar, compare against spans calculated displacement bars ago.
+    a, b = cloud.cloud_a, cloud.cloud_b
+    if a is not None and b is not None:
         result["ichimoku"] = "above" if closes[-1]>max(a,b) else "below" if closes[-1]<min(a,b) else "inside"
     return result
-
