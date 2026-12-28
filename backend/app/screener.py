@@ -6,7 +6,7 @@ import httpx
 from app.providers.bybit import BybitProvider, MARKETS as BYBIT_MARKETS
 from app.providers.moex import MoexProvider
 from app.providers.base import ProviderError
-from app.technical import ATR, RSI
+from app.technical import ATR, RSI, RVOL, LogVolatility
 
 
 def number(value):
@@ -84,9 +84,6 @@ async def moex_snapshot(client, market):
 
 def technical_metrics(candles):
     """ATR/RSI Wilder 14, RVOL20, 20-bar log-return volatility (not annualized)."""
-    from math import log
-    from statistics import pstdev
-
     rows = sorted(candles, key=lambda x: x.open_time)
     closes = [r.close for r in rows]
     result = dict(atr=None, atr_pct=None, rsi=None, rvol=None, volatility=None,
@@ -95,15 +92,14 @@ def technical_metrics(candles):
     if not rows or any(c <= 0 for c in closes):
         return result
     atr_state, rsi_state = ATR(14), RSI(14)
+    rvol_state, volatility_state = RVOL(20), LogVolatility(20)
     for row in rows:
         result["atr"] = atr_state.update(row.high, row.low, row.close)
         result["rsi"] = rsi_state.update(row.close)
+        result["rvol"] = rvol_state.update(row.volume)
+        result["volatility"] = volatility_state.update(row.close)
     atr = result["atr"]
     result["atr_pct"] = atr/closes[-1]*100 if atr is not None else None
-    if len(rows) >= 21:
-        avg = sum(r.volume for r in rows[-21:-1])/20
-        result["rvol"] = rows[-1].volume/avg if avg > 0 else None
-        result["volatility"] = pstdev([log(b/a) for a,b in zip(closes[-21:-1],closes[-20:])])*100
     # Compare current close with cloud projected from 26 bars earlier.
     if len(rows) >= 78:
         past = rows[:-26]

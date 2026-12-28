@@ -18,6 +18,10 @@ def validate_price_bar(high: float, low: float, close: float) -> tuple[float, fl
     return high, low, close
 
 
+def true_range(high: float, low: float, previous_close: float) -> float:
+    return finite(max(high-low, abs(high-previous_close), abs(low-previous_close)))
+
+
 class RSI:
     """Wilder RSI. N changes require N+1 close observations."""
     def __init__(self, period: int = 14):
@@ -59,7 +63,7 @@ class ATR:
         if previous is None:
             self._prev = close
             return None
-        tr = finite(max(high-low, abs(high-previous), abs(low-previous)))
+        tr = true_range(high, low, previous)
         self._prev = close
         return self._average.update(tr)
 
