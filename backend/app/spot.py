@@ -153,6 +153,9 @@ class SpotEngine(TradingEngine):
         if leverage != 1:
             raise ValueError("Spot has no leverage")
 
+    def equity(self):
+        return self.cash + self.units() * (self.mark or D(0))
+
     def snapshot(self):
         state=super().snapshot()
         units=self.units()

@@ -145,9 +145,8 @@ class ReplayEngine:
         account = self.trading
         if account is None:
             return
-        state = account.snapshot()
         balance = account.cash + sum((p.margin for p in account.positions.values()), Decimal(0))
-        self.equity_history.append(EquityPoint(time, state['equity'], balance))
+        self.equity_history.append(EquityPoint(time, account.equity(), balance))
 
     def initialize_trading(self, config: AccountConfig):
         state = self.snapshot()

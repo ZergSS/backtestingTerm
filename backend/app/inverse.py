@@ -159,6 +159,13 @@ class InverseEngine(TradingEngine):
             p.margin-=margin
             p.entry_fee-=entry_fee
 
+    def equity(self):
+        collateral = D(0)
+        for p in self.positions.values():
+            pnl = self.pnl(p, self.mark) if self.mark else D(0)
+            collateral += max(D(0), p.margin + pnl)
+        return self.cash + collateral
+
     def snapshot(self):
         state=super().snapshot()
         total,collateral=D(0),D(0)

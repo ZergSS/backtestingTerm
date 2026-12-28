@@ -157,6 +157,11 @@ class MoexFuturesEngine(TradingEngine):
             p.margin-=margin
             p.entry_fee-=entry_fee
 
+    def equity(self):
+        total = sum((self.pnl(p, self.mark) for p in self.positions.values()), D(0)) if self.mark is not None else D(0)
+        go = sum((p.margin for p in self.positions.values()), D(0))
+        return self.cash + go + total
+
     def snapshot(self):
         state=super().snapshot()
         total=D(0)
