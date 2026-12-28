@@ -3,6 +3,9 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from time import monotonic
 import ssl
+import os
+
+import certifi
 
 import httpx
 
@@ -53,6 +56,19 @@ def is_tls_failure(error: BaseException) -> bool:
     return False
 
 
+def bybit_verify(default=True):
+    """Optionally extend the Bybit REST trust store with an operator-approved CA."""
+    bundle = os.getenv("BYBIT_CA_BUNDLE")
+    if not bundle:
+        return default
+    try:
+        context = ssl.create_default_context(cafile=certifi.where())
+        context.load_verify_locations(cafile=bundle)
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        raise ValueError("BYBIT_CA_BUNDLE is missing or invalid") from exc
+    return context
+
+
 class ReliableTransport(httpx.AsyncBaseTransport):
     def __init__(self, pacer: RequestPacer, verify=True, attempts=3):
         self.pacer = pacer
@@ -83,3 +99,4 @@ class ReliableTransport(httpx.AsyncBaseTransport):
 
     async def aclose(self):
         await self.inner.aclose()
+

@@ -21,7 +21,7 @@ from app.market_data.loader import HistoryLoader
 from app.models.market import Timeframe
 from app.providers.bybit import BybitProvider
 from app.providers.moex import MoexProvider
-from app.providers.network import ReliableTransport, RequestPacer
+from app.providers.network import ReliableTransport, RequestPacer, bybit_verify
 from app.strategies.sdk import SignalStrategy, run_strategy
 from app.strategies.visual import VisualStrategyDefinition, run_visual
 from app.trading import AccountConfig
@@ -52,6 +52,8 @@ async def prepare(args):
     moex=instrument.exchange.value=="moex"
     if moex and os.getenv("MOEX_CA_BUNDLE"):
         context.load_verify_locations(cafile=os.environ["MOEX_CA_BUNDLE"])
+    if not moex:
+        context = bybit_verify(context)
     async with httpx.AsyncClient(
         base_url="https://iss.moex.com" if moex else "https://api.bybit.com",
         timeout=30,transport=ReliableTransport(RequestPacer(.5 if moex else .2),verify=context),

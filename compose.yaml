@@ -17,6 +17,7 @@ services:
     environment:
       HISTORY_CACHE_DIR: /var/cache/history
       MOEX_CA_BUNDLE: ${MOEX_CA_BUNDLE:-}
+      BYBIT_CA_BUNDLE: ${BYBIT_CA_BUNDLE:-}
       POSTGRES_HOST: postgres
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -26,6 +27,7 @@ services:
         condition: service_healthy
     volumes:
       - ./certs:/run/moex-certs:ro
+      - ./certs:/run/bybit-certs:ro
       - history_cache:/var/cache/history
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8005}:8000"

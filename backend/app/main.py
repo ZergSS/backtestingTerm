@@ -30,7 +30,7 @@ from app.providers.base import ProviderError
 from app.providers.bybit import BybitProvider
 from app.providers.bybit_risk import historical_risk, validate_marks
 from app.providers.moex import MoexProvider
-from app.providers.network import ReliableTransport, RequestPacer
+from app.providers.network import ReliableTransport, RequestPacer, bybit_verify
 from app.replay.clock import VirtualClock
 from app.replay.aggregator import bucket_bounds
 from app.replay.engine import ReplayEngine
@@ -91,8 +91,7 @@ def market_options():
 
 @app.get("/api/market/bybit/instruments")
 async def bybit_instruments(request: Request, market: str = "linear"):
-    async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                                 transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+    async with bybit_client(request.app) as client:
         try:
             return await BybitProvider(client).get_instruments(market)
         except ValueError as exc:
@@ -106,8 +105,7 @@ async def bybit_candles(
     request: Request, symbol: str, timeframe: Timeframe, start: datetime, end: datetime,
     market: str = "linear",
 ):
-    async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                                 transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+    async with bybit_client(request.app) as client:
         try:
             return await until_disconnect(request, request.app.state.history.load(
                 BybitProvider(client), Exchange.BYBIT, market, symbol, timeframe, start, end,
@@ -116,6 +114,17 @@ async def bybit_candles(
             raise HTTPException(422, str(exc)) from exc
         except ProviderError as exc:
             raise HTTPException(502, str(exc)) from exc
+
+
+def bybit_client(app: FastAPI, timeout=20) -> httpx.AsyncClient:
+    try:
+        verify = bybit_verify()
+    except ValueError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return httpx.AsyncClient(
+        base_url="https://api.bybit.com", timeout=timeout,
+        transport=ReliableTransport(app.state.pacers[Exchange.BYBIT], verify=verify),
+    )
 
 
 def moex_client(request: Request) -> httpx.AsyncClient:
@@ -139,14 +148,11 @@ def moex_client_for_app(app: FastAPI) -> httpx.AsyncClient:
 
 async def prepare_strategy_run(app: FastAPI, body: RunRequest):
     instrument=body.instrument
-    if instrument.exchange==Exchange.MOEX:
-        try:
-            client=moex_client_for_app(app)
-        except HTTPException as exc:
-            raise ValueError(str(exc.detail)) from exc
-    else:
-        client=httpx.AsyncClient(base_url="https://api.bybit.com",timeout=30,
-            transport=ReliableTransport(app.state.pacers[Exchange.BYBIT]))
+    try:
+        client = (moex_client_for_app(app) if instrument.exchange == Exchange.MOEX
+                  else bybit_client(app, timeout=30))
+    except HTTPException as exc:
+        raise ValueError(str(exc.detail)) from exc
     async with client:
         provider=MoexProvider(client) if instrument.exchange==Exchange.MOEX else BybitProvider(client)
         return await prepare_backtest_input(
@@ -236,8 +242,7 @@ async def create_replay(request: Request, body: CreateReplay):
     try:
         # Fixed minute history for reproducible replay. No future OHLC is returned.
         client = (moex_client(request) if body.exchange == Exchange.MOEX else
-                  httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                      transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])))
+                  bybit_client(request.app))
         async with client:
             provider = MoexProvider(client) if body.exchange == Exchange.MOEX else BybitProvider(client)
             minutes = await until_disconnect(request, request.app.state.history.load(
@@ -249,8 +254,7 @@ async def create_replay(request: Request, body: CreateReplay):
         bucket_start, _ = bucket_bounds(body.start, body.exchange, body.timeframe)
         warmup = min(bucket_start, body.start - timedelta(days=2))
         async with (moex_client(request) if body.exchange == Exchange.MOEX else
-                    httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                        transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT]))) as warm_client:
+                    bybit_client(request.app)) as warm_client:
             warm_provider = MoexProvider(warm_client) if body.exchange == Exchange.MOEX else BybitProvider(warm_client)
             prior = await until_disconnect(request, request.app.state.history.load(
                 warm_provider, body.exchange, body.market, body.symbol, base,
@@ -335,8 +339,7 @@ async def extend_replay(request: Request, engine: ReplayEngine):
         return
     spec = engine.stream_spec
     client = (moex_client(request) if spec.exchange == Exchange.MOEX else
-              httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                  transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])))
+              bybit_client(request.app))
     try:
         async with client:
             provider = MoexProvider(client) if spec.exchange == Exchange.MOEX else BybitProvider(client)
@@ -396,8 +399,7 @@ async def instrument_limits(request, engine):
                 return await provider.share_limits(engine.stream_spec.symbol)
             except ProviderError as exc:
                 raise HTTPException(502, str(exc)) from exc
-    async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-            transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+    async with bybit_client(request.app) as client:
         try:
             result = await BybitProvider(client)._get("/v5/market/instruments-info",
                 {"category": engine.stream_spec.market, "symbol": engine.stream_spec.symbol.upper()})
@@ -451,8 +453,7 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
             raise HTTPException(422, "MOEX futures use scenario guarantee margin")
         tiers = []
         if body.use_risk_tiers:
-            async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                    transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+            async with bybit_client(request.app) as client:
                 try:
                     result = await BybitProvider(client)._get("/v5/market/risk-limit",
                         {"category":"linear","symbol":engine.stream_spec.symbol.upper()})
@@ -470,8 +471,7 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
             begin = engine.clock.snapshot().current.replace(second=0, microsecond=0)
             end = engine.buffered_until
             try:
-                async with httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                        transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])) as client:
+                async with bybit_client(request.app) as client:
                     marks, funding = await until_disconnect(request, historical_risk(BybitProvider(client), engine.stream_spec.symbol.upper(), begin, end))
                 validate_marks(marks, begin, end)
                 if any(t not in marks for t in funding):
@@ -657,8 +657,7 @@ from app.screener import bybit_snapshot, moex_snapshot, technical_metrics
 async def market_screener(request: Request, exchange: Exchange, market: str):
     try:
         client = (moex_client(request) if exchange == Exchange.MOEX else
-                  httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                      transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])))
+                  bybit_client(request.app))
         async with client:
             return await until_disconnect(request, moex_snapshot(client, market) if exchange == Exchange.MOEX else bybit_snapshot(client, market))
     except ValueError as exc:
@@ -689,8 +688,7 @@ async def technical_scan(request: Request, exchange: Exchange, market: str, body
     if any(not s or len(s)>40 for s in symbols):
         raise HTTPException(422, "Invalid symbol")
     client = (moex_client(request) if exchange == Exchange.MOEX else
-              httpx.AsyncClient(base_url="https://api.bybit.com", timeout=20,
-                  transport=ReliableTransport(request.app.state.pacers[Exchange.BYBIT])))
+              bybit_client(request.app))
     async with client:
         provider = MoexProvider(client) if exchange == Exchange.MOEX else BybitProvider(client)
         async def scan():
