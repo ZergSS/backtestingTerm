@@ -93,6 +93,18 @@ class InstrumentKey(FrozenModel):
         return 30 if self.base_timeframe == Timeframe.S30 else 60
 
 
+def normalize_period(instrument: InstrumentKey, warmup_start: datetime, start: datetime,
+                     end: datetime) -> tuple[datetime, datetime, datetime]:
+    """The same UTC/alignment contract for preparation and frozen datasets."""
+    times = tuple(_utc(t) for t in (warmup_start, start, end))
+    warmup_start, start, end = times
+    if not warmup_start <= start < end:
+        raise ValueError("Expected warmup_start <= start < end")
+    if any(t.microsecond or t.second % instrument.base_seconds for t in times):
+        raise ValueError("Period boundaries must align to the base timeframe")
+    return warmup_start, start, end
+
+
 class MarkBar(FrozenModel):
     close_time: AwareDatetime
     open: Decimal = Field(gt=0)
@@ -145,10 +157,7 @@ class HistoricalDataset(FrozenModel):
         def aligned(time):
             return not time.microsecond and time.second % seconds == 0
 
-        if not self.warmup_start <= self.start < self.end:
-            raise ValueError("Expected warmup_start <= start < end")
-        if not all(aligned(t) for t in (self.warmup_start, self.start, self.end)):
-            raise ValueError("Period boundaries must align to the base timeframe")
+        normalize_period(self.instrument, self.warmup_start, self.start, self.end)
 
         rows = []
         previous = self.warmup_start
@@ -268,6 +277,28 @@ class StrategySpec(FrozenModel):
         return json.loads(self.parameters_json)
 
 
+def validate_account_settings(instrument: InstrumentKey, config: AccountConfig):
+    """Reject unsupported market/config combinations before any history fetch."""
+    market = instrument.market
+    if market in ("spot", "inverse", "futures") and (
+        config.historical_risk or config.use_risk_tiers or config.funding_rate
+        or config.margin_mode != "isolated"
+    ):
+        raise ValueError("Unsupported derivatives risk settings for market")
+    if market == "shares" and (
+        config.historical_risk or config.use_risk_tiers or config.funding_rate
+    ):
+        raise ValueError("MOEX shares use scenario margin")
+    if market == "futures" and not (
+        config.contract_margin and config.tick_value and config.price_step
+    ):
+        raise ValueError("Futures require GO, tick size and tick value")
+    if config.use_risk_tiers and not config.risk_tiers:
+        raise ValueError("Risk tiers enabled without fixed tiers")
+    if config.historical_risk and (market != "linear" or instrument.base_seconds != 60):
+        raise ValueError("Historical risk requires Bybit Linear 1m")
+
+
 class BacktestInput(FrozenModel):
     dataset: HistoricalDataset
     account_config_json: str
@@ -285,25 +316,8 @@ class BacktestInput(FrozenModel):
     @model_validator(mode="after")
     def validate_config(self):
         config = self.account_config()
-        market = self.dataset.instrument.market
-        if market in ("spot", "inverse", "futures") and (
-            config.historical_risk or config.use_risk_tiers or config.funding_rate
-            or config.margin_mode != "isolated"
-        ):
-            raise ValueError("Unsupported derivatives risk settings for market")
-        if market == "shares" and (
-            config.historical_risk or config.use_risk_tiers or config.funding_rate
-        ):
-            raise ValueError("MOEX shares use scenario margin")
-        if market == "futures" and not (
-            config.contract_margin and config.tick_value and config.price_step
-        ):
-            raise ValueError("Futures require GO, tick size and tick value")
-        if config.use_risk_tiers and not config.risk_tiers:
-            raise ValueError("Risk tiers enabled without fixed tiers")
+        validate_account_settings(self.dataset.instrument, config)
         if config.historical_risk:
-            if market != "linear" or self.dataset.instrument.base_seconds != 60:
-                raise ValueError("Historical risk requires Bybit Linear 1m")
             times = {row.close_time for row in self.dataset.marks}
             for row in self.dataset.trading_candles():
                 if row.close_time not in times:
