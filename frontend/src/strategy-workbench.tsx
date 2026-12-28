@@ -2,7 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import {createChart,ColorType,LineSeries,type UTCTimestamp} from 'lightweight-charts';
 import {DateTimeField} from './date-time-field';
 import {StrategyEditor} from './strategy-editor';
-import {blankPython,makeRun,marketOptions,preset,template,type Draft,type Scenario} from './strategy-model';
+import {blankPython,endAfterDays,makeRun,marketOptions,normalizeUtcMinute,preset,template,validatePeriod,type Draft,type Scenario} from './strategy-model';
 import './strategy-workbench.css';
 
 type StrategyRow={id:string;name:string;revision:number;kind:Draft['kind']};
@@ -27,11 +27,16 @@ const when=(v:unknown)=>typeof v==='string'?v.slice(0,16).replace('T',' '):'—'
 const labels:Record<string,string>={balance:'Начальный баланс',fee_rate:'Комиссия (доля)',max_leverage:'Макс. плечо',quantity_step:'Шаг количества',min_quantity:'Мин. количество',price_step:'Шаг цены',slippage_bps:'Проскальзывание, bps',min_notional:'Мин. номинал',contract_margin:'ГО на контракт',tick_value:'Стоимость шага'};
 function ScenarioEditor({scenario,switchMarket,setScenario}:{scenario:Scenario;switchMarket:(e:string,m:string)=>void;setScenario:(s:Scenario)=>void}){
   const max=new Date().toISOString().slice(0,16);
+  const period=validatePeriod(scenario);
+  const rangeOptions=[1,7,30].map(days=>({days,end:endAfterDays(scenario.start,days)}));
   return <section className="sw-setup"><h3>Параметры Backtest</h3><div className="sw-fields"><label>Биржа<select value={scenario.exchange} onChange={e=>switchMarket(e.target.value,marketOptions[e.target.value][0])}><option value="bybit">Bybit</option><option value="moex">Московская биржа</option></select></label>
     <label>Рынок<select value={scenario.market} onChange={e=>switchMarket(scenario.exchange,e.target.value)}>{marketOptions[scenario.exchange].map(m=><option key={m}>{m}</option>)}</select></label><label>Тикер<input value={scenario.symbol} onChange={e=>setScenario({...scenario,symbol:e.target.value.toUpperCase()})}/></label>
-    <label>Начало (UTC)<DateTimeField required max={max} value={scenario.start} onChange={start=>setScenario({...scenario,start})}/></label>
-    <label>Конец, исключительно (UTC)<DateTimeField required max={max} value={scenario.end} onChange={end=>setScenario({...scenario,end})}/></label>
-    <label>Прогрев, дней<input type="number" min={0} max={89} step={1} value={scenario.warmupDays} onChange={e=>setScenario({...scenario,warmupDays:Number(e.target.value)})}/></label></div>
+    <label>Начало (UTC)<DateTimeField required max={max} retainInvalidText normalizeText={normalizeUtcMinute} ariaLabel="Начало (UTC)" value={scenario.start} onChange={start=>setScenario({...scenario,start})}/></label>
+    <label>Конец (UTC, не включается)<DateTimeField required max={max} retainInvalidText normalizeText={normalizeUtcMinute} ariaLabel="Конец (UTC)" value={scenario.end} onChange={end=>setScenario({...scenario,end})}/></label>
+    <label>Прогрев, дней<input type="number" min={0} max={89} step={1} value={Number.isFinite(scenario.warmupDays)?scenario.warmupDays:''} onChange={e=>setScenario({...scenario,warmupDays:e.target.valueAsNumber})}/></label></div>
+    <div className="sw-range"><span>Установить конец от начала:</span><div className="sw-create">{rangeOptions.map(({days,end})=><button type="button" className="secondary" key={days} disabled={!end} onClick={()=>end&&setScenario({...scenario,end})}>{days} {days===1?'день':'дней'}</button>)}</div></div>
+    <p className="sw-note">Дату можно ввести без времени (00:00 UTC). Например, 1 декабря: начало 2025-12-01, конец 2025-12-02.</p>
+    {period.ok?<p className="sw-period-ok" role="status">Торги: {fmt(period.tradingDays,4)} дн. · с прогревом: {fmt(period.totalDays,4)} / 90 дн.</p>:<p className="sw-error sw-period-error" role="alert">{period.message}</p>}
     <p className="sw-note">Базовые свечи 1m. Исторический период вместе с прогревом до 90 дней.</p><h3>Сценарные условия исполнения</h3><p className="sw-note">Параметры вводятся вручную; шаблон не подтверждает историческую спецификацию инструмента. Все операции виртуальные.</p>
     <div className="sw-fields">{Object.entries(scenario.config).map(([k,v])=><label key={k}>{labels[k]??k}<input type="number" step="any" value={v} onChange={e=>setScenario({...scenario,config:{...scenario.config,[k]:e.target.value}})}/></label>)}</div>
   </section>;
@@ -99,6 +104,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   const version=saved?.selected_revision??saved?.revision;
   const older=!!saved&&version!==saved.revision;
   const strategyKind=draft.kind;
+  const period=validatePeriod(scenario);
   function allowDiscard(){return !changed||window.confirm('Несохранённые изменения будут потеряны. Продолжить?');}
   const close=()=>{if(!lock.current&&allowDiscard())onClose();};
   async function refreshStrategies(){setStrategies(await api<StrategyRow[]>('/strategies'));}
@@ -130,7 +136,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   async function archive(){if(!saved||!window.confirm('Архивировать стратегию? Несохранённые правки будут потеряны. История запусков сохранится.'))return;await action(async()=>{await api('/strategies/'+saved.id,'DELETE');const next=template(scenario.exchange);setSaved(null);setDraft(next);setBaseline(JSON.stringify(next));setRevisions([]);await refreshStrategies();setNotice('Стратегия архивирована.');});}
   async function launch(){if(!saved||draft.kind!=='visual'||dirty||!version)return;await action(async()=>{const body=makeRun(saved.id,version,scenario,draft.definition);const r=await api<Run>('/backtests','POST',body);setRunId(r.id);setTab('results');setOffset(0);setNotice('Запуск поставлен в очередь.');await refreshRuns(0);});}
   async function cancel(){if(!run)return;await action(async()=>{const r=await api<Run>('/backtests/'+run.id+'/cancel','POST');setRun(r);await refreshRuns();});}
-  function switchMarket(e:string,m:string){setScenario(prev=>({...preset(e,m),start:prev.start,end:prev.end,warmupDays:prev.warmupDays}));}
+  function switchMarket(e:string,m:string){setError('');setScenario(prev=>({...preset(e,m),start:prev.start,end:prev.end,warmupDays:prev.warmupDays}));}
   return <div className="sw-overlay"><section ref={dialogRef} tabIndex={-1} className="sw-window" role="dialog" aria-modal="true" aria-label="Стратегии и Backtest" onKeyDown={e=>{
     e.stopPropagation();
     if(e.key==='Escape'){e.preventDefault();close();}
@@ -155,7 +161,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
         <button disabled={busy||older||!dirty} onClick={()=>void save()}>{saved?'Сохранить версию':'Сохранить'}</button>{saved&&<button className="secondary" disabled={busy} onClick={()=>void archive()}>В архив</button>}</div>
         {older&&<p className="sw-note">Историческая версия доступна для просмотра и запуска. Для редактирования выберите текущую.</p>}
         <StrategyEditor draft={draft} setDraft={setDraft} disabled={older||busy}/></>:<><ResultView run={run} report={report} error={reportError} loading={loadingReport}/>{run&&active(run)&&<button disabled={busy||run.cancel_requested} className="secondary" onClick={()=>void cancel()}>Отменить запуск</button>}</>}</div>
-      <aside className="sw-config"><ScenarioEditor scenario={scenario} switchMarket={switchMarket} setScenario={setScenario}/><button className="sw-launch" disabled={busy||!saved||dirty||strategyKind==='python'} onClick={()=>void launch()}>Запустить Backtest</button>
+      <aside className="sw-config"><ScenarioEditor scenario={scenario} switchMarket={switchMarket} setScenario={next=>{setScenario(next);setError('');}}/><button className="sw-launch" disabled={busy||!saved||dirty||strategyKind==='python'||!period.ok} onClick={()=>void launch()}>Запустить Backtest</button>
         {strategyKind==='python'?<p className="sw-note">Выполнение Python будет доступно после изоляции.</p>:dirty?<p className="sw-note">Сохраните стратегию перед запуском.</p>:saved&&<p className="sw-note">Будет выполнена версия v{version}.</p>}</aside>
     </div>
   </section></div>;

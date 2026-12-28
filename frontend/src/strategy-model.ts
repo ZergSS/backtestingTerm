@@ -46,11 +46,47 @@ export function preset(exchange:string,market:string,symbol?:string):Scenario {
   const end=new Date();end.setUTCHours(0,0,0,0);
   return {exchange,market,symbol:symbol|| (moex?(market==='shares'?'SBER':''):(market==='inverse'?'BTCUSD':'BTCUSDT')),start:new Date(+end-86400000).toISOString().slice(0,16),end:end.toISOString().slice(0,16),warmupDays:1,config};
 }
+const DAY_MS=86400000;
+export const MAX_BACKTEST_DAYS=90;
+
+/** Interpret calendar dates/minutes as UTC, independently of the user's local zone. */
+export function parseUtcMinute(raw:string):Date|null {
+  const match=/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2})Z?)?$/.exec(raw.trim());
+  if(!match||Number(match[1].slice(0,4))<1000)return null;
+  const minute=match[1]+'T'+(match[2]??'00:00');
+  const date=new Date(minute+'Z');
+  return Number.isFinite(+date)&&date.toISOString().slice(0,16)===minute?date:null;
+}
+export function normalizeUtcMinute(raw:string):string|null {
+  return parseUtcMinute(raw)?.toISOString().slice(0,16)??null;
+}
+type PeriodInput=Pick<Scenario,'start'|'end'|'warmupDays'>;
+type PeriodValidation={ok:true;from:Date;to:Date;warm:Date;tradingDays:number;totalDays:number}|{ok:false;message:string};
+const displayUtc=(date:Date)=>date.toISOString().slice(0,16).replace('T',' ')+' UTC';
+export function validatePeriod({start,end,warmupDays}:PeriodInput,now=Date.now()):PeriodValidation {
+  const from=parseUtcMinute(start),to=parseUtcMinute(end);
+  if(!from)return {ok:false,message:'Начало: введите корректную дату (ГГГГ-ММ-ДД или ГГГГ-ММ-ДД ЧЧ:ММ UTC).'};
+  if(!to)return {ok:false,message:'Конец: введите корректную дату (ГГГГ-ММ-ДД или ГГГГ-ММ-ДД ЧЧ:ММ UTC).'};
+  if(+to<=+from)return {ok:false,message:'Конец должен быть позже начала. Для теста за один день нажмите «1 день» (конец = начало + 24 часа).'};
+  if(+to>now)return {ok:false,message:'Конец '+displayUtc(to)+' находится в будущем. Выберите не позднее '+displayUtc(new Date(now))+'.'};
+  if(!Number.isInteger(warmupDays)||warmupDays<0||warmupDays>=MAX_BACKTEST_DAYS)return {ok:false,message:'Прогрев: укажите целое число от 0 до 89 дней.'};
+  const warm=new Date(+from-warmupDays*DAY_MS),tradingDays=(+to-+from)/DAY_MS,totalDays=(+to-+warm)/DAY_MS;
+  if(totalDays>MAX_BACKTEST_DAYS)return {ok:false,message:'Период с прогревом: '+totalDays.toLocaleString('ru-RU',{maximumFractionDigits:4})+' дн. Допустимо не более 90 дней (прогрев: '+warmupDays+' дн.). Сократите интервал или прогрев.'};
+  return {ok:true,from,to,warm,tradingDays,totalDays};
+}
+/** A deliberate range shortcut; never move the other field silently. */
+export function endAfterDays(start:string,days:number,now=Date.now()):string|null {
+  const from=parseUtcMinute(start);
+  if(!from||!Number.isInteger(days)||days<=0)return null;
+  const to=new Date(+from+days*DAY_MS);
+  return +to<=now?to.toISOString().slice(0,16):null;
+}
 export function makeRun(id:string,revision:number,scenario:Scenario,definition:Definition) {
-  const {exchange,market,symbol,start,end,warmupDays,config}=scenario;
-  const from=new Date(start+'Z'),to=new Date(end+'Z'),warm=new Date(+from-warmupDays*86400000);
+  const {exchange,market,symbol,config}=scenario;
   if(!symbol.trim())throw Error('Введите тикер.');
-  if(!Number.isInteger(warmupDays)||warmupDays<0||!Number.isFinite(+warm)||!Number.isFinite(+to)||+to<=+from||+to>Date.now()||+to-+warm>90*86400000)throw Error('Проверьте даты UTC: начало < конец, конец в прошлом, период вместе с прогревом ≤ 90 дней.');
+  const period=validatePeriod(scenario);
+  if(!period.ok)throw Error(period.message);
+  const {from,to,warm}=period;
   const numeric=Object.entries(config);
   for(const [key,value] of numeric)if(!value.trim()||!Number.isFinite(Number(value)))throw Error('Заполните числовой параметр: '+key);
   if(market==='spot'&&(definition.short_entry||definition.risk.leverage!==1))throw Error('Спот: только Long и плечо 1.');

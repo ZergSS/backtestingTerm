@@ -1,10 +1,10 @@
 import {useEffect,useRef,useState} from 'react';
 
-type Props={value:string;onChange:(value:string)=>void;max?:string;required?:boolean;autoFocus?:boolean};
+type Props={value:string;onChange:(value:string)=>void;max?:string;required?:boolean;autoFocus?:boolean;retainInvalidText?:boolean;ariaLabel?:string;normalizeText?:(raw:string)=>string|null};
 const pad=(n:number)=>String(n).padStart(2,'0');
 const dateKey=(year:number,month:number,day:number)=>year+'-'+pad(month+1)+'-'+pad(day);
 
-export function DateTimeField({value,onChange,max,required,autoFocus}:Props){
+export function DateTimeField({value,onChange,max,required,autoFocus,retainInvalidText,ariaLabel,normalizeText}:Props){
   const [open,setOpen]=useState(false);
   const [draft,setDraft]=useState(value.replace("T"," "));
   useEffect(()=>setDraft(value.replace("T"," ")),[value]);
@@ -21,7 +21,9 @@ export function DateTimeField({value,onChange,max,required,autoFocus}:Props){
   const trigger=useRef<HTMLButtonElement>(null);
   function show(){
     const match=/^(\d{4})-(\d{2})/.exec(value);
-    const d=match?new Date(Number(match[1]),Number(match[2])-1,1):new Date();
+    const monthValue=match?Number(match[2]):0;
+    let d=match&&monthValue>=1&&monthValue<=12?new Date(Number(match[1]),monthValue-1,1):new Date();
+    if(max&&dateKey(d.getFullYear(),d.getMonth(),1)>max.slice(0,10))d=new Date(Number(max.slice(0,4)),Number(max.slice(5,7))-1,1);
     setMonth(new Date(d.getFullYear(),d.getMonth(),1));setOpen(true);
   }
   useEffect(()=>{
@@ -45,15 +47,23 @@ export function DateTimeField({value,onChange,max,required,autoFocus}:Props){
   const selected=value.slice(0,10);
   function choose(day:number){
     const date=dateKey(year,m,day);
-    let next=date+'T'+(value.slice(11,16)||'00:00');
+    const time=value.slice(11,16);
+    let next=date+'T'+(/^([01]\d|2[0-3]):[0-5]\d$/.test(time)?time:'00:00');
     if(max&&next>max)next=max;
     onChange(next);setDraft(next.replace("T"," "));setOpen(false);trigger.current?.focus();
   }
   return <span className="date-time-field" ref={root}>
     <input type="text" value={draft} required={required} autoFocus={autoFocus}
-      placeholder="ГГГГ-ММ-ДД ЧЧ:ММ" aria-label="Дата и время" title="ГГГГ-ММ-ДД ЧЧ:ММ"
-      onChange={e=>{const input=e.currentTarget;setDraft(input.value);const next=validDateTime(input.value);input.setCustomValidity(next||(!required&&!input.value)?'':'Введите корректную дату и время (ГГГГ-ММ-ДД ЧЧ:ММ)');if(next)onChange(next);}}
-      onBlur={e=>{e.currentTarget.setCustomValidity('');setDraft(value.replace("T"," "));}}
+      placeholder="ГГГГ-ММ-ДД ЧЧ:ММ" aria-label={ariaLabel??"Дата и время"} title={retainInvalidText?"ГГГГ-ММ-ДД или ГГГГ-ММ-ДД ЧЧ:ММ":"ГГГГ-ММ-ДД ЧЧ:ММ"}
+      onChange={e=>{const input=e.currentTarget;setDraft(input.value);const next=validDateTime(retainInvalidText?(normalizeText?.(input.value)??input.value):input.value);input.setCustomValidity(next||(!required&&!input.value)?'':'Введите корректную дату и время (ГГГГ-ММ-ДД ЧЧ:ММ)');if(retainInvalidText)onChange(input.value);else if(next)onChange(next);}}
+      onBlur={e=>{
+        e.currentTarget.setCustomValidity('');
+        if(retainInvalidText){
+          const raw=e.currentTarget.value.trim();
+          const next=normalizeText?.(raw)??raw;
+          onChange(next);setDraft(next.replace('T',' '));
+        }else setDraft(value.replace("T"," "));
+      }}
       onDoubleClick={e=>{e.preventDefault();show();}}/>
     <button ref={trigger} type="button" className="secondary date-picker-trigger" aria-label="Открыть календарь" aria-expanded={open} onClick={()=>open?setOpen(false):show()}>▦</button>
     {open&&<span className="date-picker" role="dialog" aria-label="Выбор даты">

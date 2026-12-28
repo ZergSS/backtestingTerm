@@ -42,3 +42,11 @@
 .sw-config .date-time-field{grid-template-columns:minmax(0,1fr) auto}.sw-config label:has(.date-time-field){grid-column:1/-1}
 @media(max-width:1100px){.sw-layout{grid-template-columns:170px minmax(0,1fr) 250px}.sw-setup .sw-fields{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:800px){.sw-overlay{padding:4px}.sw-layout{display:flex;flex-direction:column;overflow:auto}.sw-side,.sw-center,.sw-config{overflow:visible;border:0;flex:none}.sw-side .sw-list{max-height:200px;overflow:auto}.sw-condition{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.sw-setup .sw-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* Explicit minmax tracks prevent the editor's intrinsic width from pushing the settings pane outside the viewport. */
+.sw-overlay{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+.sw-window{min-width:0;max-width:100%}
+.sw-range{margin-top:8px;color:#aab8ca;font-size:11px}
+.sw-range .sw-create{margin:5px 0}
+.sw-period-ok,.sw-period-error{padding:7px;border:1px solid #37465b;border-radius:4px;font-size:12px;line-height:1.4;margin:8px 0}
+.sw-period-ok{color:#90d5d0;background:#1c3143}
+.sw-period-error{background:#30212c}
