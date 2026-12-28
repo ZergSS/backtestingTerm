@@ -6,6 +6,7 @@ import httpx
 from app.providers.bybit import BybitProvider, MARKETS as BYBIT_MARKETS
 from app.providers.moex import MoexProvider
 from app.providers.base import ProviderError
+from app.technical import ATR, RSI
 
 
 def number(value):
@@ -93,23 +94,12 @@ def technical_metrics(candles):
                   as_of=rows[-1].close_time if rows else None)
     if not rows or any(c <= 0 for c in closes):
         return result
-    changes = [b-a for a,b in zip(closes, closes[1:])]
-    tr = [max(r.high-r.low, abs(r.high-prev), abs(r.low-prev))
-          for r,prev in zip(rows[1:], closes)]
-    def wilder(values):
-        if len(values) < 14:
-            return None
-        value = sum(values[:14])/14
-        for item in values[14:]:
-            value = (value*13+item)/14
-        return value
-    atr = wilder(tr)
-    gain = wilder([max(0,d) for d in changes])
-    loss = wilder([max(0,-d) for d in changes])
-    result["atr"] = atr
+    atr_state, rsi_state = ATR(14), RSI(14)
+    for row in rows:
+        result["atr"] = atr_state.update(row.high, row.low, row.close)
+        result["rsi"] = rsi_state.update(row.close)
+    atr = result["atr"]
     result["atr_pct"] = atr/closes[-1]*100 if atr is not None else None
-    if gain is not None and loss is not None:
-        result["rsi"] = 50 if gain == loss == 0 else 100 if loss == 0 else 100-100/(1+gain/loss)
     if len(rows) >= 21:
         avg = sum(r.volume for r in rows[-21:-1])/20
         result["rvol"] = rows[-1].volume/avg if avg > 0 else None
@@ -122,3 +112,4 @@ def technical_metrics(candles):
         a,b = (mid(9)+mid(26))/2,mid(52)
         result["ichimoku"] = "above" if closes[-1]>max(a,b) else "below" if closes[-1]<min(a,b) else "inside"
     return result
+

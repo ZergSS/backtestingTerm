@@ -2,9 +2,9 @@
 
 Терминал для тестирования торговых стратегий и воспроизведения исторических рыночных данных с интерфейсом, ориентированным на опыт работы с TradingView.
 
-> Статус: ручной Replay Player v0.5.4 — контрольная версия; v0.6.0 Backtesting Core (headless) — программная приёмка пройдена. Strategy SDK и интерфейс автоматического Backtest — следующие этапы.
+> Статус: ручной Replay Player v0.5.4 — контрольная версия; v0.6.0 Backtesting Core (headless) — программная приёмка пройдена. v0.7.0 — разработка единой библиотеки индикаторов; Strategy SDK и интерфейс автоматического Backtest — следующие этапы.
 
-Контрольная версия и ограничения: [v0.5.4](docs/release-v0.5.4.md), [v0.6.0](docs/release-v0.6.0.md), [архитектура Core](docs/architecture/backtesting-core-v0.6.0.md).
+Контрольная версия и ограничения: [v0.5.4](docs/release-v0.5.4.md), [v0.6.0](docs/release-v0.6.0.md), [архитектура Core](docs/architecture/backtesting-core-v0.6.0.md), [план индикаторов v0.7.0](docs/architecture/technical-indicators-v0.7.0.md).
 
 ## 1. Цель проекта
 
