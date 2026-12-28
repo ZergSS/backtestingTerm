@@ -90,19 +90,25 @@ export function Indicators({host,chart,prices,rows,version,scope,exchange,market
     return()=>{if(chart.current)scale.applyOptions({rightOffset:previous});};
   },[chart,enabled,visible,periods.displacement]);
   useEffect(()=>{
-    let frame=0,previous='';
+    let frame=0,previous='',previousData:typeof data.current=null,previousStyles:typeof styles|null=null;
     function render(){
       const node=canvas.current,ctx=node?.getContext('2d'),api=chart.current,series=prices.current;
       if(node&&ctx&&api&&series){
         const scale=api.timeScale(),w=scale.width(),h=api.panes()[0]?.getHeight()??0,dpr=window.devicePixelRatio||1;
         const s=display.current,d=data.current;
+        const range=scale.getVisibleLogicalRange();
+        const reference=d?.result.tenkan.at(-1)?.value??d?.result.chikou.at(-1)?.value??1;
+        const first=d?scale.timeToIndex(d.times[d.visibleIndex] as UTCTimestamp):null;
+        const geometry=JSON.stringify([w,h,dpr,range,first,series.priceToCoordinate(reference),series.priceToCoordinate(reference*1.01||2),s.enabled,s.visible,s.cloud,s.opacity,s.scope]);
+        if(geometry===previous&&d===previousData&&s.styles===previousStyles){
+          frame=requestAnimationFrame(render);return;
+        }
+        previous=geometry;previousData=d;previousStyles=s.styles;
         type XY={x:number;y:number};
         const points:Record<Key,XY[]>={tenkan:[],kijun:[],span_a:[],span_b:[],chikou:[]};
         const bands:{a:XY;b:XY}[]=[];
         if(s.enabled&&s.visible&&d&&d.scope===s.scope){
-          const first=scale.timeToIndex(d.times[d.visibleIndex] as UTCTimestamp);
           if(first!=null){
-            const range=scale.getVisibleLogicalRange();
             const project=(p:Point):XY|null=>{
               const index=projectedIndex(p.index,d.visibleIndex,first);
               if(index===null)return null;
@@ -121,9 +127,8 @@ export function Indicators({host,chart,prices,rows,version,scope,exchange,market
             }
           }
         }
-        const signature=JSON.stringify([w,h,dpr,s.styles,s.cloud,s.opacity,points,bands]);
-        if(signature!==previous){
-          previous=signature;node.width=Math.max(1,Math.round(w*dpr));node.height=Math.max(1,Math.round(h*dpr));
+        {
+          node.width=Math.max(1,Math.round(w*dpr));node.height=Math.max(1,Math.round(h*dpr));
           node.style.width=w+'px';node.style.height=h+'px';ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
           if(s.cloud){
             ctx.globalAlpha=s.opacity/100;

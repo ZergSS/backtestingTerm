@@ -1,4 +1,6 @@
 import asyncio
+import logging
+from time import monotonic
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from dataclasses import replace
@@ -60,6 +62,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         try:
+            await app.state.replays.close_all()
             await app.state.strategy_service.stop()
         finally:
             await app.state.db.dispose()
@@ -332,7 +335,7 @@ async def replay_state(request: Request, session_id: str,
         state = engine.snapshot()
         if (state.clock.state == "playing" and
                 engine.buffered_until - state.clock.current <= timedelta(hours=4)):
-            await extend_replay(request, engine)
+            schedule_replay_extension(request.app,engine)
             state = engine.snapshot()
         return replay_delta(state, revision, last_open)
 
@@ -353,19 +356,34 @@ def replay_delta(state, revision, last_open):
 async def replay_command(request: Request, session_id: str, body: ReplayCommand):
     try:
         engine = replay_engine(request, session_id)
+        # Explicit stepping may need new data; await the shared prefetch
+        # OUTSIDE the lock so polling and cancellation remain responsive.
+        if body.action in ("step", "step_bar"):
+            async with engine.stream_lock:
+                state=engine.snapshot()
+                task=schedule_replay_extension(request.app,engine,force=True) if (
+                    engine.buffered_until-state.clock.current<=timedelta(hours=4)) else None
+            if task is not None:
+                await asyncio.shield(task)
         async with engine.stream_lock:
-            if body.action in ("step", "step_bar", "play"):
-                state = engine.snapshot()
-                if engine.buffered_until - state.clock.current <= timedelta(hours=4):
-                    await extend_replay(request, engine)
             if body.action == "timeframe" and body.timeframe is not None:
-                # Freeze virtual time during the first historical context load.
                 playing = engine.clock.snapshot().state == "playing"
                 engine.pause()
-                await prepare_replay_chart(request,engine,body.timeframe)
-                result = apply_command(engine,body)
-                return engine.play() if playing else result
-            return apply_command(engine, body)
+                try:
+                    await prepare_replay_chart(request,engine,body.timeframe)
+                    result = apply_command(engine,body)
+                finally:
+                    if playing:
+                        resumed=engine.play()
+                return resumed if playing else result
+            if body.action in ("step","step_bar") and engine.buffer_error and (
+                    engine.clock.snapshot().current>=engine.buffered_until and engine.buffered_until<engine.clock.end):
+                raise HTTPException(502,engine.buffer_error)
+            result=apply_command(engine, body)
+            if body.action=="play" and engine.buffered_until-result.clock.current<=timedelta(hours=4):
+                schedule_replay_extension(request.app,engine,force=True)
+                result=engine.snapshot()
+            return result
     except ProviderError as exc:
         raise HTTPException(502,str(exc)) from exc
     except (ValueError, RuntimeError) as exc:
@@ -378,32 +396,63 @@ async def delete_replay(request: Request, session_id: str):
     return {"deleted": True}
 
 
-async def extend_replay(request: Request, engine: ReplayEngine):
-    """Fetch one verified day, including empty trading intervals."""
-    begin = engine.buffered_until
-    end = min(engine.clock.end, begin + timedelta(days=1))
-    if begin >= end:
+def schedule_replay_extension(app: FastAPI,engine: ReplayEngine, *, force=False):
+    """Single background fetch per session. Called with stream_lock held."""
+    if engine.buffered_until>=engine.clock.end:
+        return None
+    if engine.buffer_task is not None and not engine.buffer_task.done():
+        return engine.buffer_task
+    if not force and monotonic()<engine.buffer_retry_at:
+        return None
+    engine.buffer_error=None
+    engine.buffer_task=asyncio.create_task(extend_replay(app,engine))
+    return engine.buffer_task
+
+
+async def extend_replay(app: FastAPI, engine: ReplayEngine):
+    """Fetch one verified day without holding the replay session lock."""
+    begin=engine.buffered_until
+    end=min(engine.clock.end,begin+timedelta(days=1))
+    if begin>=end:
         return
-    spec = engine.stream_spec
-    client = (moex_client(request) if spec.exchange == Exchange.MOEX else
-              bybit_client(request.app))
+    spec=engine.stream_spec
+    account=engine.trading
+    need_risk=account is not None and account.config.historical_risk
+    marks,funding={},{}
     try:
-        async with client:
-            provider = MoexProvider(client) if spec.exchange == Exchange.MOEX else BybitProvider(client)
-            rows = await until_disconnect(request, request.app.state.history.load(
-                provider, spec.exchange, spec.market, spec.symbol, Timeframe.S30 if engine.base_seconds == 30 else Timeframe.M1, begin, end,
-            ))
-            if engine.trading is not None and engine.trading.config.historical_risk:
-                marks, funding = await until_disconnect(request, historical_risk(provider, spec.symbol.upper(), begin, end))
-                validate_marks(marks, begin, end)
+        async with (moex_client_for_app(app) if spec.exchange==Exchange.MOEX else bybit_client(app)) as client:
+            provider=MoexProvider(client) if spec.exchange==Exchange.MOEX else BybitProvider(client)
+            rows=await app.state.history.load(provider,spec.exchange,spec.market,spec.symbol,
+                Timeframe.S30 if engine.base_seconds==30 else Timeframe.M1,begin,end)
+            if need_risk:
+                marks,funding=await historical_risk(provider,spec.symbol.upper(),begin,end)
+                validate_marks(marks,begin,end)
                 if any(t not in marks for t in funding):
                     raise ProviderError("Missing Mark Price at funding timestamp")
-                engine.trading.risk_marks.update(marks)
-                engine.trading.risk_funding.update(funding)
-        engine.append_history(rows, end)
-    except ProviderError as exc:
-        engine.pause()
-        raise HTTPException(502, str(exc)) from exc
+        async with engine.stream_lock:
+            if engine.buffered_until!=begin:
+                return
+            current=engine.trading
+            # The account could have been reset or initialized during I/O.
+            # Do not publish a page without risk data required by the new account.
+            if current is not None and current.config.historical_risk and (
+                    current is not account or not need_risk):
+                return
+            engine.append_history(rows,end)
+            if current is not None and current is account and need_risk:
+                current.risk_marks.update(marks)
+                current.risk_funding.update(funding)
+            engine.buffer_error=None
+            engine.buffer_retry_at=0.0
+    except asyncio.CancelledError:
+        raise
+    except (ProviderError,HTTPException,ValueError,OSError) as exc:
+        engine.buffer_error=str(exc.detail if isinstance(exc,HTTPException) else exc)
+        engine.buffer_retry_at=monotonic()+3
+    except Exception:
+        logging.getLogger(__name__).exception("Replay background history fetch failed")
+        engine.buffer_error="Не удалось подгрузить историю; повторная попытка"
+        engine.buffer_retry_at=monotonic()+3
 
 
 from app.indicators import IchimokuRequest, ichimoku

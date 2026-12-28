@@ -23,6 +23,10 @@ class ReplaySnapshot:
     skip_gaps: bool = False
     skipped_seconds: float = 0.0
     revision: int = 0
+    waiting_for_candle: bool = False
+    buffer_loading: bool = False
+    buffer_stalled: bool = False
+    buffer_error: str | None = None
 
 
 class ReplayEngine:
@@ -63,6 +67,9 @@ class ReplayEngine:
         self._cursor = 0
         self._chart_context: dict[Timeframe, tuple[ReplayBar, ...]] = {}
         self.buffered_until = clock.end
+        self.buffer_task = None
+        self.buffer_error = None
+        self.buffer_retry_at = 0.0
         self._aggregator = TimeframeAggregator(exchange, timeframe, self.base_seconds, snapshot_limit)
 
     def initialize_buffer(self, until: datetime):
@@ -122,9 +129,16 @@ class ReplayEngine:
             row = self._minutes[self._cursor]
             self._aggregator.ingest(row, row.close_time)
             self._cursor += 1
+        # Distinguish a verified gap from waiting for the next history page.
+        # Never publish the next future candle or fabricate candles in gaps.
+        stalled = clock.current >= self.buffered_until and clock.current < clock.end
+        last_close = self._minutes[target-1].close_time if target else clock.start
+        waiting = not stalled and clock.current-max(last_close,clock.start)>=timedelta(minutes=5)
         return ReplaySnapshot(clock, self.timeframe,
                               self._aggregator.snapshot(clock.current, self.snapshot_limit), self._cursor,
-                              self.buffered_until, self.skip_gaps, self.skipped_seconds, self.revision)
+                              self.buffered_until, self.skip_gaps, self.skipped_seconds, self.revision,
+                              waiting, self.buffer_task is not None and not self.buffer_task.done(),
+                              stalled, self.buffer_error)
 
     def snapshot(self) -> ReplaySnapshot:
         state = self.clock.snapshot()

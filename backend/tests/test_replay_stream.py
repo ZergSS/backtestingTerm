@@ -125,3 +125,19 @@ def test_snapshot_bound_does_not_skip_trading_or_equity_events():
     assert len(engine.equity_history)==11
     assert [b.candle for b in state.bars]==rows[-3:]
     assert engine.equity_history[-1].time==engine.clock.end
+
+
+def test_reports_gap_separately_from_buffer_boundary():
+    clock=VirtualClock(START,START+timedelta(hours=2))
+    engine=ReplayEngine(clock,Exchange.MOEX,Timeframe.M5,[minute(0)])
+    engine.initialize_buffer(START+timedelta(hours=1))
+    state=engine.seek(START+timedelta(minutes=10))
+    assert state.waiting_for_candle and not state.buffer_stalled
+    assert len(state.bars)==1
+    state=engine.seek(START+timedelta(hours=1))
+    assert state.buffer_stalled and not state.waiting_for_candle
+    next_row=minute(60)
+    engine.append_history([next_row],START+timedelta(hours=2))
+    state=engine.seek(next_row.close_time)
+    assert not state.buffer_stalled and not state.waiting_for_candle
+    assert len(state.bars)==2

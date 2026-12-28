@@ -1,3 +1,4 @@
+import asyncio
 from time import monotonic
 from typing import Literal
 from uuid import uuid4
@@ -41,7 +42,7 @@ class SessionRegistry:
         now = monotonic()
         for key, (_, touched) in list(self.sessions.items()):
             if now - touched >= self.ttl:
-                del self.sessions[key]
+                self.delete(key)
 
     def reserve(self):
         self.prune()
@@ -61,7 +62,16 @@ class SessionRegistry:
         return engine
 
     def delete(self, key):
-        self.sessions.pop(key, None)
+        item=self.sessions.pop(key, None)
+        if item and item[0].buffer_task is not None:
+            item[0].buffer_task.cancel()
+
+    async def close_all(self):
+        tasks=[engine.buffer_task for engine,_ in self.sessions.values() if engine.buffer_task is not None]
+        for key in list(self.sessions):
+            self.delete(key)
+        if tasks:
+            await asyncio.gather(*tasks,return_exceptions=True)
 
 
 def apply_command(engine: ReplayEngine, command: ReplayCommand):
