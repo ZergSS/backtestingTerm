@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import stat
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from app.backtest.data import FrozenModel
 
@@ -49,20 +49,33 @@ class PythonEnvironment(FrozenModel):
     name: str=Field(pattern=NAME_PATTERN)
     image_id: str=Field(pattern=IMAGE_PATTERN)
     base_image_id: str=Field(pattern=IMAGE_PATTERN)
-    requirements: list[str]=Field(min_length=1,max_length=32)
-    imports: list[str]=Field(min_length=1,max_length=32)
-    packages: dict[str,str]=Field(min_length=1,max_length=256)
+    requirements: list[str]=Field(max_length=32)
+    imports: list[str]=Field(max_length=32)
+    packages: dict[str,str]=Field(max_length=256)
     created_at: str=Field(max_length=40)
+    project_sha: str | None=Field(default=None,pattern=r"^[a-f0-9]{64}$")
+    python_version: str | None=Field(default=None,pattern=r"^3\.(11|12|13|14)$")
+    project_module: str | None=Field(default=None,max_length=128)
+    project_class: str | None=Field(default=None,max_length=80)
+
+    @model_validator(mode="after")
+    def check_kind(self):
+        if self.project_sha:
+            if not self.python_version or not self.project_module or not self.project_class or self.requirements or self.imports or self.packages:
+                raise ValueError("Invalid project image profile")
+        elif not self.requirements or not self.imports or not self.packages or self.python_version or self.project_module or self.project_class:
+            raise ValueError("Invalid library environment profile")
+        return self
 
     @field_validator("requirements")
     @classmethod
     def pins(cls,values):
-        return normalize_requirements(values)
+        return normalize_requirements(values) if values else []
 
     @field_validator("imports")
     @classmethod
     def modules(cls,values):
-        return normalize_imports(values)
+        return normalize_imports(values) if values else []
 
     @field_validator("packages")
     @classmethod

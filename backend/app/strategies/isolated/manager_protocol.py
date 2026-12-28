@@ -4,7 +4,7 @@ from pydantic import Field,model_validator
 from app.backtest.data import FrozenModel
 from app.strategies.isolated.environment_registry import NAME_PATTERN,normalize_requirements,normalize_imports
 
-MAX_MANAGER_REQUEST=32*1024
+MAX_MANAGER_REQUEST=3*1024*1024  # bounded project snapshot transport
 MAX_MANAGER_REPLY=32*1024
 
 

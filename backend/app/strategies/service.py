@@ -145,8 +145,10 @@ class StrategyService:
                 if not self.python_available():
                     raise SandboxError("Python isolated runner broker unavailable")
                 definition=PythonDraft.model_validate(row["draft"])
-                if definition.environment_image and definition.environment_image not in {p.image_id for p in self.environments()}:
-                    raise SandboxError("Python environment not approved or unavailable")
+                if definition.environment_image:
+                    profile=next((p for p in self.environments() if p.image_id==definition.environment_image),None)
+                    if profile is None or profile.project_sha!=definition.project_snapshot or profile.project_module!=definition.project_module or profile.project_class!=definition.project_class:
+                        raise SandboxError("Python environment not approved or project snapshot mismatch")
                 if definition.signal_timeframe.value=="30s":
                     raise ValueError("30s signals require 30s base history")
             else:

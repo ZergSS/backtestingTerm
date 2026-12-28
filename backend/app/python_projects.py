@@ -21,6 +21,11 @@ try:
 except ImportError:  # standalone workspace container
     import python_project_files as files
 
+try:
+    from .project_snapshot import CheckProject, ProjectSnapshot, allowed_path, validate_snapshot, MAX_FILES
+except ImportError:
+    from project_snapshot import CheckProject, ProjectSnapshot, allowed_path, validate_snapshot, MAX_FILES
+
 NAME = r"^[a-z0-9][a-z0-9-]{0,47}$"
 PYTHONS = ("3.11", "3.12", "3.13", "3.14")
 MAX_FILE = 256 * 1024
@@ -292,7 +297,8 @@ class Projects:
             atomic_write(path / ".python-version", req.python + "\n")
             atomic_write(path / ".gitignore", ".venv/\n__pycache__/\n.pytest_cache/\n")
             atomic_write(path / ".vscode/settings.json", json.dumps({
-                "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python"
+                "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+                "python.analysis.extraPaths": ["/opt/zergs-sdk", "${workspaceFolder}/src"]
             }, indent=2))
             atomic_write(path / "src/strategy.py", '"""Strategy entry point; connect an engine after development."""\n')
             atomic_write(path / "README.md", f"# {req.name}\n\nPython {req.python}. Use uv sync --locked.\n")
@@ -502,3 +508,45 @@ def project_dependency_tree(name: str):
     finally:
         with workspace.lock:
             workspace.inspecting = None
+
+
+@app.post("/projects/{name}/snapshot")
+def snapshot_project(name: str, body: CheckProject):
+    workspace = manager()
+    with workspace.lock:
+        workspace.ensure_idle()
+        try:
+            meta = workspace.load(name)
+            path = workspace.folder(name)
+            if workspace.detail(name)["status"] != "ready":
+                raise ValueError("Synchronize the project before checking")
+            managed_config(path, name, meta["python"])
+            result = {}
+            # Only managed text paths; no environment, .git, secrets or symlinks.
+            listing = files.tree(path)
+            if listing["truncated"]:
+                raise ValueError("Project file tree exceeds snapshot limits")
+            for entry in listing["entries"]:
+                filename = entry["path"]
+                if entry["kind"] != "file" or not allowed_path(filename) or filename == "uv.lock":
+                    continue
+                result[filename] = files.read_file(path, filename)["content"]
+                if len(result) >= MAX_FILES:
+                    raise ValueError("Too many snapshot files")
+            lock = path / "uv.lock"
+            if lock.is_symlink() or not lock.is_file() or lock.stat().st_size > 1024*1024:
+                raise ValueError("Invalid or oversized uv.lock")
+            result["uv.lock"] = lock.read_bytes().decode("utf-8")
+            snap = ProjectSnapshot(name=name, python=meta["python"], module=body.module,
+                                   class_name=body.class_name, files=result)
+            validate_snapshot(snap)
+            # Refuse files modified during the snapshot capture.
+            for filename, text in result.items():
+                current = lock.read_bytes().decode("utf-8") if filename=="uv.lock" else files.read_file(path, filename)["content"]
+                if current != text:
+                    raise ValueError("Project changed during snapshot; retry")
+            if workspace.detail(name)["status"] != "ready":
+                raise ValueError("Project environment changed during snapshot")
+            return snap.model_dump()
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise HTTPException(422, "Snapshot validation: " + str(exc)[:400]) from exc

@@ -9,6 +9,7 @@ from app.models.market import Timeframe
 from app.history_period import validate_online_period
 from app.strategies.visual import VisualStrategyDefinition
 from app.trading import AccountConfig
+from app.project_snapshot import SHA,MODULE,CLASS,strategy_wrapper
 
 
 class VisualDraft(FrozenModel):
@@ -47,6 +48,9 @@ class PythonDraft(FrozenModel):
     signal_timeframe: Timeframe = Timeframe.M5
     require_full_coverage: bool = False
     environment_image: str | None = Field(default=None,pattern=r"^sha256:[a-f0-9]{64}$")
+    project_snapshot: str | None = Field(default=None,pattern=SHA)
+    project_module: str | None = Field(default=None,pattern=MODULE,max_length=128)
+    project_class: str | None = Field(default=None,pattern=CLASS)
 
     @property
     def title(self):
@@ -55,6 +59,11 @@ class PythonDraft(FrozenModel):
     @model_validator(mode="after")
     def check_syntax(self):
         # Syntax only, never compile/execute/import user source here.
+        if self.project_snapshot:
+            if not self.environment_image or not self.project_module or not self.project_class or self.source!=strategy_wrapper(self.project_module,self.project_class):
+                raise ValueError("Published project entry point is immutable")
+        elif self.project_module or self.project_class:
+            raise ValueError("Project entry point requires a snapshot")
         diagnostic=python_syntax_diagnostic(self.source)
         if diagnostic:
             raise ValueError(f"Python syntax at line {diagnostic['line']}: {diagnostic['message']}")

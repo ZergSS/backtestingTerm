@@ -67,7 +67,8 @@ async def python_environments(request:Request):
 async def environment_build_status(request:Request):
     try:
         result=await asyncio.to_thread(manager_request,service(request).manager_socket,{"op":"status"})
-        return {"available":True,**result}
+        job=result.get("job")
+        return {"available":True,"job":job if not job or job.get("kind")!="project" else None}
     except ManagerError:
         return {"available":False,"job":None}
 

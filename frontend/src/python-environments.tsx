@@ -66,7 +66,7 @@ export function PythonEnvironments({profiles}:{profiles:PythonEnvironment[]}){
     <h3>Установленные окружения</h3>
     <div className="sw-env-profiles"><section className="sw-env-job"><strong>Базовый SDK</strong><p className="sw-note">Встроенные индикаторы и торговый SDK без дополнительных пакетов.</p></section>
       {profiles.map(p=><section className="sw-env-job" key={p.image_id}><strong>{p.name} · {p.image_id.slice(7,19)}</strong>
-        <p>{p.requirements.join(' · ')}</p><small className="sw-note">{p.created_at.slice(0,16).replace('T',' ')} UTC</small>
+        <p>{p.project_sha?'Подключённый Python-проект · '+p.python_version+' · '+p.project_sha.slice(0,12):p.requirements.join(' · ')}</p><small className="sw-note">{p.created_at.slice(0,16).replace('T',' ')} UTC</small>
         <details><summary>Все установленные зависимости</summary><div className="sw-note sw-env-dependencies">{Object.entries(p.packages).sort().map(([pkg,ver])=><span key={pkg}>{pkg}=={ver}</span>)}</div></details>
       </section>)}</div>
   </section>;

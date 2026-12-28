@@ -6,7 +6,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
     && mkdir -p /workspace/projects /workspace/toolchains /workspace/cache \
     && chown -R developer:developer /workspace
 WORKDIR /opt/project-manager
-COPY app/python_projects.py app/python_project_files.py ./
+COPY app/python_projects.py app/python_project_files.py app/project_snapshot.py ./
+# IDE-only SDK sources, matching the trusted runner copy; no API/provider code.
+COPY app/__init__.py app/trading.py app/statistics.py app/execution.py app/inverse.py app/spot.py app/moex_futures.py /opt/zergs-sdk/app/
+COPY app/models/__init__.py app/models/market.py /opt/zergs-sdk/app/models/
+COPY app/replay/__init__.py app/replay/clock.py app/replay/aggregator.py /opt/zergs-sdk/app/replay/
+COPY app/backtest/__init__.py app/backtest/data.py app/backtest/runner.py /opt/zergs-sdk/app/backtest/
+COPY app/technical/*.py /opt/zergs-sdk/app/technical/
+COPY app/strategies/__init__.py app/strategies/sdk.py /opt/zergs-sdk/app/strategies/
 ENV HOME=/home/developer UV_PYTHON_INSTALL_DIR=/workspace/toolchains UV_CACHE_DIR=/workspace/cache UV_LINK_MODE=copy PYTHONDONTWRITEBYTECODE=1
 USER developer
 WORKDIR /workspace/projects
