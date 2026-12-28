@@ -1,4 +1,6 @@
 """Calendar-aligned replay candles built only from available minute bars."""
+from collections import deque
+from itertools import islice
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -52,11 +54,13 @@ class TimeframeAggregator:
     """
 
     def __init__(self, exchange: Exchange, timeframe: Timeframe,
-                 base_seconds: int = 60):
+                 base_seconds: int = 60, max_bars: int | None = None):
         self.base_seconds = base_seconds
         self.exchange = exchange
         self.timeframe = timeframe
-        self._bars: list[ReplayBar] = []
+        if max_bars is not None and max_bars < 1:
+            raise ValueError("Expected positive bar limit")
+        self._bars: deque[ReplayBar] = deque(maxlen=max_bars)
         self._last_close: datetime | None = None
 
     def ingest(self, minute: Candle, as_of: datetime) -> ReplayBar:
@@ -95,6 +99,6 @@ class TimeframeAggregator:
         as_of = utc(as_of)
         if self._last_close is not None and as_of < self._last_close:
             raise ValueError("Cannot inspect past state; rebuild aggregator")
+        bars = self._bars if limit is None else islice(self._bars, max(0, len(self._bars)-limit), None)
         return tuple(ReplayBar(bar.candle, bar.available_at,
-                               bar.candle.close_time <= as_of)
-                     for bar in (self._bars if limit is None else self._bars[-limit:]))
+                               bar.candle.close_time <= as_of) for bar in bars)

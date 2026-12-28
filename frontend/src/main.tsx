@@ -11,6 +11,7 @@ import { Trading } from './trading';
 import { RiskPreview } from './risk-preview';
 import { Screener } from './screener';
 import { DateTimeField } from './date-time-field';
+import { replayEnd } from './replay-period';
 const StrategyWorkbench = lazy(()=>import('./strategy-workbench').then(m=>({default:m.StrategyWorkbench})));
 
 type ReplayState = {clock:{start:string;end:string;current:string;speed:number;state:string};timeframe:string;bars:{candle:Candle;closed:boolean;available_at:string}[];processed_minutes:number;buffered_until:string;skip_gaps:boolean;skipped_seconds:number;revision:number};
@@ -451,15 +452,7 @@ function App() {
   async function startReplay(){
     cancelPick();setFollowReplay(true);
     const from=parseDate(replayDate,zone,exchange);
-    const cap=new Date(+from);
-    if(Number.isFinite(+cap)){
-      const day=cap.getUTCDate();
-      cap.setUTCDate(1);
-      cap.setUTCMonth(cap.getUTCMonth()+3);
-      const last=new Date(Date.UTC(cap.getUTCFullYear(),cap.getUTCMonth()+1,0)).getUTCDate();
-      cap.setUTCDate(Math.min(day,last));
-    }
-    const to=new Date(Math.min(+cap,timeframe==='30s'?Math.floor(Date.now()/86400000)*86400000:Math.floor(Date.now()/60000)*60000));
+    const to=replayEnd(from,timeframe);
     if(!symbol.trim()||!Number.isFinite(+from)||!Number.isFinite(+to)||from>=to||+to>Date.now()){
       setReplayError('Выберите инструмент и дату в прошлом.');return;
     }
@@ -516,6 +509,7 @@ function App() {
     else if(!replayPending.current){setTimeframe(frame);void load(frame);}
   }
 
+  const replayLimit=replayDialog?replayEnd(parseDate(replayDate,zone,exchange),timeframe):new Date(NaN);
   return <main>
     <header><div><h1>backtestingTerm</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className={strategyOpen?"active":"secondary"} aria-expanded={strategyOpen} onClick={()=>setStrategyOpen(true)}>Стратегии</button><button className={screenerOpen?"active":"secondary"} aria-expanded={screenerOpen} onClick={()=>setScreenerOpen(x=>!x)}>Скринер</button><button className={riskOpen?"active":"secondary"} aria-expanded={riskOpen} onClick={()=>setRiskOpen(x=>!x)}>Калькулятор риска</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
     <div ref={workspaceRef} className={"workspace" + (sidebarOpen ? "" : " collapsed")+(resizing?" resizing":"")} style={{'--sidebar-width':sidebarWidth+'px'} as CSSProperties}>
@@ -602,7 +596,8 @@ function App() {
         <label>Дата и время ({zoneLabel})<DateTimeField autoFocus required value={replayDate} max={dateValue(new Date(),zone,exchange)} onChange={value=>{setReplayDate(value);setReplayError('');}}/></label>
         <label>Скорость<select value={replaySpeed} onChange={e=>setReplaySpeed(Number(e.target.value))}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select></label>
         <label className="replay-follow"><input type="checkbox" checked={skipGaps} onChange={e=>setSkipGaps(e.target.checked)}/>Пропускать интервалы без свечей</label>
-        <span className="catalog-status">До трёх календарных месяцев от выбранной даты. История подгружается по мере воспроизведения.</span>
+        <span className="catalog-status">До 2 лет (24 календарных месяцев) от выбранной даты, не позднее доступной истории. Свечи подгружаются по мере воспроизведения.</span>
+        {Number.isFinite(+replayLimit)&&<span className="catalog-status">Конец Replay ({zoneLabel}): {dateValue(replayLimit,zone,exchange).replace('T',' ')}</span>}
         {replayError&&<span role="alert">{replayError}</span>}
         {!replay&&count>0&&<button type="button" className="secondary" onClick={beginPick}>Выбрать свечу на графике</button>}
         <div className="replay-dialog-actions"><button type="button" className="secondary" onClick={()=>setReplayDialog(false)}>Отмена</button><button type="submit">Выбрать</button></div>

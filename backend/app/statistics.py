@@ -79,23 +79,31 @@ def trade_statistics(trades):
                 funding=sum((t.get("funding_paid",D(0)) for t in trades),D(0)))
 
 
-def equity_statistics(points):
+def equity_statistics(points, *, curve_stride=1):
+    """Compute risk over every point; optionally retain only chart samples."""
+    if curve_stride < 1:
+        raise ValueError("Expected positive curve stride")
     peak=None
     max_dd=max_dd_pct=D(0)
     curve=[]
-    for p in points:
+    for i,p in enumerate(points):
         peak=p.equity if peak is None else max(peak,p.equity)
         dd=peak-p.equity
         pct=dd/peak*100 if peak>0 else None
         max_dd=max(max_dd,dd)
         if pct is not None: max_dd_pct=max(max_dd_pct,pct)
-        curve.append(dict(time=p.time,equity=p.equity,balance=p.balance,drawdown=dd,drawdown_pct=pct))
+        if i % curve_stride == 0:
+            curve.append(dict(time=p.time,equity=p.equity,balance=p.balance,drawdown=dd,drawdown_pct=pct))
+    if curve and i % curve_stride:
+        last=dict(time=p.time,equity=p.equity,balance=p.balance,drawdown=dd,drawdown_pct=pct)
+        if curve[-1]!=last:
+            curve.append(last)
     return dict(max_drawdown=max_dd,max_drawdown_pct=max_dd_pct,curve=curve)
 
 
-def report(trades,points,initial_balance,annual_periods=365,timezone='UTC'):
+def report(trades,points,initial_balance,annual_periods=365,timezone='UTC', *, curve_stride=1):
     overall=trade_statistics(trades)
-    risk=equity_statistics(points)
+    risk=equity_statistics(points,curve_stride=curve_stride)
     final_equity=points[-1].equity if points else initial_balance
     return dict(overall=overall,long=trade_statistics([t for t in trades if t["side"]=="long"]),
                 short=trade_statistics([t for t in trades if t["side"]=="short"]),

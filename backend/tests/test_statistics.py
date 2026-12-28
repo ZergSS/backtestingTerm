@@ -116,3 +116,13 @@ def test_excursions_and_closed_equity(model, extra, margin, leverage, mae, mfe):
     assert float(t["mae"]) == pytest.approx(float(D(mae)))
     assert float(t["mfe"]) == pytest.approx(float(D(mfe)))
     assert a.snapshot()["equity"] == a.config.balance+t["net_pnl"]
+
+def test_sampled_equity_curve_preserves_exact_metrics_and_final_point():
+    history=points([1000,1200,900,1100,1300,1170])
+    full=report([],history,D(1000))
+    sampled=report([],history,D(1000),curve_stride=3)
+    expected=full["curve"][::3]+[full["curve"][-1]]
+    assert sampled["curve"]==expected
+    assert sampled["max_drawdown"]==300  # low at an omitted chart sample
+    assert {k:v for k,v in full.items() if k!="curve"}=={k:v for k,v in sampled.items() if k!="curve"}
+    assert report([],[],D(1000),curve_stride=3)["curve"]==[]

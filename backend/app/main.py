@@ -222,7 +222,7 @@ async def create_replay(request: Request, body: CreateReplay):
     if not body.start < body.end <= datetime.now(UTC):
         raise HTTPException(422, "Expected historical start < end <= now")
     if body.end > replay_deadline(body.start):
-        raise HTTPException(422, "Replay interval must not exceed three calendar months")
+        raise HTTPException(422, "Replay interval must not exceed 24 calendar months (2 years)")
     base = Timeframe.S30 if body.timeframe == Timeframe.S30 else Timeframe.M1
     seconds = 30 if base == Timeframe.S30 else 60
     if body.start.second % seconds or body.start.microsecond:
@@ -263,8 +263,8 @@ async def create_replay(request: Request, body: CreateReplay):
         # Fetch a minute spanning a non-aligned start as part of the replay,
         # not as warmup; normal UI uses minute-aligned dates.
         engine = ReplayEngine(VirtualClock(body.start, body.end, body.speed),
-                              body.exchange, body.timeframe, prior + minutes, base_seconds=seconds)
-        engine.snapshot_limit = 5000
+                              body.exchange, body.timeframe, prior + minutes, base_seconds=seconds,
+                              snapshot_limit=5000)
         engine.initialize_buffer(first_end)
         engine.set_skip_gaps(body.skip_gaps)
         engine.stream_spec = body
@@ -516,16 +516,15 @@ async def trading_statistics(request: Request, session_id: str):
     async with engine.stream_lock:
         account = active_account(engine)
         engine.snapshot()
+        # Exact risk across every sample, but materialize only chart points.
+        # Full-resolution exports still use the default unsampled report.
+        sample_count = len(engine.equity_history)
+        stride = max(1, (sample_count+1999)//2000)
         result = report(account.trades, engine.equity_history, account.config.balance,
                         annual_periods=252 if engine.exchange == Exchange.MOEX else 365,
-                        timezone="Europe/Moscow" if engine.exchange == Exchange.MOEX else "UTC")
-        curve = result["curve"]
-        # Compute risk on all samples, then bound chart response size.
-        stride = max(1, (len(curve)+1999)//2000)
-        result["curve"] = curve[::stride]
-        if curve and result["curve"][-1] != curve[-1]:
-            result["curve"].append(curve[-1])
-        result["sample_count"] = len(curve)
+                        timezone="Europe/Moscow" if engine.exchange == Exchange.MOEX else "UTC",
+                        curve_stride=stride)
+        result["sample_count"] = sample_count
         return result
 
 

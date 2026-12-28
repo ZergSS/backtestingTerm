@@ -10,10 +10,12 @@ from app.models.market import Exchange, Timeframe
 from app.replay.engine import ReplayEngine
 
 
+REPLAY_MAX_MONTHS = 24
+
 def replay_deadline(start: datetime) -> datetime:
-    """Three calendar months in UTC, clamped to the last day of the month."""
+    """Two calendar years in UTC, clamped to the last day of the month."""
     start = start.astimezone(UTC)
-    year, month = divmod(start.year * 12 + start.month - 1 + 3, 12)
+    year, month = divmod(start.year * 12 + start.month - 1 + REPLAY_MAX_MONTHS, 12)
     month += 1
     return start.replace(year=year, month=month,
                          day=min(start.day, monthrange(year, month)[1]))

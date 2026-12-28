@@ -45,3 +45,34 @@ def test_invalid_indicator_calculation_returns_422():
         response = client.post("/api/indicators/calculate", json=payload)
         assert response.status_code == 422
         assert "positive close" in response.json()["detail"]
+
+
+def test_two_year_replay_starts_with_one_day_buffer(monkeypatch):
+    from datetime import datetime, UTC, timedelta
+    from app.models.market import Timeframe
+
+    calls=[]
+    async def history(provider, exchange, market, symbol, timeframe, start, end):
+        calls.append((timeframe,start,end))
+        return []
+
+    start=datetime(2020,2,29,12,34,tzinfo=UTC)
+    end=datetime(2022,2,28,12,34,tzinfo=UTC)
+    payload=dict(exchange="bybit",market="linear",symbol="BTCUSDT",timeframe="1m",
+                 start=start.isoformat(),end=end.isoformat(),speed=60)
+    monkeypatch.delenv("BYBIT_CA_BUNDLE",raising=False)
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state.history,"load",history)
+        response=client.post("/api/replay",json=payload)
+        assert response.status_code==200,response.text
+        result=response.json()
+        assert datetime.fromisoformat(result["state"]["clock"]["end"])==end
+        assert datetime.fromisoformat(result["state"]["buffered_until"])==start+timedelta(days=1)
+        assert calls==[(Timeframe.M1,start,start+timedelta(days=1)),
+                       (Timeframe.M1,start-timedelta(days=2),start)]
+        payload["end"]=(end+timedelta(minutes=1)).isoformat()
+        response=client.post("/api/replay",json=payload)
+        assert response.status_code==422
+        assert "24 calendar months" in response.json()["detail"]
+        assert len(calls)==2
+        client.delete("/api/replay/"+result["id"])
