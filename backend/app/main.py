@@ -57,6 +57,7 @@ async def lifespan(app: FastAPI):
     app.state.strategy_service = StrategyService(
         StrategyStore(app.state.db), lambda body: prepare_strategy_run(app, body),
         broker_socket=os.getenv("STRATEGY_BROKER_SOCKET"),
+        manager_socket=os.getenv("STRATEGY_MANAGER_SOCKET"),
     )
     app.state.strategy_service.start()
     try:

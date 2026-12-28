@@ -12,10 +12,57 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+  # Build the trusted SDK base automatically. This one-shot service runs no strategy.
+  strategy-runner-image:
+    image: zergs-strategy-runner:0.9.0-dev
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.strategy-runner
+    entrypoint: ["python", "-I", "-B", "-c", "pass"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+  python-controller:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.python-controller
+    depends_on:
+      strategy-runner-image:
+        condition: service_completed_successfully
+        restart: true
+    environment:
+      STRATEGY_STATE_DIR: /run/strategy-broker
+      DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      # Only the trusted controller receives engine access; no public listening port.
+      - type: bind
+        source: ${DOCKER_SOCKET_PATH:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+      - strategy_runner_state:/run/strategy-broker
+    networks: [strategy_control]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "python", "-c", "from pathlib import Path; p=Path('/run/strategy-broker'); assert (p/'runner.sock').is_socket(); from app.strategies.isolated.manager_client import manager_request; manager_request(p/'manager.sock', {'op':'status'})"]
+      interval: 5s
+      timeout: 3s
+      start_period: 20s
+      retries: 12
   backend:
     build: ./backend
     environment:
       HISTORY_CACHE_DIR: /var/cache/history
+      STRATEGY_BROKER_SOCKET: /run/strategy-broker/runner.sock
+      STRATEGY_MANAGER_SOCKET: /run/strategy-broker/manager.sock
       MOEX_CA_BUNDLE: ${MOEX_CA_BUNDLE:-}
       BYBIT_CA_BUNDLE: ${BYBIT_CA_BUNDLE:-}
       POSTGRES_HOST: postgres
@@ -25,10 +72,13 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      python-controller:
+        condition: service_started
     volumes:
       - ./certs:/run/moex-certs:ro
       - ./certs:/run/bybit-certs:ro
       - history_cache:/var/cache/history
+      - strategy_runner_state:/run/strategy-broker:ro
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8005}:8000"
   frontend:
@@ -40,3 +90,6 @@ services:
 volumes:
   pgdata:
   history_cache:
+  strategy_runner_state:
+networks:
+  strategy_control:

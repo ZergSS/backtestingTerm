@@ -267,6 +267,23 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
         job=await self.service.enqueue(request(visual_row["id"]))
         self.assertEqual((await await_status(self.store,job["id"]))["status"],"completed")
 
+    async def test_environment_manager_http_boundary(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        self.service.manager_socket=Path(self.temp.name)/"manager.sock"
+        api=FastAPI();api.state.strategy_service=self.service;api.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api),base_url="http://test") as client:
+            with patch("app.strategies.http.manager_request",return_value={"job":None}) as manager:
+                result=await client.get("/api/strategies/environments/build")
+                self.assertEqual(result.json(),{"available":True,"job":None})
+                result=await client.post("/api/strategies/environments/build",json={"name":"technical","preset":"technical"})
+                self.assertEqual(result.status_code,202)
+                self.assertEqual(manager.call_args.args[0],self.service.manager_socket)
+                self.assertEqual(manager.call_args.args[1]["op"],"build")
+                bad=await client.post("/api/strategies/environments/build",json={
+                    "name":"oops","preset":"standard","docker_args":["--privileged"]})
+                self.assertEqual(bad.status_code,422)
+
     async def test_python_environment_selected_by_revision_and_approved(self):
         from pathlib import Path
         from unittest.mock import patch

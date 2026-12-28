@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import signal
 import subprocess
 from tempfile import TemporaryDirectory,NamedTemporaryFile
 from uuid import uuid4
@@ -170,6 +171,7 @@ def main():
     group.add_argument("--requirements",type=Path)
     builder.add_argument("--import",dest="modules",action="append",default=[])
     builder.add_argument("--base",default=DEFAULT_IMAGE)
+    builder.add_argument("--result-file",type=Path,help=argparse.SUPPRESS)
     args=parser.parse_args()
     if args.action=="list":
         profiles=read_registry(args.directory/REGISTRY_NAME,owner=os.getuid())
@@ -183,7 +185,15 @@ def main():
             parser.error("requirements file too large")
         requirements=args.requirements.read_text().splitlines()
         modules=args.modules
-    profile=build(args.name,requirements,modules,args.base,args.directory)
+    def interrupt(*_):
+        raise KeyboardInterrupt()
+    signal.signal(signal.SIGTERM,interrupt)
+    try:
+        profile=build(args.name,requirements,modules,args.base,args.directory)
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+    if args.result_file:
+        args.result_file.write_text(profile.model_dump_json())
     print("PASS: offline imports, isolation and immutable environment registered")
     print(profile.model_dump_json(indent=2))
 

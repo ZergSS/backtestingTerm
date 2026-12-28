@@ -1,0 +1,7 @@
+**
+!Dockerfile.python-controller
+!app/
+!app/**/
+!app/**/*.py
+!benchmarks/
+!benchmarks/isolated_strategy_smoke.py

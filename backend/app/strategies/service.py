@@ -39,8 +39,11 @@ def make_artifacts(result,event):
 
 
 class StrategyService:
-    def __init__(self,store:StrategyStore,prepare:Callable[[RunRequest],Awaitable[BacktestInput]],capacity=4,*,broker_socket=None):
+    def __init__(self,store:StrategyStore,prepare:Callable[[RunRequest],Awaitable[BacktestInput]],capacity=4,*,broker_socket=None,manager_socket=None):
         self.broker_socket=Path(broker_socket) if broker_socket else None
+        self.manager_socket=Path(manager_socket) if manager_socket else None
+        if self.manager_socket is not None and not self.manager_socket.is_absolute():
+            raise ValueError("Strategy manager socket path must be absolute")
         if self.broker_socket is not None and not self.broker_socket.is_absolute():
             raise ValueError("Strategy broker socket path must be absolute")
         self.store,self.prepare,self.capacity=store,prepare,capacity

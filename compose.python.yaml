@@ -1,13 +1,3 @@
-# Explicit local opt-in. The trusted broker runs on the Linux host.
-# Only its private socket directory is mounted, never the Docker socket.
-services:
-  backend:
-    environment:
-      STRATEGY_BROKER_SOCKET: /run/strategy-broker/runner.sock
-    volumes:
-      - type: bind
-        source: ${STRATEGY_BROKER_DIR:?set STRATEGY_BROKER_DIR to the private broker directory}
-        target: /run/strategy-broker
-        read_only: true
-        bind:
-          create_host_path: false
+# Compatibility only: the Python controller is now included in compose.yaml.
+# Old -f compose.yaml -f compose.python.yaml commands remain valid.
+services: {}

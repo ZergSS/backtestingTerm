@@ -2,6 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import {createChart,ColorType,LineSeries,type UTCTimestamp} from 'lightweight-charts';
 import {DateTimeField} from './date-time-field';
 import {StrategyEditor} from './strategy-editor';
+import {PythonEnvironments} from './python-environments';
 import {blankPython,endAfterDays,makeRun,marketOptions,normalizeUtcMinute,preset,template,validatePeriod,maxBacktestEnd,MAX_BACKTEST_WARMUP_DAYS,type Draft,type Scenario,type PythonEnvironment} from './strategy-model';
 import {metricLabels, type MetricKey} from './metric-labels';
 import './strategy-workbench.css';
@@ -100,7 +101,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   const [pythonEnabled,setPythonEnabled]=useState(false);
   const [environments,setEnvironments]=useState<PythonEnvironment[]>([]);
   const [loadingReport,setLoadingReport]=useState(false);
-  const [tab,setTab]=useState<'editor'|'results'>('editor');
+  const [tab,setTab]=useState<'editor'|'results'|'environments'>('editor');
   const lock=useRef(false);
   const dialogRef=useRef<HTMLElement>(null);
   useEffect(()=>{const previous=document.activeElement;dialogRef.current?.focus();return()=>{if(previous instanceof HTMLElement&&previous.isConnected)previous.focus();};},[]);
@@ -163,16 +164,16 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
       else if(!e.shiftKey&&document.activeElement===items.at(-1)){e.preventDefault();items[0].focus();}
     }
   }}>
-    <div className="sw-top"><h2>Стратегии и Backtest</h2><div className="sw-row"><button className={tab==='editor'?'active':'secondary'} onClick={()=>setTab('editor')}>Конструктор</button><button className={tab==='results'?'active':'secondary'} onClick={()=>setTab('results')}>Результаты</button><button className="secondary" disabled={busy} onClick={close}>Закрыть ×</button></div></div>
+    <div className="sw-top"><h2>Стратегии и Backtest</h2><div className="sw-row"><button className={tab==='editor'?'active':'secondary'} onClick={()=>setTab('editor')}>Конструктор</button><button className={tab==='results'?'active':'secondary'} onClick={()=>setTab('results')}>Результаты</button><button className={tab==='environments'?'active':'secondary'} onClick={()=>setTab('environments')}>Python-окружения</button><button className="secondary" disabled={busy} onClick={close}>Закрыть ×</button></div></div>
     {error&&<div className="sw-error sw-message" role="alert">{error}</div>}{notice&&<div className="sw-message" role="status">{notice}</div>}
-    <div className="sw-layout">
+    <div className={'sw-layout'+(tab==='environments'?' sw-environments-layout':'')}>
       <aside className="sw-side"><div className="sw-row"><h3>Стратегии</h3><button className="secondary" disabled={busy} onClick={()=>void action(refreshStrategies)}>↻</button></div>
         <div className="sw-row sw-archive-tabs"><button className={!showArchived?'active':'secondary'} disabled={busy} onClick={()=>switchArchive(false)}>Активные</button><button className={showArchived?'active':'secondary'} disabled={busy} onClick={()=>switchArchive(true)}>Архив</button></div><div className="sw-create"><button disabled={busy} onClick={()=>create('visual')}>+ Визуальная</button><button className="secondary" disabled={busy} onClick={()=>create('python')}>+ Python</button></div>
         <div className="sw-list">{strategies.map(s=><button key={s.id} disabled={busy} className={saved?.id===s.id?'active':'secondary'} onClick={()=>void load(s.id)}><b>{s.name}</b><small>{s.kind} · v{s.revision}</small></button>)}{!strategies.length&&<p className="sw-note">{showArchived?'Архив пуст.':'Нет сохранённых стратегий.'}</p>}</div>
         <h3>История запусков</h3><div className="sw-list">{runs.map(r=><button key={r.id} className={runId===r.id?'active':'secondary'} onClick={()=>{setRunId(r.id);setTab('results');}}><b>{r.request.instrument.symbol} · v{r.revision}</b><small>{strategies.find(s=>s.id===r.strategy_id)?.name??r.strategy_id.slice(0,8)}</small><small>{when(r.created_at)} UTC</small><span className={'sw-status '+r.status}>{statusNames[r.status]??r.status}</span></button>)}</div>
         <div className="sw-row"><button className="secondary" disabled={!offset} onClick={()=>setOffset(x=>Math.max(0,x-50))}>←</button><span>{runs.length?offset+1:0}–{runs.length?offset+runs.length:0}</span><button className="secondary" disabled={runs.length<50} onClick={()=>setOffset(x=>x+50)}>→</button></div>
       </aside>
-      <div className="sw-center">{tab==='editor'?<><div className="sw-row sw-editor-heading"><strong>{strategyKind==='visual'?'Визуальный редактор':'Python редактор'}{dirty?' · не сохранено':''}</strong>
+      <div className="sw-center">{tab==='environments'?<PythonEnvironments profiles={environments}/>:tab==='editor'?<><div className="sw-row sw-editor-heading"><strong>{strategyKind==='visual'?'Визуальный редактор':'Python редактор'}{dirty?' · не сохранено':''}</strong>
         {saved&&<select aria-label="Версия стратегии" disabled={busy} value={version} onChange={e=>void load(saved.id,Number(e.target.value))}>{revisions.map(v=><option key={v.revision} value={v.revision}>v{v.revision}</option>)}</select>}
         <button disabled={busy||older||archived||!dirty} onClick={()=>void save()}>{saved?'Сохранить версию':'Сохранить'}</button>{saved&&(archived?<><button className="secondary" disabled={busy} onClick={()=>void restore()}>Восстановить</button><button className="secondary sw-delete" disabled={busy} onClick={()=>void purge()}>Удалить навсегда</button></>:<button className="secondary" disabled={busy} onClick={()=>void archive()}>В архив</button>)}</div>
         {archived&&<p className="sw-note">Стратегия в архиве. Восстановите её для редактирования и запуска.</p>}

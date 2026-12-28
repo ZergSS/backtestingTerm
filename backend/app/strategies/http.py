@@ -12,6 +12,8 @@ from app.backtest.reporting import CSV_KINDS, json_chunks, report_preview
 from app.strategies.models import (PythonSyntaxRequest, ReviseStrategy, RunRequest, StrategyDraft,
                                   python_syntax_diagnostic)
 from app.strategies.store import Conflict, NotFound, QueueFull
+from app.strategies.isolated.manager_protocol import EnvironmentBuildRequest
+from app.strategies.isolated.manager_client import ManagerError,manager_request
 
 router=APIRouter(prefix="/api",tags=["strategy-workbench"])
 
@@ -59,6 +61,24 @@ async def capabilities(request:Request):
 @router.get("/strategies/environments")
 async def python_environments(request:Request):
     return [p.model_dump(mode="json") for p in service(request).environments()]
+
+
+@router.get("/strategies/environments/build")
+async def environment_build_status(request:Request):
+    try:
+        result=await asyncio.to_thread(manager_request,service(request).manager_socket,{"op":"status"})
+        return {"available":True,**result}
+    except ManagerError:
+        return {"available":False,"job":None}
+
+
+@router.post("/strategies/environments/build",status_code=202)
+async def environment_build(request:Request,body:EnvironmentBuildRequest):
+    try:
+        return await asyncio.to_thread(manager_request,service(request).manager_socket,
+            {"op":"build","request":body.model_dump(mode="json")})
+    except ManagerError as exc:
+        raise HTTPException(exc.status,str(exc)) from exc
 
 
 @router.get("/strategies/{key}")

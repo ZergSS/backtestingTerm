@@ -78,3 +78,11 @@
 .sw-window:has(.sw-code-frame.is-expanded) .sw-editor-heading,
 .sw-window:has(.sw-code-frame.is-expanded) .sw-editor>:not(.sw-code-frame),
 .sw-window:has(.sw-code-frame.is-expanded) .sw-message{visibility:hidden}
+
+.sw-environments-layout{grid-template-columns:minmax(0,1fr)}
+.sw-environments-layout>.sw-side,.sw-environments-layout>.sw-config{display:none}
+.sw-environment-manager{max-width:980px;margin:0 auto;display:grid;gap:12px}
+.sw-env-job{border:1px solid #37465b;background:#151f2f;padding:12px;border-radius:6px;overflow-wrap:anywhere}
+.sw-env-job p{margin:8px 0}
+.sw-env-profiles{display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(240px,1fr))}
+.sw-env-dependencies{display:grid;gap:4px;padding-top:6px}
