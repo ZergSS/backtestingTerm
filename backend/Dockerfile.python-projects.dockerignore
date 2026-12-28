@@ -2,3 +2,4 @@
 !Dockerfile.python-projects
 !app/
 !app/python_projects.py
+!app/python_project_files.py

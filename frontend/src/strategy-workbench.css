@@ -101,3 +101,24 @@
 .sw-project-packages .sw-row{justify-content:space-between;border-bottom:1px solid #293548;padding:5px 0}
 .sw-project-code{background:#0d1421;padding:10px;max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #293548}
 @media(max-width:750px){.sw-project-layout{grid-template-columns:minmax(0,1fr)}}
+.sw-project-environment:not([hidden]){display:grid;gap:12px}
+.sw-project-ide{display:grid;gap:8px;min-width:0}
+.sw-project-ide-grid{display:grid;grid-template-columns:minmax(165px,230px) minmax(0,1fr);gap:8px;min-height:500px}
+.sw-project-tree{border:1px solid #293548;padding:6px;min-width:0;display:grid;gap:6px;align-content:start}
+.sw-project-tree .sw-row{flex-wrap:wrap}
+.sw-project-tree-items{display:flex;flex-direction:column;max-height:58vh;overflow:auto;gap:2px}
+.sw-project-tree-items button{text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-height:27px;border:0;border-radius:3px}
+.sw-project-editor-area{display:flex;flex-direction:column;gap:6px;min-width:0;min-height:0}
+.sw-project-tabs{display:flex;overflow-x:auto;min-height:34px;gap:4px}
+.sw-project-tabs>div{display:flex;flex:none;border:1px solid #293548;border-radius:4px}
+.sw-project-tabs>div.active{border-color:#26a69a;background:#1a3a43}
+.sw-project-tabs button{border:0;white-space:nowrap}
+.sw-project-filebar{justify-content:space-between;overflow-wrap:anywhere;flex-wrap:wrap}
+.sw-project-monaco,.sw-project-textarea{height:clamp(360px,53vh,720px);width:100%;min-width:0;border:1px solid #37465b;background:#0d1421;overflow:hidden}
+.sw-project-textarea{font:13px monospace;white-space:pre;overflow:auto;resize:vertical}
+.sw-project-empty{display:grid;place-items:center;min-height:340px;color:#aab8ca;border:1px solid #293548}
+.sw-project-ide-expanded{position:fixed;inset:12px;z-index:210;background:#111827;border:1px solid #37465b;border-radius:8px;padding:12px;display:flex;flex-direction:column;overflow:auto}
+.sw-project-ide-expanded .sw-project-ide-grid{flex:1;min-height:0}
+.sw-project-ide-expanded .sw-project-monaco,.sw-project-ide-expanded .sw-project-textarea{flex:1;height:auto;min-height:220px}
+.sw-window:has(.sw-project-ide-expanded) .sw-top{visibility:hidden}
+@media(max-width:750px){.sw-project-ide-grid{grid-template-columns:minmax(0,1fr)}.sw-project-tree-items{max-height:200px}}

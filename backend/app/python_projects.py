@@ -15,6 +15,10 @@ from fastapi import FastAPI, HTTPException
 from packaging.requirements import Requirement, InvalidRequirement
 from packaging.utils import canonicalize_name
 from pydantic import BaseModel, ConfigDict, Field
+try:
+    from . import python_project_files as files
+except ImportError:  # standalone workspace container
+    import python_project_files as files
 
 NAME = r"^[a-z0-9][a-z0-9-]{0,47}$"
 PYTHONS = ("3.11", "3.12", "3.13", "3.14")
@@ -285,3 +289,39 @@ def manage_packages(name: str, body: PackageAction):
         return manager().action(name, body)
     except (ValueError, OSError) as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+def file_operation(name, operation, *, write=False):
+    workspace = manager()
+    try:
+        with workspace.lock:
+            workspace.load(name)
+            if write and workspace.active == name:
+                raise HTTPException(409, "Wait for uv installation to finish")
+            return operation(workspace.folder(name))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Project file not found") from exc
+    except FileExistsError as exc:
+        raise HTTPException(409, "Destination already exists") from exc
+    except OSError as exc:
+        raise HTTPException(422, "File operation rejected; check path and whether directory is empty") from exc
+
+
+@app.get("/projects/{name}/tree")
+def project_tree(name: str):
+    return file_operation(name, files.tree)
+
+
+@app.get("/projects/{name}/file")
+def project_file(name: str, path: str):
+    return file_operation(name, lambda root: files.read_file(root, path))
+
+
+@app.put("/projects/{name}/file")
+def write_project_file(name: str, body: files.FileWrite):
+    return file_operation(name, lambda root: files.save_file(root, body), write=True)
+
+
+@app.post("/projects/{name}/files")
+def modify_project_files(name: str, body: files.FileAction):
+    return file_operation(name, lambda root: files.modify(root, body), write=True)

@@ -1,4 +1,5 @@
-import {useEffect,useState} from 'react';
+import {useEffect,useState,useRef,useCallback} from 'react';
+import {ProjectFiles} from './project-files';
 
 type Project={name:string;python:string;dependencies:string[];status:'installing'|'ready'|'failed'|'outdated';error:string|null;path:string;interpreter:string;service:string;pyproject:string;log:string;locked:boolean};
 const labels={installing:'Установка зависимостей',ready:'Готово',failed:'Ошибка установки',outdated:'Требуется синхронизация'};
@@ -8,7 +9,12 @@ async function request<T>(path='',body?:unknown):Promise<T>{
   const data=await r.json();if(!r.ok)throw Error(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail??data));
   return data as T;
 }
-export function PythonProjects(){
+export function PythonProjects({onDirty}:{onDirty:(value:boolean)=>void}){
+  const dirty=useRef(false);
+  const [filesDirty,setFilesDirty]=useState(false);
+  const setFileDirty=useCallback((value:boolean)=>{dirty.current=value;setFilesDirty(value);onDirty(value);},[onDirty]);
+  const [view,setView]=useState<'files'|'environment'>('files');
+  function select(name:string){if(busy||name===selected)return;if(dirty.current&&!window.confirm('Переключить проект без сохранения файлов?'))return;setFileDirty(false);setSelected(name);setView('files');}
   const [rows,setRows]=useState<Project[]>([]);
   const [selected,setSelected]=useState('');
   const [name,setName]=useState('');
@@ -33,13 +39,13 @@ export function PythonProjects(){
   function change(action:'remove'|'sync',packageName=''){if(!project)return;if(action==='remove'&&!window.confirm('Удалить зависимость '+packageName+'?'))return;void perform(()=>request<Project>('/'+project.name+'/packages',{action,package:packageName}));}
   async function copy(value:string){try{await navigator.clipboard.writeText(value);setCopied(value);window.setTimeout(()=>setCopied(''),1500);}catch{setError('Не удалось скопировать. Выделите путь вручную.');}}
   return <section className="sw-projects">
-    <div className="sw-row sw-project-top"><h3>Python-проекты · uv</h3><button onClick={()=>setSelected('')}>+ Создать проект</button></div>
+    <div className="sw-row sw-project-top"><h3>Python-проекты · uv</h3><button onClick={()=>select('')}>+ Создать проект</button></div>
     {!available&&<p className="sw-error">Сервис Python-проектов недоступен. Проверьте docker compose ps python-projects.</p>}
     {error&&<p className="sw-error" role="alert">{error}</p>}
     <div className="sw-project-layout">
       <aside className="sw-project-list">
         {rows.length===0&&<p className="sw-note">Нет проектов</p>}
-        {rows.map(p=><button key={p.name} className={p.name===selected?'active':'secondary'} onClick={()=>{setSelected(p.name);setError('');}}>
+        {rows.map(p=><button key={p.name} className={p.name===selected?'active':'secondary'} onClick={()=>{select(p.name);setError('');}}>
           <strong>{p.name}</strong><small>Python {p.python} · {labels[p.status]}</small></button>)}
       </aside>
       <div className="sw-project-main">
@@ -55,10 +61,13 @@ export function PythonProjects(){
       </form>:<>
         <div className="sw-row"><h3>{project.name}</h3><span className={'sw-status '+(project.status==='ready'?'completed':project.status==='failed'?'failed':'')}>Python {project.python} · {labels[project.status]}</span></div>
         {project.error&&<p className="sw-error">{project.error}</p>}
-        <section className="sw-env-job"><h3>Зависимости</h3>
-          <form className="sw-row" onSubmit={e=>{e.preventDefault();add();}}><input aria-label="Имя и версия пакета" placeholder="backtesting или backtesting==0.6.5" value={pkg} onChange={e=>setPkg(e.target.value)}/><button disabled={installing||!available||!pkg.trim()}>+ Добавить пакет</button></form>
-          <div className="sw-project-packages">{project.dependencies.map(p=><div key={p} className="sw-row"><code>{p}</code><button className="secondary" disabled={installing||!available} onClick={()=>change('remove',p)}>Удалить</button></div>)}</div>
-          <button disabled={installing||!available} onClick={()=>change('sync')}>Синхронизировать uv</button>
+        <div className="sw-row"><button className={view==='files'?'active':'secondary'} onClick={()=>setView('files')}>Файлы проекта</button><button className={view==='environment'?'active':'secondary'} onClick={()=>setView('environment')}>Окружение и VS Code</button></div>
+        <div hidden={view!=='files'}><ProjectFiles key={project.name} project={project.name} disabled={project.status==='installing'||!available} onDirty={setFileDirty}/></div>
+        <div hidden={view!=='environment'} className="sw-project-environment">
+        <section className="sw-env-job"><h3>Зависимости</h3>{filesDirty&&<p className="sw-note">Сохраните файлы перед изменением зависимостей.</p>}
+          <form className="sw-row" onSubmit={e=>{e.preventDefault();add();}}><input aria-label="Имя и версия пакета" placeholder="backtesting или backtesting==0.6.5" value={pkg} onChange={e=>setPkg(e.target.value)}/><button disabled={installing||filesDirty||!available||!pkg.trim()}>+ Добавить пакет</button></form>
+          <div className="sw-project-packages">{project.dependencies.map(p=><div key={p} className="sw-row"><code>{p}</code><button className="secondary" disabled={installing||filesDirty||!available} onClick={()=>change('remove',p)}>Удалить</button></div>)}</div>
+          <button disabled={installing||filesDirty||!available} onClick={()=>change('sync')}>Синхронизировать uv</button>
         </section>
         <section className="sw-env-job"><h3>Разработка в VS Code</h3>
           <ol><li>Установите расширение Dev Containers в VS Code.</li><li>В корне репозитория выполните <code>docker compose ps python-projects</code>.</li><li>В VS Code: F1 → Dev Containers: Attach to Running Container… → контейнер сервиса <code>python-projects</code>.</li><li>File → Open Folder… → путь ниже.</li></ol>
@@ -68,6 +77,7 @@ export function PythonProjects(){
         </section>
         <details open><summary>pyproject.toml · {project.locked?'uv.lock присутствует':'uv.lock ещё не создан'}</summary><pre className="sw-project-code">{project.pyproject}</pre></details>
         <details open={project.status==='failed'||project.status==='installing'}><summary>Журнал uv</summary><pre className="sw-project-code">{project.log||'Нет вывода'}</pre></details>
+        </div>
       </>}
       </div>
     </div>
