@@ -1,0 +1,180 @@
+"""Private Unix-socket bridge to one fixed Docker sandbox at a time.
+
+Run as a trusted local operator, never in the API container. No TCP listener,
+arbitrary docker arguments, paths or images in the client protocol.
+"""
+import argparse
+import logging
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import stat
+from threading import Event
+from time import monotonic
+
+from app.backtest.runner import BacktestCancelled
+from app.strategies.isolated.protocol import (
+    MAX_REQUEST, MAX_REPLY, VERSION, SandboxError, decode, encode, validate_message,
+)
+from app.strategies.isolated.transport import DEFAULT_IMAGE, DockerSandbox, _docker
+
+log = logging.getLogger(__name__)
+BROKER_VERSION = 1
+TOTAL_SECONDS = 900
+IDLE_SECONDS = 30
+OPEN = {"broker": BROKER_VERSION, "op": "open"}
+CLOSE = {"broker": BROKER_VERSION, "op": "close"}
+CLOSED = {"broker": BROKER_VERSION, "op": "closed"}
+
+
+class SocketLines:
+    def __init__(self, sock, cancelled=None):
+        self.sock = sock
+        self.sock.setblocking(False)
+        self.cancelled = cancelled
+
+    def _wait(self, *, write, deadline):
+        while True:
+            if self.cancelled and self.cancelled():
+                raise BacktestCancelled()
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise SandboxError("Broker response or run time limit exceeded")
+            rd, wr, _ = select.select([] if write else [self.sock],
+                                      [self.sock] if write else [], [], min(.1, remaining))
+            if rd or wr:
+                return
+
+    def read(self, limit, deadline):
+        data = bytearray()
+        while True:
+            self._wait(write=False, deadline=deadline)
+            try:
+                part = self.sock.recv(min(8192, limit + 1 - len(data)))
+            except BlockingIOError:
+                continue
+            if not part:
+                raise EOFError("Broker connection closed")
+            data.extend(part)
+            if len(data) > limit:
+                raise SandboxError("Broker frame exceeds byte limit")
+            if b"\n" in data:
+                if data.count(b"\n") != 1 or not data.endswith(b"\n"):
+                    raise SandboxError("Broker does not allow pipelined frames")
+                return bytes(data)
+
+    def write(self, data, deadline):
+        view = memoryview(data)
+        while view:
+            self._wait(write=True, deadline=deadline)
+            try:
+                n = self.sock.send(view)
+            except BlockingIOError:
+                continue
+            if n == 0:
+                raise EOFError("Broker connection closed")
+            view = view[n:]
+
+
+def _pending(sock):
+    """Client must not send another frame while a response is outstanding."""
+    if not select.select([sock], [], [], 0)[0]:
+        return False
+    # EOF, error or unexpected pipelining all terminate the sandbox.
+    return True
+
+
+def handle_connection(sock, image_id, *, stopping, sandbox_factory=DockerSandbox):
+    lines = SocketLines(sock, stopping.is_set)
+    deadline = monotonic() + TOTAL_SECONDS
+    def remaining(timeout):
+        return min(deadline, monotonic() + timeout)
+    def cancelled():
+        return stopping.is_set() or _pending(sock)
+    try:
+        if decode(lines.read(MAX_REQUEST, remaining(5)), MAX_REQUEST) != OPEN:
+            raise SandboxError("Invalid broker open request")
+        with sandbox_factory(image_id, cancelled=cancelled, total_seconds=TOTAL_SECONDS) as sandbox:
+            lines.write(encode({"broker": BROKER_VERSION, "op": "ready", "image_id": sandbox.image_id},
+                               MAX_REPLY), remaining(5))
+            seq = 0
+            while True:
+                raw = lines.read(MAX_REQUEST, remaining(IDLE_SECONDS))
+                msg = decode(raw, MAX_REQUEST)
+                if msg == CLOSE:
+                    break
+                validate_message(msg, ("version", "seq", "kind", "data"), seq)
+                if (msg["kind"] not in (("init",) if seq == 0 else ("warmup", "signal"))
+                        or not isinstance(msg["data"], dict)):
+                    raise SandboxError("Invalid broker SDK request")
+                reply = sandbox.exchange(raw, timeout=15 if seq == 0 else 2)
+                lines.write(reply, remaining(5))
+                seq += 1
+        # A completed run is acknowledged only after successful container removal.
+        lines.write(encode(CLOSED, MAX_REPLY), monotonic() + 5)
+    except (BacktestCancelled, EOFError, BrokenPipeError, ConnectionResetError):
+        return
+    except Exception as exc:
+        if isinstance(exc, SandboxError):
+            message = str(exc)[:1000]
+        else:
+            log.exception("Broker session failed")
+            message = "Internal broker error"
+        try:
+            lines.write(encode({"broker": BROKER_VERSION, "op": "error", "error": message},
+                               MAX_REPLY), monotonic() + 2)
+        except (OSError, EOFError, SandboxError, BacktestCancelled):
+            pass
+
+
+def serve(path, image=DEFAULT_IMAGE, *, stopping=None, ready=None, sandbox_factory=DockerSandbox):
+    """Serve sequentially. The private parent dir is the access-control boundary."""
+    stopping = stopping if stopping is not None else Event()
+    path = Path(path).absolute()
+    parent = path.parent
+    info = parent.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise SandboxError("Broker directory must be owned by operator and private (0700)")
+    if path.exists() or path.is_symlink():
+        raise SandboxError("Broker socket already exists; inspect before removing")
+    image_id = image
+    if sandbox_factory is DockerSandbox:
+        image_id = _docker(["docker", "image", "inspect", "--format", "{{.Id}}", image]).decode("ascii").strip()
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
+        raise SandboxError("Expected local immutable runner image ID")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        try:
+            path.chmod(0o600)
+            listener.listen(1)
+            listener.settimeout(.2)
+            if ready is not None:
+                ready.set()
+            while not stopping.is_set():
+                try:
+                    sock, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with sock:
+                    handle_connection(sock, image_id, stopping=stopping, sandbox_factory=sandbox_factory)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--socket", required=True, help="Socket in a private operator-owned directory")
+    parser.add_argument("--image", default=DEFAULT_IMAGE)
+    args = parser.parse_args()
+    stopping = Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stopping.set())
+    logging.basicConfig(level=logging.INFO)
+    serve(args.socket, args.image, stopping=stopping)
+
+
+if __name__ == "__main__":
+    main()

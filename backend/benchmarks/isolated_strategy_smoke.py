@@ -71,25 +71,22 @@ class IllegalWarmup(SignalStrategy):
 """
 
 
-def fixture():
+def fixture(trading_minutes=8):
     start = datetime(2025, 12, 1, tzinfo=UTC)
     minute = timedelta(minutes=1)
     rows = [Candle(open_time=start+i*minute, close_time=start+(i+1)*minute,
                    open=100+i, high=102+i, low=99+i, close=101+i, volume=1)
-            for i in range(-2, 8)]
+            for i in range(-2, trading_minutes)]
     data = HistoricalDataset.from_history(
         instrument=InstrumentKey(exchange="bybit", market="linear", symbol="BTCUSDT"),
-        warmup_start=start-2*minute, start=start, end=start+8*minute, candles=rows)
+        warmup_start=start-2*minute, start=start, end=start+trading_minutes*minute, candles=rows)
     return BacktestInput.from_config(data, AccountConfig(balance=Decimal("1000")))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", default=DEFAULT_IMAGE)
-    args = parser.parse_args()
+def smoke(image, broker_socket=None):
     inputs = fixture()
     def run(source):
-        return run_isolated(inputs, source, image=args.image, signal_timeframe="1m", total_seconds=60)
+        return run_isolated(inputs, source, image=image, signal_timeframe="1m", total_seconds=60, broker_socket=broker_socket)
 
     begin = perf_counter()
     first, repeat = run(GOOD_SOURCE), run(GOOD_SOURCE)
@@ -110,7 +107,52 @@ def main():
             print("PASS: rejected", title)
         else:
             raise AssertionError("Unexpected success: " + title)
-    print(f"PASS: Docker isolated strategy smoke ({perf_counter()-begin:.2f}s); no real orders")
+    if broker_socket:
+        from threading import Event
+        from app.backtest.runner import BacktestCancelled
+        cancel = Event()
+        try:
+            run_isolated(fixture(260), GOOD_SOURCE, signal_timeframe="1m", broker_socket=broker_socket,
+                         cancelled=cancel.is_set, progress=lambda n: cancel.set() if n >= 256 else None)
+        except BacktestCancelled:
+            print("PASS: cancelled broker run")
+        else:
+            raise AssertionError("Broker cancellation did not stop run")
+        assert run(GOOD_SOURCE).run_id == first.run_id
+        print("PASS: broker accepts next run after cancellation and failures")
+    print(f"PASS: Docker {'broker' if broker_socket else 'isolated'} strategy smoke ({perf_counter()-begin:.2f}s); no real orders")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", default=DEFAULT_IMAGE)
+    parser.add_argument("--broker", action="store_true", help="Exercise the real private Unix-socket broker")
+    args = parser.parse_args()
+    if not args.broker:
+        smoke(args.image)
+        return
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+    from threading import Event, Thread
+    from app.strategies.isolated.broker import serve
+
+    with TemporaryDirectory(prefix="zergs-broker-") as directory:
+        path = Path(directory) / "runner.sock"
+        stopping, ready = Event(), Event()
+        worker = Thread(target=serve, args=(path, args.image),
+                        kwargs={"stopping": stopping, "ready": ready}, daemon=True)
+        worker.start()
+        try:
+            if not ready.wait(30):
+                raise RuntimeError("Broker did not start")
+            smoke(args.image, broker_socket=path)
+        finally:
+            stopping.set()
+            worker.join(timeout=45)
+            if worker.is_alive():
+                raise RuntimeError("Broker did not stop; inspect sandbox containers")
+        assert not path.exists(), "Broker socket was not removed"
+        print("PASS: broker stopped and removed its private socket")
 
 
 if __name__ == "__main__":

@@ -45,14 +45,19 @@ class RemoteStrategy(SignalStrategy):
 
 def run_isolated(inputs, source, *, signal_timeframe=None, require_full_coverage=False,
                  parameters=None, class_name=None, image=DEFAULT_IMAGE,
-                 cancelled=None, progress=None, total_seconds=900):
+                 cancelled=None, progress=None, total_seconds=900, broker_socket=None):
     if not isinstance(source, str) or not 0 < len(source) <= MAX_SOURCE:
         raise SandboxError("Invalid strategy source length")
     if parameters is None:
         parameters = {}
     if not isinstance(parameters, dict):
         raise SandboxError("Parameters must be a JSON object")
-    with DockerSandbox(image, cancelled=cancelled, total_seconds=total_seconds) as sandbox:
+    if broker_socket is not None:
+        from app.strategies.isolated.broker_client import BrokerSandbox
+        transport = BrokerSandbox(broker_socket, cancelled=cancelled, total_seconds=total_seconds)
+    else:
+        transport = DockerSandbox(image, cancelled=cancelled, total_seconds=total_seconds)
+    with transport as sandbox:
         spec = StrategySpec.from_parameters("isolated-python", str(VERSION), {
             "source_sha256": sha256(source.encode()).hexdigest(),
             "image_id": sandbox.image_id, "class_name": class_name,
