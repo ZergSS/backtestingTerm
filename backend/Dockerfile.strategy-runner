@@ -1,0 +1,13 @@
+# Minimal SDK-only image. No backend server, DB drivers, credentials or market API.
+FROM python:3.12-slim
+RUN pip install --no-cache-dir 'pydantic>=2.10,<3'
+WORKDIR /opt/runner
+COPY app/__init__.py app/trading.py app/statistics.py app/execution.py app/inverse.py app/spot.py app/moex_futures.py ./app/
+COPY app/models/__init__.py app/models/market.py ./app/models/
+COPY app/replay/__init__.py app/replay/clock.py app/replay/aggregator.py ./app/replay/
+COPY app/backtest/__init__.py app/backtest/data.py app/backtest/runner.py ./app/backtest/
+COPY app/technical/*.py ./app/technical/
+COPY app/strategies/__init__.py app/strategies/sdk.py ./app/strategies/
+COPY app/strategies/isolated/__init__.py app/strategies/isolated/protocol.py app/strategies/isolated/worker.py ./app/strategies/isolated/
+USER 65532:65532
+ENTRYPOINT ["python", "-I", "-B", "-u", "-c", "import sys; sys.path.insert(0, '/opt/runner'); from app.strategies.isolated.worker import main; main()"]

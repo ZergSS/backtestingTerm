@@ -82,6 +82,9 @@ def main():
     mode=parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--visual",type=Path,help="Visual strategy JSON")
     mode.add_argument("--python",help="Trusted local Python module:Class (not a sandbox)")
+    mode.add_argument("--isolated-python",type=Path,help="Python source in a disposable local Docker container")
+    parser.add_argument("--strategy-class",help="Optional class name for isolated Python source")
+    parser.add_argument("--runner-image",help="Locally built, trusted runner image (isolated Python only)")
     parser.add_argument("--python-parameters",default="{}",help="JSON object of constructor arguments")
     parser.add_argument("--signal-timeframe",choices=[t.value for t in Timeframe],help="Python strategy signal interval")
     parser.add_argument("--full-coverage",action="store_true",help="Python only: skip sparse calendar buckets")
@@ -101,6 +104,8 @@ def main():
         parser.error("--input-json cannot be combined with history/configuration options")
     if not args.input_json and any(x is None for x in network_fields[:6]):
         parser.error("Provide --input-json or --exchange --market --symbol --start --end --config")
+    if not args.isolated_python and (args.strategy_class or args.runner_image):
+        parser.error("--strategy-class and --runner-image require --isolated-python")
     if args.visual and (args.signal_timeframe or args.full_coverage or args.python_parameters!="{}"):
         parser.error("Visual timeframe/coverage/parameters belong to the visual JSON")
     if args.warmup_days is None:
@@ -118,15 +123,29 @@ def main():
         parameters=json.loads(args.python_parameters)
         if not isinstance(parameters,dict):
             parser.error("--python-parameters must be a JSON object")
-        factory,spec=trusted_python(args.python,parameters)
+        if args.python:
+            factory,spec=trusted_python(args.python,parameters)
+        else:
+            source=args.isolated_python.read_text(encoding="utf-8")
     inputs=asyncio.run(prepare(args))
     if args.save_input:
         with args.save_input.open("xb") as file:
             for chunk in input_chunks(inputs):
                 file.write(chunk)
-    result=run_visual(inputs,definition) if args.visual else run_strategy(
-        inputs,factory,signal_timeframe=args.signal_timeframe,
-        require_full_coverage=args.full_coverage,strategy_spec=spec)
+    if args.isolated_python:
+        from app.strategies.isolated.host import run_isolated
+        from app.strategies.isolated.transport import DEFAULT_IMAGE
+        from app.strategies.isolated.protocol import SandboxError
+        try:
+            result=run_isolated(inputs,source,signal_timeframe=args.signal_timeframe,
+                                require_full_coverage=args.full_coverage,parameters=parameters,
+                                class_name=args.strategy_class,image=args.runner_image or DEFAULT_IMAGE)
+        except SandboxError as exc:
+            parser.exit(1,f"Isolated strategy failed: {exc}\n")
+    else:
+        result=run_visual(inputs,definition) if args.visual else run_strategy(
+            inputs,factory,signal_timeframe=args.signal_timeframe,
+            require_full_coverage=args.full_coverage,strategy_spec=spec)
     write_report_directory(build_report(result),args.report_dir)
     print(f"{result.instrument.exchange.value}/{result.instrument.symbol}: "
           f"{result.processed_bars} base candles, {len(result.trades)} closed trades; "
