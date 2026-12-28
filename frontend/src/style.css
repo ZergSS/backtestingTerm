@@ -242,3 +242,12 @@ footer { flex: none; font-size: 10px; }
   box-sizing:border-box;
   padding:3px 2px;
 }
+
+.technical-legend { display:flex; flex-wrap:wrap; align-items:center; gap:4px; min-width:0; }
+.technical-legend .indicator-legend { border:1px solid #293548; border-radius:4px; padding:2px 3px 2px 6px; }
+.technical-legend .indicator-legend button { padding:2px 5px; min-height:20px; }
+.indicator-muted { opacity:.58; }
+.technical-legend small[role=alert], .indicator-dialog small[role=alert] { color:#ef5350; }
+.indicator-picker { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
+.indicator-picker button { text-align:left; }
+.indicator-note { color:#9aa9bd; font-size:12px; }

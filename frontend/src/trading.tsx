@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState, type RefObject} from 'react';
 import {createPortal} from 'react-dom';
 import {TradingStatistics} from './statistics';
-import {type ISeriesApi,type IPriceLine,LineStyle} from 'lightweight-charts';
+import {type IChartApi,type ISeriesApi,type IPriceLine,LineStyle} from 'lightweight-charts';
 
 type ProtectionMode='price'|'price_pct'|'margin_pct'|'pnl';
 const modes:{value:ProtectionMode;label:string}[]=[{value:'price',label:'Цена USDT'},{value:'price_pct',label:'% от цены'},{value:'margin_pct',label:'% от маржи'},{value:'pnl',label:'PnL USDT'}];
@@ -35,8 +35,10 @@ function tickPrice(value:number,tickValue:string|number|undefined){
   return (Math.round(value/tick)*tick).toFixed(digits);
 }
 const fmt=(n:string|number|null|undefined,digits=4)=>n==null?'—':Number(n).toLocaleString('ru-RU',{maximumFractionDigits:digits});
-type Props={riskDraft?:{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string};futures?:boolean;moex?:boolean;spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
-export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=false,symbol="",session,host,bottom,prices,playing,current,onActive}:Props){
+type Props={riskDraft?:{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string};futures?:boolean;moex?:boolean;spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
+export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=false,symbol="",session,host,chart,bottom,prices,playing,current,onActive}:Props){
+  const paneHeight=()=>chart.current?.panes()[0]?.getHeight()??host.current?.clientHeight??0;
+  const priceAtY=(y:number)=>y>=0&&y<paneHeight()?prices.current?.coordinateToPrice(y):null;
   const currency=moex?'RUB':inverse?symbol.toUpperCase().replace(/USD$/,''):'USDT';
   const priceCurrency=moex?'RUB':inverse?'USD':'USDT';
   const [portal,setPortal]=useState<HTMLDivElement|null>(null);
@@ -139,29 +141,29 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
     let frame=0,previous='';
     function update(){
       const next:Record<string,number>={};
-      const h=host.current?.clientHeight??0;
+      const h=paneHeight();
       for(const item of handleRef.current){
         const key=handleKey(item),value=dragRef.current?.key===key?dragRef.current.price:item.price;
         const y=prices.current?.priceToCoordinate(value);
-        if(y!=null&&Number.isFinite(y)&&(dragRef.current?.key===key|| (y>=0&&y<h-24)))next[key]=Math.max(12,Math.min(h-32,y));
+        if(y!=null&&Number.isFinite(y)&&(dragRef.current?.key===key|| (y>=0&&y<h)))next[key]=Math.max(12,Math.min(h-12,y));
       }
       const signature=JSON.stringify(next);
       if(signature!==previous){previous=signature;setCoords(next);}
       frame=requestAnimationFrame(update);
     }
     frame=requestAnimationFrame(update);return()=>cancelAnimationFrame(frame);
-  },[host,prices]);
+  },[host,prices,chart]);
   useEffect(()=>{
     const node=host.current;if(!node||!account)return;
     function context(e:MouseEvent){
       if(pending.current)return;
       const rect=node!.getBoundingClientRect();
-      const p=prices.current?.coordinateToPrice(e.clientY-rect.top);
+      const p=priceAtY(e.clientY-rect.top);
       if(p==null||p<=0||!Number.isFinite(p))return;
       e.preventDefault();setMenu({x:Math.min(e.clientX-rect.left,Math.max(0,rect.width-220)),y:Math.min(e.clientY-rect.top,Math.max(0,rect.height-220)),price:p});
     }
     node.addEventListener('contextmenu',context);return()=>node.removeEventListener('contextmenu',context);
-  },[host,prices,!!account,playing]);
+  },[host,prices,chart,!!account,playing]);
 
   function changeProtection(p:Position,kind:'sl'|'tp',value:string|null){
     return action('/positions/'+p.order_id,'PATCH',{stop_loss:kind==='sl'?value:p.stop_loss,take_profit:kind==='tp'?value:p.take_profit});
@@ -181,7 +183,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
     const rect=()=>node.getBoundingClientRect();
     function hit(e:PointerEvent){
       const bounds=rect();
-      if(e.clientX<bounds.left||e.clientX>bounds.right-65||e.clientY<bounds.top||e.clientY>bounds.bottom-24)return undefined;
+      if(e.clientX<bounds.left||e.clientX>bounds.right-65||e.clientY<bounds.top||e.clientY>=bounds.top+paneHeight())return undefined;
       const y=e.clientY-bounds.top;
       let best:Handle|undefined, distance=9;
       for(const h of handleRef.current){
@@ -206,7 +208,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
       const d=dragRef.current;
       if(!d||d.pointer!==e.pointerId)return;
       e.preventDefault();e.stopImmediatePropagation();
-      const p=prices.current?.coordinateToPrice(e.clientY-rect().top);
+      const p=priceAtY(e.clientY-rect().top);
       if(p!=null&&p>0&&Number.isFinite(p)){d.price=Number(p);setDragged({key:d.key,price:d.price});}
     }
     function end(e:PointerEvent){
@@ -229,7 +231,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
       window.removeEventListener('pointercancel',end,true);
       workspace.style.cursor='';
     };
-  },[host,prices]);
+  },[host,prices,chart]);
   function handleText(h:Handle){
     const p=h.position,value=dragged?.key===handleKey(h)?dragged.price:h.price;
     if(!p||h.kind==='entry')return h.label+' '+fmt(value,10);
@@ -244,10 +246,10 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
     {handles.map(h=>{
       const key=handleKey(h),y=coords[key];if(y===undefined)return null;
       return <div key={key} className="paper-chart-tag" style={{top:y,borderColor:h.color,color:h.color}}>
-        {h.kind!=='entry'&&<div className="paper-level-drag" style={{borderColor:h.color}} title="Перетащите уровень" onPointerDown={e=>{if(e.button!==0||busy)return;e.preventDefault();e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId);dragRef.current={key,price:h.price,pointer:e.pointerId};setDragged({key,price:h.price});}} onPointerMove={e=>{const d=dragRef.current,rect=host.current?.getBoundingClientRect();if(!d||d.key!==key||d.pointer!==e.pointerId||!rect)return;const v=prices.current?.coordinateToPrice(e.clientY-rect.top);if(v!=null&&v>0&&Number.isFinite(v)){d.price=v;setDragged({key,price:v});}}} onPointerUp={e=>{e.preventDefault();e.stopPropagation();finishHandle(h);}} onPointerCancel={()=>finishHandle(h,true)} onLostPointerCapture={()=>finishHandle(h,true)}/>}
+        {h.kind!=='entry'&&<div className="paper-level-drag" style={{borderColor:h.color}} title="Перетащите уровень" onPointerDown={e=>{if(e.button!==0||busy)return;e.preventDefault();e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId);dragRef.current={key,price:h.price,pointer:e.pointerId};setDragged({key,price:h.price});}} onPointerMove={e=>{const d=dragRef.current,rect=host.current?.getBoundingClientRect();if(!d||d.key!==key||d.pointer!==e.pointerId||!rect)return;const v=priceAtY(e.clientY-rect.top);if(v!=null&&v>0&&Number.isFinite(v)){d.price=v;setDragged({key,price:v});}}} onPointerUp={e=>{e.preventDefault();e.stopPropagation();finishHandle(h);}} onPointerCancel={()=>finishHandle(h,true)} onLostPointerCapture={()=>finishHandle(h,true)}/>}
         <button type="button" className="paper-tag-grip" disabled={busy||h.kind==='entry'} title={h.kind==='entry'?'Цена входа':'Перетащите метку для изменения цены'}
           onPointerDown={e=>{if(e.button!==0||busy||h.kind==='entry')return;e.preventDefault();e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId);dragRef.current={key,price:h.price,pointer:e.pointerId};setDragged({key,price:h.price});}}
-          onPointerMove={e=>{const d=dragRef.current,rect=host.current?.getBoundingClientRect();if(!d||d.pointer!==e.pointerId||!rect)return;const value=prices.current?.coordinateToPrice(e.clientY-rect.top);if(value!=null&&value>0&&Number.isFinite(value)){d.price=value;setDragged({key,price:value});}}}
+          onPointerMove={e=>{const d=dragRef.current,rect=host.current?.getBoundingClientRect();if(!d||d.pointer!==e.pointerId||!rect)return;const value=priceAtY(e.clientY-rect.top);if(value!=null&&value>0&&Number.isFinite(value)){d.price=value;setDragged({key,price:value});}}}
           onPointerUp={e=>{e.preventDefault();e.stopPropagation();finishHandle(h);}} onPointerCancel={()=>finishHandle(h,true)} onLostPointerCapture={()=>finishHandle(h,true)}>{handleText(h)}</button>
         {h.kind==='entry'&&h.position&&<><button disabled={playing||busy} title="Расчётный безубыток с комиссиями, funding и проскальзыванием" onClick={()=>void action('/positions/'+h.id+'/breakeven','POST')}>BE</button><button disabled={busy||h.position.close_pending} title="Закрыть позицию" onClick={()=>{if(window.confirm('Закрыть позицию на следующей базовой свече?'))void action('/close','POST',{position_id:h.id,fraction:1});}}>×</button></>}
         {h.kind!=='entry'&&<button disabled={busy} title={h.kind==='order'?'Отменить заявку':'Удалить защитный уровень'} onClick={()=>{if(h.kind==='order')void action('/orders/'+h.id,'DELETE');else if(h.position&&(h.kind==='sl'||h.kind==='tp'))void changeProtection(h.position,h.kind,null);}}>×</button>}

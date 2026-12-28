@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts';
 
-type Bar={high:number;low:number;close:number};
+import {TechnicalIndicators,useClosedIndicatorRows,type IndicatorBar} from './technical-indicators';
 type Key='tenkan'|'kijun'|'span_a'|'span_b'|'chikou';
 type Point={index:number;value:number;source:number};
 type Result=Record<Key,Point[]>;
@@ -10,9 +10,10 @@ const keys:Key[]=['tenkan','kijun','span_a','span_b','chikou'];
 const names:Record<Key,string>={tenkan:'Tenkan-sen',kijun:'Kijun-sen',span_a:'Senkou Span A',span_b:'Senkou Span B',chikou:'Chikou Span'};
 const defaults={tenkan:9,kijun:26,span_b:52,displacement:26};
 const defaultStyles=()=>Object.fromEntries(keys.map((key,i)=>[key,{color:['#2962ff','#ef5350','#26a69a','#ef5350','#ab47bc'][i],width:1,visible:true}])) as Record<Key,{color:string;width:number;visible:boolean}>;
-type Props={host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;rows:RefObject<Map<number,Bar>>;version:number;scope:string;fib:()=>void};
+type Props={host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;rows:RefObject<Map<number,IndicatorBar>>;version:number;scope:string;exchange:string;asOf:string;replay:boolean;fib:()=>void};
 
-export function Indicators({host,chart,prices,rows,version,scope,fib}:Props){
+export function Indicators({host,chart,prices,rows,version,scope,exchange,asOf,replay,fib}:Props){
+  const snapshot=useClosedIndicatorRows(rows,version,scope,asOf,replay);
   const [dialog,setDialog]=useState(false);
   const [settings,setSettings]=useState(false);
   const [enabled,setEnabled]=useState(false);
@@ -26,14 +27,14 @@ export function Indicators({host,chart,prices,rows,version,scope,fib}:Props){
   const canvas=useRef<HTMLCanvasElement>(null);
   const [target,setTarget]=useState<HTMLDivElement|null>(null);
   useEffect(()=>{setTarget(host.current);},[host]);
-  const data=useRef<{times:number[];result:Result;scope:string;version:number}|null>(null);
-  const display=useRef({enabled,visible,styles,cloud,opacity,scope,version});
-  display.current={enabled,visible,styles,cloud,opacity,scope,version};
+  const data=useRef<{times:number[];result:Result;scope:string;version:string}|null>(null);
+  const display=useRef({enabled,visible,styles,cloud,opacity,scope,version:snapshot.key});
+  display.current={enabled,visible,styles,cloud,opacity,scope,version:snapshot.key};
   useEffect(()=>{
     data.current=null;
     setError('');
     if(!enabled||!visible){setLoading(false);return;}
-    const entries=[...rows.current.entries()].sort((a,b)=>a[0]-b[0]).slice(-20000);
+    const entries=snapshot.entries;
     if(!entries.length){setLoading(false);return;}
     const controller=new AbortController();
     const timer=window.setTimeout(async()=>{
@@ -42,12 +43,12 @@ export function Indicators({host,chart,prices,rows,version,scope,fib}:Props){
         const response=await fetch('/api/indicators/ichimoku',{method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,body:JSON.stringify({...periods,bars:entries.map(([,bar])=>({high:bar.high,low:bar.low,close:bar.close}))})});
         if(!response.ok)throw new Error('HTTP '+response.status);
         const result:Result=await response.json();
-        if(!controller.signal.aborted)data.current={times:entries.map(([time])=>time),result,scope,version};
+        if(!controller.signal.aborted)data.current={times:entries.map(([time])=>time),result,scope,version:snapshot.key};
       }catch(e){if(!controller.signal.aborted)setError(String(e));}
       finally{if(!controller.signal.aborted)setLoading(false);}
     },80);
     return()=>{clearTimeout(timer);controller.abort();};
-  },[enabled,visible,periods,rows,version,scope]);
+  },[enabled,visible,periods,snapshot,scope]);
   useEffect(()=>{
     let frame=0,previous='';
     function render(){
@@ -106,7 +107,7 @@ export function Indicators({host,chart,prices,rows,version,scope,fib}:Props){
     frame=requestAnimationFrame(render);return()=>cancelAnimationFrame(frame);
   },[chart,prices,enabled,visible,target]);
   return <>
-    <button className="secondary indicators-button" onClick={()=>{setSettings(false);setDialog(true);}}>⌁ Индикаторы ⌄</button>
+    <TechnicalIndicators chart={chart} prices={prices} snapshot={snapshot} scope={scope} exchange={exchange} onIchimoku={()=>{setEnabled(true);setVisible(true);setSettings(true);setDialog(true);}} fib={fib}/>
     {enabled&&<div className="indicator-legend"><span>Ichimoku {periods.tenkan}/{periods.kijun}/{periods.span_b}/{periods.displacement}</span><button className="secondary" title="Настройки" onClick={()=>{setSettings(true);setDialog(true);}}>⚙</button><button className="secondary" title="Видимость" onClick={()=>setVisible(!visible)}>{visible?'◉':'○'}</button><button className="secondary" title="Удалить" onClick={()=>setEnabled(false)}>✕</button>{loading&&<small>Расчёт…</small>}{error&&<small role="alert">{error}</small>}</div>}
     {enabled&&visible&&target&&createPortal(<canvas ref={canvas} className="ichimoku-overlay" aria-hidden="true"/>,target)}
     {dialog&&<div className="replay-overlay" onClick={()=>setDialog(false)}>

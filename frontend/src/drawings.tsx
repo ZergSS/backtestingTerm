@@ -141,6 +141,8 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows,fibReq
     return x==null||y==null?null:{x,y};
   }
   function anchor(x:number,y:number):Anchor|null{
+    const {w,h}=dimensions();
+    if(x<0||y<0||x>w||y>=h)return null;
     const time=timeAt(x);
     const rawPrice=prices.current?.coordinateToPrice(y);
     if(typeof time!=='number'||rawPrice==null||!Number.isFinite(rawPrice))return null;
@@ -306,6 +308,7 @@ export function Drawings({chart,prices,instrument,mode,picking,count,rows,fibReq
   }
   function hit(p:XY){
     const {w,h}=dimensions();
+    if(p.x<0||p.y<0||p.x>w||p.y>=h)return null;
     const ordered=[...objects].reverse();
     const active=ordered.find(d=>d.id===selected);
     if(active){

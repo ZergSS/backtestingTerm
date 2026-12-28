@@ -322,6 +322,15 @@ async def extend_replay(request: Request, engine: ReplayEngine):
 
 
 from app.indicators import IchimokuRequest, ichimoku
+from app.technical.api import IndicatorRequest, calculate_indicators
+
+
+@app.post("/api/indicators/calculate")
+def calculate_technical_indicators(body: IndicatorRequest):
+    try:
+        return calculate_indicators(body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @app.post("/api/indicators/ichimoku")
