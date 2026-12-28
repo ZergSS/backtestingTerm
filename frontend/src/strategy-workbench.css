@@ -16,8 +16,8 @@
 .sw-editor-heading{margin-bottom:12px}
 .sw-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px}
 .sw-setup .sw-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
-.sw-fields input,.sw-fields select,.sw-window textarea{width:100%;min-width:0}
-.sw-window textarea{resize:vertical;font:inherit;background:#1c2738;color:#e5e7eb;border:1px solid #37465b;border-radius:4px;padding:7px}
+.sw-fields input,.sw-fields select,.sw-window textarea:not(.inputarea){width:100%;min-width:0}
+.sw-window textarea:not(.inputarea){resize:vertical;font:inherit;background:#1c2738;color:#e5e7eb;border:1px solid #37465b;border-radius:4px;padding:7px}
 .sw-window .sw-code{font:13px/1.5 monospace;white-space:pre;tab-size:4}
 .sw-check{display:flex;flex-direction:row;align-items:center;gap:5px}.sw-check input{min-height:0;accent-color:#26a69a}
 .sw-rule{padding:9px;background:#151f2f;border:1px solid #293548;border-radius:5px;display:grid;gap:6px}
@@ -53,3 +53,8 @@
 /* Bilingual metric labels can take two lines; keep numbers on one line. */
 .sw-metrics span{overflow-wrap:anywhere;line-height:1.35}
 .sw-results details .sw-table-wrap td:first-child{white-space:normal;min-width:150px;overflow-wrap:anywhere}
+
+.sw-python{min-width:0;display:grid;gap:8px}
+.sw-python-tools{border-bottom:1px solid #293548;padding-bottom:7px}
+.sw-monaco{height:clamp(340px,56vh,720px);min-width:0;width:100%;border:1px solid #37465b;border-radius:4px;overflow:hidden}
+.sw-diagnostic{text-align:left;white-space:normal;overflow-wrap:anywhere}

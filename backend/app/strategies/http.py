@@ -9,7 +9,8 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.backtest.reporting import CSV_KINDS, json_chunks, report_preview
-from app.strategies.models import ReviseStrategy, RunRequest, StrategyDraft
+from app.strategies.models import (PythonSyntaxRequest, ReviseStrategy, RunRequest, StrategyDraft,
+                                  python_syntax_diagnostic)
 from app.strategies.store import Conflict, NotFound, QueueFull
 
 router=APIRouter(prefix="/api",tags=["strategy-workbench"])
@@ -40,6 +41,12 @@ async def strategies(request:Request,limit:int=Query(100,ge=1,le=100),offset:int
 @router.post("/strategies",status_code=201)
 async def create_strategy(request:Request,body:StrategyDraft):
     return await call(service(request).store.create(body))
+
+
+@router.post("/strategies/python/validate")
+async def validate_python(body:PythonSyntaxRequest):
+    diagnostic=await asyncio.to_thread(python_syntax_diagnostic,body.source)
+    return {"valid":diagnostic is None,"diagnostics":[diagnostic] if diagnostic else []}
 
 
 @router.get("/strategies/capabilities")

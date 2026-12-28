@@ -132,6 +132,21 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             PythonDraft(kind="python",name="Invalid",source="def broken(: pass")
 
+    async def test_python_syntax_diagnostic_is_parse_only_without_broker(self):
+        api=FastAPI(); api.state.strategy_service=self.service; api.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api),base_url="http://test") as client:
+            response=await client.post("/api/strategies/python/validate",
+                                       json={"source":"raise RuntimeError('must never execute')"})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.json(),{"valid":True,"diagnostics":[]})
+            result=(await client.post("/api/strategies/python/validate",
+                json={"source":"# header\ndef broken(: pass"})).json()
+            self.assertFalse(result["valid"])
+            self.assertEqual(result["diagnostics"][0]["line"],2)
+            self.assertGreaterEqual(result["diagnostics"][0]["column"],1)
+            self.assertEqual((await client.post("/api/strategies/python/validate",
+                json={"source":"a"*65537})).status_code,422)
+
     async def test_python_queue_uses_immutable_revision_and_broker_only(self):
         from pathlib import Path
         from hashlib import sha256

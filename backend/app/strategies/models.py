@@ -20,6 +20,25 @@ class VisualDraft(FrozenModel):
         return self.definition.name
 
 
+def python_syntax_diagnostic(source: str):
+    """Parse only; never import, evaluate or execute user code."""
+    try:
+        ast.parse(source, filename="strategy.py")
+    except SyntaxError as exc:
+        line=max(1,exc.lineno or 1)
+        column=max(1,exc.offset or 1)
+        return {"message":exc.msg,"line":line,"column":column,
+                "end_line":max(line,exc.end_lineno or line),
+                "end_column":max(1,exc.end_offset or column+1)}
+    except (ValueError,RecursionError):
+        return {"message":"Invalid Python source","line":1,"column":1,"end_line":1,"end_column":2}
+    return None
+
+
+class PythonSyntaxRequest(FrozenModel):
+    source: str = Field(max_length=65536)
+
+
 class PythonDraft(FrozenModel):
     kind: Literal["python"]
     name: str = Field(min_length=1,max_length=100)
@@ -35,12 +54,9 @@ class PythonDraft(FrozenModel):
     @model_validator(mode="after")
     def check_syntax(self):
         # Syntax only, never compile/execute/import user source here.
-        try:
-            ast.parse(self.source,filename="strategy.py")
-        except (SyntaxError,ValueError,RecursionError) as exc:
-            if isinstance(exc,SyntaxError):
-                raise ValueError(f"Python syntax at line {exc.lineno}: {exc.msg}") from exc
-            raise ValueError("Invalid Python source") from exc
+        diagnostic=python_syntax_diagnostic(self.source)
+        if diagnostic:
+            raise ValueError(f"Python syntax at line {diagnostic['line']}: {diagnostic['message']}")
         return self
 
 
