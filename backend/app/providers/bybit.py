@@ -5,6 +5,7 @@ import httpx
 from app.models.market import Candle, Exchange, Timeframe
 from app.providers.base import Instrument, ProviderError
 from app.providers.bybit_trades import archive_candles
+from app.providers.network import is_tls_failure
 
 INTERVALS = {
     Timeframe.M1: "1", Timeframe.M5: "5", Timeframe.M15: "15",
@@ -32,15 +33,31 @@ class BybitProvider:
         self.client = client
 
     async def _get(self, path: str, params: dict) -> dict:
+        # Report safe diagnostic metadata, not URLs with query strings, response
+        # bodies or arbitrary upstream messages (these may contain secrets).
+        endpoint = f"{self.client.base_url.host or 'unknown host'}{path}"
         try:
             response = await self.client.get(path, params=params)
             response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            raise ProviderError(f"Bybit HTTP {status}, endpoint={endpoint}") from exc
+        except httpx.RequestError as exc:
+            reason = "TLS/certificate verification failure" if is_tls_failure(exc) else type(exc).__name__
+            raise ProviderError(f"Bybit connection error ({reason}), endpoint={endpoint}") from exc
+
+        try:
             payload = response.json()
-            if payload["retCode"] != 0:
-                raise ProviderError(f"Bybit error {payload['retCode']}")
-            return payload["result"]
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-            raise ProviderError("Invalid or unavailable Bybit response") from exc
+        except (ValueError, UnicodeError) as exc:
+            raise ProviderError(f"Bybit invalid JSON, endpoint={endpoint}") from exc
+        if not isinstance(payload, dict) or type(payload.get("retCode")) is not int:
+            raise ProviderError(f"Bybit invalid response (missing/invalid retCode), endpoint={endpoint}")
+        if payload["retCode"] != 0:
+            raise ProviderError(f"Bybit error {payload['retCode']}, endpoint={endpoint}")
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            raise ProviderError(f"Bybit invalid response (missing/invalid result), endpoint={endpoint}")
+        return result
 
     async def get_instruments(self, market: str) -> list[Instrument]:
         if market not in MARKETS:
@@ -109,3 +126,4 @@ class BybitProvider:
             if len(rows) < KLINE_PAGE_SIZE:
                 break
         return [candles[key] for key in sorted(candles)]
+

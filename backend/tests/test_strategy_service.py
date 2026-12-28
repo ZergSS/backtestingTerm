@@ -123,6 +123,30 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
         self.assertNotIn("report_gzip",done)
         self.assertNotIn("curve",done["summary"]["statistics"])
 
+    async def test_provider_failure_preserved_and_next_run_succeeds(self):
+        from app.providers.bybit import BybitProvider
+
+        async def unavailable(body):
+            async with httpx.AsyncClient(
+                base_url="https://api.bybit.com",
+                transport=httpx.MockTransport(lambda r: httpx.Response(403, text="hidden")),
+            ) as client:
+                await BybitProvider(client)._get("/v5/market/kline", {})
+
+        self.service.prepare=unavailable
+        row=await self.store.create(visual())
+        self.service.start()
+        job=await self.service.enqueue(request(row["id"]))
+        failed=await await_status(self.store,job["id"])
+        self.assertEqual(failed["status"],"failed")
+        self.assertEqual(failed["processed_bars"],0)
+        self.assertEqual(failed["error"],"Bybit HTTP 403, endpoint=api.bybit.com/v5/market/kline")
+        with self.assertRaises(Conflict):
+            await self.store.artifact(job["id"],"report")
+        self.service.prepare=prepare
+        next_job=await self.service.enqueue(request(row["id"]))
+        self.assertEqual((await await_status(self.store,next_job["id"]))["status"],"completed")
+
     async def test_cancel_preparing_and_recovery(self):
         started=asyncio.Event()
         async def slow(body):
