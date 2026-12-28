@@ -42,6 +42,13 @@ async def create_strategy(request:Request,body:StrategyDraft):
     return await call(service(request).store.create(body))
 
 
+@router.get("/strategies/capabilities")
+async def capabilities(request:Request):
+    runner=service(request)
+    return {"python_configured":runner.broker_socket is not None,
+            "python_enabled":runner.python_available()}
+
+
 @router.get("/strategies/{key}")
 async def get_strategy(request:Request,key:str):
     return await call(service(request).store.get(key))

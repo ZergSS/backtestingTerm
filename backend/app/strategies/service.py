@@ -3,6 +3,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 import json
 import logging
+from pathlib import Path
 from threading import Event
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -11,7 +12,9 @@ from app.backtest.data import BacktestInput
 from app.backtest.reporting import CSV_KINDS, _json_value, build_report, json_chunks, report_preview
 from app.strategies.artifacts import pack_chunks, pack_csv, pack_input
 from app.backtest.runner import BacktestCancelled
-from app.strategies.models import RunRequest
+from app.strategies.models import PythonDraft, RunRequest
+from app.strategies.isolated.host import run_isolated
+from app.strategies.isolated.protocol import SandboxError
 from app.strategies.store import StrategyStore
 from app.strategies.visual import VisualStrategyDefinition, run_visual
 
@@ -35,7 +38,10 @@ def make_artifacts(result,event):
 
 
 class StrategyService:
-    def __init__(self,store:StrategyStore,prepare:Callable[[RunRequest],Awaitable[BacktestInput]],capacity=4):
+    def __init__(self,store:StrategyStore,prepare:Callable[[RunRequest],Awaitable[BacktestInput]],capacity=4,*,broker_socket=None):
+        self.broker_socket=Path(broker_socket) if broker_socket else None
+        if self.broker_socket is not None and not self.broker_socket.is_absolute():
+            raise ValueError("Strategy broker socket path must be absolute")
         self.store,self.prepare,self.capacity=store,prepare,capacity
         self.wake=asyncio.Event()
         self.stopping=False
@@ -58,8 +64,15 @@ class StrategyService:
             await self.worker
             self.worker=None
 
+    def python_available(self):
+        # Existence is only an availability hint, never a successful handshake.
+        try:
+            return self.broker_socket is not None and self.broker_socket.is_socket()
+        except OSError:
+            return False
+
     async def enqueue(self,request):
-        row=await self.store.enqueue(request,self.capacity)
+        row=await self.store.enqueue(request,self.capacity,allow_python=self.python_available())
         self.wake.set()
         return row
 
@@ -113,7 +126,15 @@ class StrategyService:
             # A cancellation may have landed between claim and setting current_id.
             if (await self.store.get_run(key))["cancel_requested"]: raise BacktestCancelled()
             request=RunRequest.model_validate(row["request"])
-            definition=VisualStrategyDefinition.model_validate(row["draft"]["definition"])
+            python=row["draft"]["kind"]=="python"
+            if python:
+                if not self.python_available():
+                    raise SandboxError("Python isolated runner broker unavailable")
+                definition=PythonDraft.model_validate(row["draft"])
+                if definition.signal_timeframe.value=="30s":
+                    raise ValueError("30s signals require 30s base history")
+            else:
+                definition=VisualStrategyDefinition.model_validate(row["draft"]["definition"])
             self.preparation=asyncio.create_task(self.prepare(request))
             try:
                 inputs=await self.preparation
@@ -129,8 +150,19 @@ class StrategyService:
                 key,"preparing","running",input_gzip=snapshot,total_bars=total),event)
             del snapshot
             def progress(n): self.processed=n
-            task=asyncio.create_task(asyncio.to_thread(run_visual,inputs,definition,
-                                                       cancelled=event.is_set,progress=progress))
+            if python:
+                # The only Python execution path from HTTP is the configured Unix broker.
+                # Never call the local Docker CLI or trust a client-supplied path.
+                if self.broker_socket is None:
+                    raise SandboxError("Python isolated runner broker unavailable")
+                work=asyncio.to_thread(run_isolated,inputs,definition.source,
+                    signal_timeframe=definition.signal_timeframe,
+                    require_full_coverage=definition.require_full_coverage,
+                    broker_socket=self.broker_socket,cancelled=event.is_set,progress=progress)
+            else:
+                work=asyncio.to_thread(run_visual,inputs,definition,
+                    cancelled=event.is_set,progress=progress)
+            task=asyncio.create_task(work)
             # Wait for the trusted CPU task even if progress persistence fails.
             try:
                 saved=0
@@ -160,7 +192,7 @@ class StrategyService:
             # Expected validation/provider messages are useful. Unexpected internals
             # are logged server-side rather than leaking URLs, filesystem or secrets.
             from app.providers.base import ProviderError
-            if isinstance(exc,(ValueError,ProviderError)):
+            if isinstance(exc,(ValueError,ProviderError,SandboxError)):
                 message=str(exc)
             else:
                 log.exception("Strategy run %s failed",key)

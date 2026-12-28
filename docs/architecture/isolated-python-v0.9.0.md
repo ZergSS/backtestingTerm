@@ -141,6 +141,69 @@ RUN_DIR=$(mktemp -d /tmp/zergs-runner.XXXXXX)
 uv run python -m app.strategies.isolated.broker --socket "$RUN_DIR/runner.sock"
 ```
 
-Для этой итерации API и UI по-прежнему не разрешают запуск Python.
-После приёмки Unix-socket smoke подключаем к существующей персистентной
-очереди отдельный opt-in transport с возможностью отмены и отчётами.
+На предыдущем шаге API и UI сохраняли запрет Python до приёмки брокера.
+Unix-socket smoke принят оператором: все PASS, включая отмену, следующий
+запуск и удаление сокета; контейнеров не осталось.
+
+## 9.1.3 — очередь, API и опциональный запуск из интерфейса
+
+Используется прежняя персистентная очередь с единственным исполнителем,
+лимитом 4 активных заданий, неизменяемой ревизией, прогрессом, отменой,
+замороженным историческим входом и теми же JSON/CSV-отчётами. Для Python
+исходник берётся только из сохранённой ревизии, а путь брокера — из
+операторской переменной `STRATEGY_BROKER_SOCKET`, никогда из запроса.
+Веб-сервис не запускает Docker напрямую и не исполняет исходник при
+отсутствии брокера. Ошибка sandbox становится failed, отмена — cancelled,
+готовый отчёт допускается лишь после подтверждения удаления контейнера.
+Работает прежний SDK с одной локально определённой реализацией
+SignalStrategy. Параметры пока задаются в коде; UI для отдельных параметров
+и Monaco Editor — следующие этапы. Базовые данные 1m, поэтому 30s сигналы
+отклоняются. Общие правила учёта виртуальных сделок действуют и для Python.
+
+`GET /api/strategies/capabilities` возвращает `python_configured` и
+`python_enabled` (путь настроен и виден как Unix-сокет; не проверка
+успешного Docker handshake). Интерфейс обновляет доступность каждые 5 с.
+Если брокер отключился после постановки задания, запуск завершится
+понятной ошибкой. Обычный compose оставляет Python выключенным, визуальные
+стратегии доступны всегда.
+
+### Локальная приёмка с Docker Compose
+
+Терминал 1, из корня:
+
+```bash
+install -d -m 700 "$HOME/.local/run/zergs-strategy"
+cd backend
+uv run python -m app.strategies.isolated.broker \
+  --socket "$HOME/.local/run/zergs-strategy/runner.sock"
+```
+
+Оставить процесс работающим. Терминал 2, из корня:
+
+```bash
+export STRATEGY_BROKER_DIR="$HOME/.local/run/zergs-strategy"
+docker compose -f compose.yaml -f compose.python.yaml up -d --build backend frontend
+curl -fsS http://127.0.0.1:8005/api/strategies/capabilities
+(cd backend && uv run pytest -q)
+(cd frontend && npm test && npm run build)
+OUT=$(mktemp -d /tmp/python-backtest.XXXXXX)
+(cd backend && uv run python -m benchmarks.strategy_service_smoke \
+  --kind python --exchange moex --date 2025-12-01 --report-dir "$OUT")
+docker ps -a --filter label=zergs.strategy.sandbox=1
+```
+
+В опциональном compose только приватная директория сокета монтируется
+в backend read-only; Docker socket, токены и база не передаются sandbox.
+Требуется локальная Linux-конфигурация Docker, имеющая доступ к сокету
+оператора (текущий backend-образ запускается с root внутри контейнера).
+Если user namespace / rootless / SELinux блокирует доступ, не делать
+сокет или каталог публичным — остановиться и настроить разрешения
+для конкретного доверенного backend. Не выставлять брокер в сеть.
+Обычный compose без overlay возвращает визуальный режим:
+`docker compose -f compose.yaml up -d --force-recreate backend`.
+
+API smoke проверяет успешный виртуальный round-trip, идентификатор
+исполнителя, hash сохранённого исходника, отчёт и exports. Для первого
+запуска рекомендуется 1 торговый день; лимит истории до 2 лет сохраняется,
+но Python-обработка ограничена 900 секундами и не гарантирует завершение
+любого длинного или сложного прогона.

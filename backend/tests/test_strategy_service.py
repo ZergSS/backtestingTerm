@@ -132,6 +132,98 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             PythonDraft(kind="python",name="Invalid",source="def broken(: pass")
 
+    async def test_python_queue_uses_immutable_revision_and_broker_only(self):
+        from pathlib import Path
+        from hashlib import sha256
+        from unittest.mock import patch
+        from app.backtest.data import StrategySpec
+        from app.strategies.sdk import SignalStrategy, run_strategy
+        from app.strategies.isolated.protocol import SandboxError
+        original=PythonDraft(kind="python",name="Code",source="class Old: pass",
+                             signal_timeframe="1m",require_full_coverage=True)
+        row=await self.store.create(original)
+        await self.store.revise(row["id"],1,PythonDraft(kind="python",name="New",
+            source="class New: pass",signal_timeframe="5m"))
+        self.service.broker_socket=Path(self.temp.name)/"runner.sock"
+        self.service.python_available=lambda:True
+        seen=[]
+        def fixed_runner(inputs,source,**kwargs):
+            seen.append((source,kwargs))
+            return run_strategy(inputs,SignalStrategy,signal_timeframe=kwargs["signal_timeframe"],
+                require_full_coverage=kwargs["require_full_coverage"],
+                strategy_spec=StrategySpec.from_parameters("isolated-python","1",{
+                    "source_sha256":sha256(source.encode()).hexdigest(),"image_id":"sha256:"+"a"*64}),
+                cancelled=kwargs["cancelled"],progress=kwargs["progress"])
+        api=FastAPI(); api.state.strategy_service=self.service; api.include_router(router)
+        self.service.start()
+        with patch("app.strategies.service.run_isolated",side_effect=fixed_runner):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api),base_url="http://test") as client:
+                self.assertEqual((await client.get("/api/strategies/capabilities")).json(),
+                                 {"python_configured":True,"python_enabled":True})
+                response=await client.post("/api/backtests",json=request(row["id"]).model_dump(mode="json"))
+                self.assertEqual(response.status_code,202)
+                job=response.json()
+                done=await await_status(self.store,job["id"])
+                self.assertEqual(done["status"],"completed",done)
+                result=(await client.get(f"/api/backtests/{job['id']}/report")).json()
+                self.assertEqual(result["metadata"]["strategy_name"],"isolated-python")
+                self.assertEqual(result["metadata"]["strategy_parameters"]["source_sha256"],
+                                 sha256(original.source.encode()).hexdigest())
+                self.assertEqual((await client.get(f"/api/backtests/{job['id']}/export/trades")).status_code,200)
+        source,kwargs=seen[0]
+        self.assertEqual(source,original.source)
+        self.assertEqual(kwargs["broker_socket"],self.service.broker_socket)
+        self.assertEqual(kwargs["signal_timeframe"].value,"1m")
+        self.assertTrue(kwargs["require_full_coverage"])
+
+    async def test_python_disabled_after_queue_fails_without_execution(self):
+        from unittest.mock import patch
+        row=await self.store.create(PythonDraft(kind="python",name="Code",source="raise RuntimeError()"))
+        job=await self.store.enqueue(request(row["id"]),allow_python=True)
+        with patch("app.strategies.service.run_isolated") as forbidden:
+            self.service.start()
+            done=await await_status(self.store,job["id"])
+            self.assertEqual(done["status"],"failed")
+            self.assertIn("broker unavailable",done["error"])
+            forbidden.assert_not_called()
+        with self.assertRaises(Conflict): await self.store.artifact(job["id"],"report")
+
+    async def test_python_failure_and_cancellation_preserve_next_visual_job(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from time import sleep
+        from app.strategies.isolated.protocol import SandboxError
+        self.service.broker_socket=Path(self.temp.name)/"runner.sock"
+        self.service.python_available=lambda:True
+        row=await self.store.create(PythonDraft(kind="python",name="Code",source="class Code: pass"))
+        started=Event()
+        def waiting_runner(inputs,source,**kwargs):
+            started.set()
+            while not kwargs["cancelled"](): sleep(.01)
+            raise BacktestCancelled()
+        self.service.start()
+        with patch("app.strategies.service.run_isolated",side_effect=SandboxError("Strategy response time limit exceeded")):
+            job=await self.service.enqueue(request(row["id"]))
+            failed=await await_status(self.store,job["id"])
+            self.assertEqual(failed["status"],"failed")
+            self.assertIn("time limit",failed["error"])
+            with self.assertRaises(Conflict): await self.store.artifact(job["id"],"report")
+        with patch("app.strategies.service.run_isolated",side_effect=waiting_runner):
+            job=await self.service.enqueue(request(row["id"]))
+            self.assertTrue(await asyncio.to_thread(started.wait,3))
+            await self.service.cancel(job["id"])
+            self.assertEqual((await await_status(self.store,job["id"]))["status"],"cancelled")
+            with self.assertRaises(Conflict): await self.store.artifact(job["id"],"report")
+        visual_row=await self.store.create(visual())
+        job=await self.service.enqueue(request(visual_row["id"]))
+        self.assertEqual((await await_status(self.store,job["id"]))["status"],"completed")
+
+    async def test_python_30s_rejected_for_one_minute_history(self):
+        row=await self.store.create(PythonDraft(kind="python",name="Code",source="class Code: pass",
+                                               signal_timeframe="30s"))
+        with self.assertRaisesRegex(Conflict,"30s"):
+            await self.store.enqueue(request(row["id"]),allow_python=True)
+
     async def test_worker_report_input_and_exports(self):
         row=await self.store.create(visual())
         self.service.start()

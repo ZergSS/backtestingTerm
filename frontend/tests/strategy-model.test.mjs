@@ -69,3 +69,13 @@ test('one-day shortcut creates exclusive end and declines future ranges',()=>{
   assert.equal(run.start,'2025-12-01T00:00:00.000Z');
   assert.equal(run.end,'2025-12-02T00:00:00.000Z');
 });
+
+test('Python run references saved revision, not source or runner options',()=>{
+  const s=scenario();
+  const run=makeRun('a'.repeat(32),3,s);
+  assert.equal(run.revision,3);
+  assert.equal(run.instrument.symbol,'SBER');
+  assert.equal('source' in run,false);
+  assert.equal('broker_socket' in run,false);
+  assert.throws(()=>makeRun('a'.repeat(32),3,{...s,end:s.start}),/Конец должен быть позже/);
+});

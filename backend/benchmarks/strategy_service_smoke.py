@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--base-url",default="http://127.0.0.1:8005")
     parser.add_argument("--exchange",choices=("bybit","moex"),required=True)
     parser.add_argument("--date",type=date.fromisoformat,required=True)
+    parser.add_argument("--kind",choices=("visual","python"),default="visual")
     parser.add_argument("--timeout",type=float,default=300)
     parser.add_argument("--report-dir",type=Path)
     args=parser.parse_args()
@@ -38,7 +39,31 @@ def main():
             if result.is_error:
                 raise RuntimeError(f"{result.status_code} {result.text[:1000]}")
             return result
-        strategy=call("POST","/api/strategies",json={"kind":"visual","definition":definition}).json()
+        if args.kind=="python":
+            capabilities=call("GET","/api/strategies/capabilities").json()
+            if not capabilities.get("python_enabled"):
+                raise RuntimeError("Python broker not enabled; check opt-in compose and host socket")
+            margin="10000" if moex else "1000"
+            source=f"""from decimal import Decimal
+from app.strategies.sdk import SignalStrategy, OrderRequest, Submit, Close
+
+class RoundTrip(SignalStrategy):
+    def __init__(self, environment):
+        super().__init__(environment)
+        self.submitted = False
+
+    def on_signal(self, context):
+        if context.account.positions:
+            return [Close(position_id=p.id) for p in context.account.positions if not p.close_pending]
+        if not self.submitted:
+            self.submitted = True
+            return [Submit(request=OrderRequest(side="long", margin=Decimal("{margin}")))]
+"""
+            draft={"kind":"python","name":f"Python API smoke {args.exchange} {uuid4().hex[:6]}",
+                   "source":source,"signal_timeframe":"5m"}
+        else:
+            draft={"kind":"visual","definition":definition}
+        strategy=call("POST","/api/strategies",json=draft).json()
         payload=dict(strategy_id=strategy["id"],revision=1,
             instrument=dict(exchange=args.exchange,market="shares" if moex else "linear",
                             symbol="SBER" if moex else "BTCUSDT"),
@@ -64,6 +89,14 @@ def main():
             raise TimeoutError(f"Run {key} still in progress; consult /api/backtests/{key}")
         report=call("GET",f"/api/backtests/{key}/report").json()
         assert report["metadata"]["input_id"]==job["summary"]["metadata"]["input_id"]
+        if args.kind=="python":
+            from hashlib import sha256
+            meta=report["metadata"]
+            assert meta["strategy_name"]=="isolated-python",meta
+            assert meta["strategy_parameters"]["source_sha256"]==sha256(source.encode()).hexdigest()
+            assert meta["strategy_parameters"]["image_id"].startswith("sha256:")
+            assert len(report["trades"])==1,"Expected one completed virtual round-trip"
+            print("PASS: persisted Python revision, source digest, runner image and one virtual trade")
         print(f"Trades: {len(report['trades'])}; Equity: {report['account']['final_equity']}; "
               f"input: {report['metadata']['input_id']}")
         if args.report_dir:

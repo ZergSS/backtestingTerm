@@ -89,7 +89,7 @@ export function endAfterDays(start:string,days:number,now=Date.now()):string|nul
   const to=new Date(+from+days*DAY_MS);
   return +to<=now?to.toISOString().slice(0,16):null;
 }
-export function makeRun(id:string,revision:number,scenario:Scenario,definition:Definition) {
+export function makeRun(id:string,revision:number,scenario:Scenario,definition?:Definition) {
   const {exchange,market,symbol,config}=scenario;
   if(!symbol.trim())throw Error('Введите тикер.');
   const period=validatePeriod(scenario);
@@ -97,8 +97,8 @@ export function makeRun(id:string,revision:number,scenario:Scenario,definition:D
   const {from,to,warm}=period;
   const numeric=Object.entries(config);
   for(const [key,value] of numeric)if(!value.trim()||!Number.isFinite(Number(value)))throw Error('Заполните числовой параметр: '+key);
-  if(market==='spot'&&(definition.short_entry||definition.risk.leverage!==1))throw Error('Спот: только Long и плечо 1.');
-  if(market==='futures'&&definition.risk.leverage!==1)throw Error('Фьючерсы MOEX: плечо 1, укажите ГО и стоимость шага.');
-  if(Number(config.max_leverage)<definition.risk.leverage)throw Error('Плечо стратегии больше лимита счёта.');
+  if(definition&&market==='spot'&&(definition.short_entry||definition.risk.leverage!==1))throw Error('Спот: только Long и плечо 1.');
+  if(definition&&market==='futures'&&definition.risk.leverage!==1)throw Error('Фьючерсы MOEX: плечо 1, укажите ГО и стоимость шага.');
+  if(definition&&Number(config.max_leverage)<definition.risk.leverage)throw Error('Плечо стратегии больше лимита счёта.');
   return {strategy_id:id,revision,instrument:{exchange,market,symbol:symbol.trim().toUpperCase(),base_timeframe:'1m'},start:from.toISOString(),end:to.toISOString(),warmup_start:warm.toISOString(),config};
 }

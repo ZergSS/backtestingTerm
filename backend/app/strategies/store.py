@@ -127,7 +127,7 @@ class StrategyStore:
                                       .values(archived=True,updated_at=now()))
             if result.rowcount!=1: raise NotFound("Strategy not found")
 
-    async def enqueue(self,request:RunRequest,capacity=4):
+    async def enqueue(self,request:RunRequest,capacity=4,*,allow_python=False):
         async with self.engine.begin() as conn:
             # Serialize queue-capacity checks in PostgreSQL, even with concurrent requests.
             if conn.dialect.name=="postgresql":
@@ -138,18 +138,24 @@ class StrategyStore:
                 .with_for_update())).mappings().one_or_none()
             if row is None: raise NotFound("Strategy revision not found")
             if row["archived"]: raise Conflict("Strategy is archived")
-            if row["payload"]["kind"]!="visual":
-                raise Conflict("Python editor execution requires the isolated runner (not enabled yet)")
-            from app.strategies.visual import VisualStrategyDefinition
-            definition=VisualStrategyDefinition.model_validate(row["payload"]["definition"])
-            if definition.signal_timeframe.value=="30s":
-                raise Conflict("30s signals require 30s base history")
-            if request.instrument.market=="spot" and (definition.short_entry or definition.risk.leverage!=1):
-                raise Conflict("Spot strategies must be long-only with leverage 1")
-            if request.instrument.market=="futures" and definition.risk.leverage!=1:
-                raise Conflict("MOEX futures use contract guarantee margin, not leverage")
-            if definition.risk.leverage>request.config.max_leverage:
-                raise Conflict("Strategy leverage exceeds account limit")
+            if row["payload"]["kind"]=="python":
+                if not allow_python:
+                    raise Conflict("Python execution requires the isolated runner broker (not available)")
+                from app.strategies.models import PythonDraft
+                draft=PythonDraft.model_validate(row["payload"])
+                if draft.signal_timeframe.value=="30s":
+                    raise Conflict("30s signals require 30s base history")
+            else:
+                from app.strategies.visual import VisualStrategyDefinition
+                definition=VisualStrategyDefinition.model_validate(row["payload"]["definition"])
+                if definition.signal_timeframe.value=="30s":
+                    raise Conflict("30s signals require 30s base history")
+                if request.instrument.market=="spot" and (definition.short_entry or definition.risk.leverage!=1):
+                    raise Conflict("Spot strategies must be long-only with leverage 1")
+                if request.instrument.market=="futures" and definition.risk.leverage!=1:
+                    raise Conflict("MOEX futures use contract guarantee margin, not leverage")
+                if definition.risk.leverage>request.config.max_leverage:
+                    raise Conflict("Strategy leverage exceeds account limit")
             count=(await conn.execute(sa.select(sa.func.count()).select_from(runs)
                 .where(runs.c.status.in_(ACTIVE)))).scalar_one()
             if count>=capacity: raise QueueFull("Backtest queue is full")
