@@ -159,6 +159,14 @@ def test_native_parameters_are_forwarded_in_sandbox_and_change_identity(monkeypa
         assert holdout.input_id==train.input_id and holdout.holdout.input_id==forward.input_id
         verify=run_native(forward,definition(),broker_socket="/unused",parameters=direct.parameters_at(holdout.ranking[0]))
         assert verify.run_id==holdout.holdout.trial.run_id
+        from app.strategies.optimization import WalkForwardSpec
+        walk=direct.model_copy(update={"walk_forward":WalkForwardSpec(train_minutes=9,test_minutes=8)})
+        seen.clear()
+        with patch.object(NativeSession,"optimize",screened):
+            wf=optimize_python(longer,definition(),walk,broker_socket="/unused").walk_forward_result
+        assert len(wf.windows)==2
+        assert seen==[int((w.holdout.start-MIN).timestamp()) for w in wf.windows]
+        assert all(w.native_result is not None and w.holdout.trial.index==w.ranking[0] for w in wf.windows)
         with pytest.raises(ValueError,match="Unknown numeric"):
             run_native(frozen,definition(),broker_socket="/unused",parameters={"unknown":1})
         with pytest.raises(ValueError,match="Integer"):

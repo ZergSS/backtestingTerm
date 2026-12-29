@@ -1,5 +1,5 @@
 """Sequential bounded optimization; the API never imports user code."""
-from decimal import Decimal, Context, ROUND_HALF_EVEN, localcontext
+from decimal import Context, ROUND_HALF_EVEN, localcontext
 from time import monotonic
 from typing import Literal
 
@@ -14,16 +14,10 @@ from app.strategies.isolated.native_host import run_native, NativeRun, optimize_
 from app.strategies.isolated.protocol import SandboxError
 from app.strategies.models import PythonDraft
 from app.strategies.optimization import (OptimizationResult, PythonOptimizationSpec,
-                                         Trial, HoldoutResult, split_inputs, complete_holdout, rank_trials, score_trial)
+                                         Trial, HoldoutResult, WalkForwardResult, NativeOptimizationSummary, split_inputs, complete_holdout, rank_trials, score_trial)
 
 MAX_PYTHON_BAR_EVALUATIONS = 2_000_000
 MAX_PYTHON_SECONDS = 900
-
-
-class NativeOptimizationSummary(FrozenModel):
-    version: Literal["0.6.6"]
-    scores: tuple[Decimal | None, ...]
-    best_index: int | None
 
 
 class PythonOptimizationResult(FrozenModel):
@@ -36,15 +30,19 @@ class PythonOptimizationResult(FrozenModel):
     ranking: tuple[int, ...]
     native_result: NativeOptimizationSummary | None = None
     holdout: HoldoutResult | None = None
+    walk_forward_result: WalkForwardResult | None = None
 
 
 RESULT_ADAPTER = TypeAdapter(PythonOptimizationResult | OptimizationResult)
 
 
 def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpec, *,
-                    broker_socket, cancelled=None, progress=None):
+                    broker_socket, cancelled=None, progress=None, deadline=None):
     if broker_socket is None:
         raise SandboxError("Python isolated runner broker unavailable")
+    if spec.walk_forward is not None:
+        from app.strategies.walk_forward import optimize_walk_forward
+        return optimize_walk_forward(inputs,definition,spec,broker_socket=broker_socket,cancelled=cancelled,progress=progress)
     indices=spec.indices()
     native=spec.optimizer=="native"
     if native and definition.engine!="backtesting":
@@ -57,7 +55,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
     total=len(indices)+int(validation is not None)
     if len(inputs.dataset.candles)*evaluations+(len(validation.dataset.candles) if validation else 0)>MAX_PYTHON_BAR_EVALUATIONS:
         raise ValueError("Python optimization exceeds candle-evaluation budget")
-    deadline=monotonic()+MAX_PYTHON_SECONDS
+    deadline=monotonic()+MAX_PYTHON_SECONDS if deadline is None else deadline
 
     def check():
         if cancelled and cancelled():

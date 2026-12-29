@@ -530,6 +530,48 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
                 self.assertEqual(datetime.fromisoformat(run["request"]["end"]),datetime.fromisoformat(report["metadata"]["end"]))
             self.assertEqual(len(calls),1)
 
+    async def test_walk_forward_http_replays_window_train_and_holdout(self):
+        from app.strategies.optimization import WalkForwardSpec
+        calls=[]
+        async def counted(body):
+            calls.append(body)
+            return await prepare(body)
+        self.service.prepare=counted
+        row=await self.store.create(visual())
+        body=OptimizationRequest(run=request(row["id"]),spec=OptimizationSpec(
+            axes=(ParameterAxis(field="margin",values=(5,10)),),
+            walk_forward=WalkForwardSpec(train_minutes=2,test_minutes=2),min_trades=0))
+        app=FastAPI();app.state.strategy_service=self.service;app.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+            response=await client.post("/api/optimizations",json=body.model_dump(mode="json"))
+            self.assertEqual(response.status_code,202,response.text)
+            job=response.json()["id"]
+            self.service.start()
+            done=await await_status(self.store,job,kind="optimization")
+            self.assertEqual(done["status"],"completed",done)
+            self.assertEqual(done["processed_bars"],6)
+            self.assertEqual(done["summary"]["walk_forward"]["window_count"],2)
+            path=f"/api/optimizations/{job}"
+            result=(await client.get(path+"/report")).json()
+            full=BacktestInput.model_validate_json((await client.get(path+"/export/input")).content)
+            self.assertEqual(full.input_id,result["input_id"])
+            self.assertEqual((await client.post(path+"/trials/0/backtest")).status_code,409)
+            self.assertEqual((await client.post(path+"/trials/0/backtest?window=9")).status_code,404)
+            for w in result["walk_forward_result"]["windows"]:
+                best=w["ranking"][0]
+                self.assertEqual((await client.post(path+f"/trials/{1-best}/backtest?window={w['index']}&segment=holdout")).status_code,409)
+                for segment,expected_id,trial in (("training",w["input_id"],w["trials"][best]),
+                    ("holdout",w["holdout"]["input_id"],w["holdout"]["trial"])):
+                    picked=await client.post(path+f"/trials/{best}/backtest?window={w['index']}&segment={segment}")
+                    self.assertEqual(picked.status_code,202,picked.text)
+                    key=picked.json()["id"]
+                    finished=await await_status(self.store,key)
+                    self.assertEqual(finished["status"],"completed",finished)
+                    report=(await client.get(f"/api/backtests/{key}/report")).json()
+                    self.assertEqual(report["metadata"]["input_id"],expected_id)
+                    self.assertEqual(report["metadata"]["run_id"],trial["run_id"])
+            self.assertEqual(len(calls),1)
+
     async def test_optimization_shared_capacity_validation_and_queued_cancel(self):
         row=await self.store.create(visual())
         req=request(row["id"])

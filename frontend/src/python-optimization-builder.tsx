@@ -1,3 +1,4 @@
+import {WalkForwardFields} from "./walk-forward-fields";
 import {useState} from 'react';
 import {metricLabels} from './metric-labels';
 import {errorText} from './strategy-api';
@@ -28,12 +29,14 @@ export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dir
         <label>Мин. закрытых сделок<input type="number" min={0} max={1_000_000} step={1} value={form.minTrades} onChange={e=>patch({minTrades:e.target.value})}/></label>
         {form.method==="random"&&<label>Случайное зерно (Seed)<input type="number" min={0} max={2**32-1} step={1} value={form.seed} onChange={e=>patch({seed:e.target.value})}/></label>}
       </div>
-      <div className="sw-fields">
+      <WalkForwardFields value={form.walkForward} onChange={walkForward=>patch({walkForward,holdoutStart:""})}/>
+      {!form.walkForward&&<>      <div className="sw-fields">
         <label>Начало Out-of-Sample (UTC, необязательно)<input value={form.holdoutStart??""} onChange={e=>patch({holdoutStart:e.target.value})} placeholder="ГГГГ-ММ-ДД ЧЧ:ММ"/></label>
         <button type="button" className="secondary" onClick={()=>patch({holdoutStart:defaultHoldout(scenario)})}>Разделить 70 / 30</button>
         <button type="button" className="secondary" disabled={!form.holdoutStart} onClick={()=>patch({holdoutStart:""})}>Только In-Sample</button>
       </div>
       {form.holdoutStart&&<p className="sw-note">Подбор до указанной даты. После неё — независимая проверка только победителя платформы, с новым счётом.</p>}
+</>}
       <div className="sw-row"><h3>Python-параметры</h3><button type="button" className="secondary" disabled={form.axes.length>=MAX_AXES} onClick={()=>patch({axes:[...form.axes,newPythonAxis()]})}>+ Параметр</button></div>
       {form.axes.map((axis,i)=><div className="sw-opt-axis" key={i}>
         <div className="sw-fields"><label>Имя параметра<input aria-label={"Имя параметра "+(i+1)} value={axis.target} placeholder="period" onChange={e=>change(i,{target:e.target.value})}/></label>
@@ -47,6 +50,7 @@ export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dir
     </fieldset>
     {problem&&<p className="sw-error" role="alert">{problem}</p>}
     {plan&&<div className="sw-opt-plan"><div><span>Всего комбинаций</span><strong>{plan.cardinality.toLocaleString("ru-RU")}</strong></div><div><span>Будет проверено</span><strong>{plan.trialCount}</strong></div><div><span>Свечей × испытаний (макс.)</span><strong>{plan.maximumBars.toLocaleString("ru-RU")}</strong></div></div>}
+    {plan?.windowCount&&<p className="sw-note">Окон: {plan.windowCount}. Дополнительно одна проверка победителя на окно. Неиспользованный хвост: {plan.unusedTail} мин.</p>}
     {plan&&plan.maximumBars>MAX_PYTHON_BAR_EVALUATIONS&&<p className="sw-note">Оценка превышает лимит 2 млн свечей; сервер проверит фактическую историю.</p>}
     <div className="sw-row"><p className="sw-note">Подбор на истории (in-sample). Условия исполнения — справа.</p><button type="submit" disabled={locked||!plan}>Запустить оптимизацию</button></div>
   </form>;

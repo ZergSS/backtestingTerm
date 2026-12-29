@@ -233,5 +233,5 @@ async def export_optimization(request:Request,key:str,kind:str):
 
 
 @router.post("/optimizations/{key}/trials/{index}/backtest",status_code=202)
-async def backtest_candidate(request:Request,key:str,index:int,segment:Literal["training","holdout"]="training"):
-    return await call(service(request).enqueue_candidate(key,index,segment))
+async def backtest_candidate(request:Request,key:str,index:int,segment:Literal["training","holdout"]="training",window:int|None=Query(None,ge=0,le=15)):
+    return await call(service(request).enqueue_candidate(key,index,segment,window))

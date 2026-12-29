@@ -1,6 +1,7 @@
 """Bounded in-sample optimization of declarative strategies over prepared history."""
 from copy import deepcopy
-from datetime import UTC
+from dataclasses import dataclass
+from datetime import UTC, timedelta
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from math import prod
 from random import Random
@@ -40,6 +41,33 @@ class ParameterAxis(FrozenModel):
         return self
 
 
+MAX_WALK_FORWARD_WINDOWS = 16
+
+
+@dataclass(frozen=True)
+class WindowPeriod:
+    index: int
+    start: AwareDatetime
+    split: AwareDatetime
+    end: AwareDatetime
+
+
+class WalkForwardSpec(FrozenModel):
+    train_minutes: int = Field(ge=1,le=1_052_640,strict=True)
+    test_minutes: int = Field(ge=1,le=1_052_640,strict=True)
+    mode: Literal["rolling","expanding"] = "rolling"
+
+    def periods(self,start,end):
+        train=timedelta(minutes=self.train_minutes)
+        test=timedelta(minutes=self.test_minutes)
+        count=(end-start-train)//test
+        if not 2<=count<=MAX_WALK_FORWARD_WINDOWS:
+            raise ValueError("Walk-Forward requires 2 to 16 complete validation windows")
+        return tuple(WindowPeriod(i,start+i*test if self.mode=="rolling" else start,
+                                  start+train+i*test,start+train+(i+1)*test)
+                     for i in range(count))
+
+
 class OptimizationSpec(FrozenModel):
     method: Literal["grid", "random"] = "grid"
     objective: Objective = "return_pct"
@@ -48,6 +76,7 @@ class OptimizationSpec(FrozenModel):
     seed: int = Field(default=0, ge=0, le=2**32-1, strict=True)
     min_trades: int = Field(default=1, ge=0, le=1_000_000, strict=True)
     holdout_start: AwareDatetime | None = None
+    walk_forward: WalkForwardSpec | None = None
 
     @field_validator("holdout_start")
     @classmethod
@@ -56,6 +85,8 @@ class OptimizationSpec(FrozenModel):
 
     @model_validator(mode="after")
     def check_space(self):
+        if self.holdout_start is not None and self.walk_forward is not None:
+            raise ValueError("Holdout and Walk-Forward are mutually exclusive")
         targets = [(axis.indicator_id, axis.field) for axis in self.axes]
         if len(set(targets)) != len(targets):
             raise ValueError("Duplicate optimization target")
@@ -159,6 +190,18 @@ class HoldoutResult(FrozenModel):
     trial: Trial | None = None  # Only the highest ranked training candidate.
 
 
+def slice_input(inputs: BacktestInput, warmup_start, start, end):
+    dataset=inputs.dataset
+    if not dataset.warmup_start<=warmup_start<=start<end<=dataset.end or start<dataset.start:
+        raise ValueError("Segment outside frozen trading history")
+    return BacktestInput(dataset=HistoricalDataset(
+        instrument=dataset.instrument,warmup_start=warmup_start,start=start,end=end,
+        candles=tuple(c for c in dataset.candles if warmup_start<=c.open_time and c.close_time<=end),
+        marks=tuple(m for m in dataset.marks if warmup_start<m.close_time<=end),
+        funding=tuple(f for f in dataset.funding if start<f.time<=end)),
+        account_config_json=inputs.account_config_json)
+
+
 def split_inputs(inputs: BacktestInput, split: AwareDatetime):
     """Physically separate history; warmup for validation comes only from the past."""
     dataset=inputs.dataset
@@ -168,15 +211,8 @@ def split_inputs(inputs: BacktestInput, split: AwareDatetime):
         raise ValueError("Holdout start must align to the base timeframe")
     warmup=max(dataset.warmup_start,split-(dataset.start-dataset.warmup_start))
 
-    def segment(warmup_start,start,end):
-        return BacktestInput(dataset=HistoricalDataset(
-            instrument=dataset.instrument,warmup_start=warmup_start,start=start,end=end,
-            candles=tuple(c for c in dataset.candles if warmup_start<=c.open_time and c.close_time<=end),
-            marks=tuple(m for m in dataset.marks if warmup_start<m.close_time<=end),
-            funding=tuple(f for f in dataset.funding if start<f.time<=end)),
-            account_config_json=inputs.account_config_json)
-
-    return segment(dataset.warmup_start,dataset.start,split),segment(warmup,split,dataset.end)
+    return (slice_input(inputs,dataset.warmup_start,dataset.start,split),
+            slice_input(inputs,warmup,split,dataset.end))
 
 
 def complete_holdout(full, validation, ranking, evaluate, cancelled):
@@ -190,6 +226,29 @@ def complete_holdout(full, validation, ranking, evaluate, cancelled):
         end=validation.dataset.end,warmup_start=validation.dataset.warmup_start,trial=trial)
 
 
+class NativeOptimizationSummary(FrozenModel):
+    version: Literal["0.6.6"]
+    scores: tuple[Decimal | None, ...]
+    best_index: int | None
+
+
+class WalkForwardWindow(FrozenModel):
+    index: int
+    input_id: str  # Training input, as in a single holdout result.
+    training_warmup_start: AwareDatetime
+    trials: tuple[Trial, ...]
+    ranking: tuple[int, ...]
+    holdout: HoldoutResult
+    native_result: NativeOptimizationSummary | None = None
+
+
+class WalkForwardResult(FrozenModel):
+    windows: tuple[WalkForwardWindow, ...]
+    evaluated_windows: int
+    skipped_windows: int
+    unused_tail_minutes: int
+
+
 class OptimizationResult(FrozenModel):
     format_version: Literal["1"] = "1"
     input_id: str
@@ -198,6 +257,7 @@ class OptimizationResult(FrozenModel):
     trials: tuple[Trial, ...]
     ranking: tuple[int, ...]  # Candidate indices, best first; no invalid/unranked trials.
     holdout: HoldoutResult | None = None
+    walk_forward_result: WalkForwardResult | None = None
 
 
 def validate_targets(template, spec):
@@ -277,6 +337,9 @@ def optimize_visual(inputs: BacktestInput, template: VisualStrategyDefinition,
                     spec: OptimizationSpec, *, cancelled: Callable[[], bool] | None = None,
                     progress: Callable[[int, int], None] | None = None) -> OptimizationResult:
     """Run sequential independent trials; cancellation raises, with no partial result."""
+    if spec.walk_forward is not None:
+        from app.strategies.walk_forward import optimize_walk_forward
+        return optimize_walk_forward(inputs,template,spec,cancelled=cancelled,progress=progress)
     template = VisualStrategyDefinition.model_validate_json(template.model_dump_json())
     validate_targets(template, spec)
     indices = spec.indices()

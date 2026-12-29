@@ -21,8 +21,9 @@ from app.strategies.isolated.protocol import SandboxError
 from app.strategies.isolated.environment_registry import read_registry, registry_path
 from app.strategies.store import Conflict, NotFound, StrategyStore
 from app.strategies.optimization import (OptimizationSpec, PythonOptimizationSpec,
-                                         candidate_definition, optimize_visual, split_inputs)
+                                         candidate_definition, optimize_visual, split_inputs, slice_input)
 from app.strategies.python_optimization import RESULT_ADAPTER, optimize_python
+from app.strategies.walk_forward import progress_total
 from app.strategies.visual import VisualStrategyDefinition, run_visual
 
 log=logging.getLogger(__name__)
@@ -42,6 +43,19 @@ def make_artifacts(result,event):
         if event.is_set(): raise BacktestCancelled()
         exports[kind]=pack_csv(report,kind,event)
     return summary,full,exports
+
+
+def result_window(result, window):
+    if result.walk_forward_result is None:
+        if window is not None:
+            raise Conflict("Not a Walk-Forward optimization")
+        return result
+    if window is None:
+        raise Conflict("Walk-Forward requires a window index")
+    selected=next((w for w in result.walk_forward_result.windows if w.index==window),None)
+    if selected is None:
+        raise NotFound("Walk-Forward window not found")
+    return selected
 
 
 class StrategyService:
@@ -106,9 +120,10 @@ class StrategyService:
         packed=await self.store.artifact(key,"report",job_kind="optimization")
         return await asyncio.to_thread(lambda: RESULT_ADAPTER.validate_json(gzip.decompress(packed)))
 
-    async def enqueue_candidate(self,key,index,segment="training"):
+    async def enqueue_candidate(self,key,index,segment="training",window=None):
         source=await self.store.get_run(key,kind="optimization")
-        result=await self.optimization_result(key)
+        report=await self.optimization_result(key)
+        result=result_window(report,window)
         trial=next((trial for trial in result.trials if trial.index==index),None)
         if trial is None: raise NotFound("Candidate not found")
         payload=RunRequest.model_validate(source["request"])
@@ -122,7 +137,9 @@ class StrategyService:
                 "warmup_start":result.holdout.warmup_start,"start":result.holdout.start,"end":result.holdout.end})
         elif segment=="training":
             if result.holdout:
-                payload=RunRequest.model_validate({**payload.model_dump(),"end":result.holdout.start})
+                payload=RunRequest.model_validate({**payload.model_dump(),
+                    "warmup_start":result.training_warmup_start if window is not None else payload.warmup_start,
+                    "start":result.holdout.training_start,"end":result.holdout.start})
         else:
             raise Conflict("Unknown optimization segment")
         if trial.run_id is None: raise Conflict("Invalid candidate cannot be backtested")
@@ -130,6 +147,8 @@ class StrategyService:
                    "expected_run_id":trial.run_id,"input_id":input_id}
         if result.holdout:
             selection["segment"]=segment
+        if window is not None:
+            selection["window"]=window
         row=await self.store.enqueue(payload,self.capacity,
                                      selection=selection,allow_python=self.python_available(),
                                      approved_images={p.image_id for p in self.environments()})
@@ -211,9 +230,11 @@ class StrategyService:
                 source_key=selection["optimization_id"]
                 source=await self.optimization_result(source_key)
                 segment=selection.get("segment","training")
-                expected=source.holdout.trial if segment=="holdout" and source.holdout else next(
-                    (t for t in source.trials if t.index==selection["candidate_index"]),None)
-                expected_input=source.holdout.input_id if segment=="holdout" and source.holdout else source.input_id
+                window=selection.get("window")
+                context=result_window(source,window)
+                expected=context.holdout.trial if segment=="holdout" and context.holdout else next(
+                    (t for t in context.trials if t.index==selection["candidate_index"]),None)
+                expected_input=context.holdout.input_id if segment=="holdout" and context.holdout else context.input_id
                 if (source.template!=definition or expected_input!=selection["input_id"] or
                     expected is None or expected.index!=selection["candidate_index"] or expected.run_id!=selection["expected_run_id"]):
                     raise ValueError("Optimization snapshot mismatch")
@@ -224,11 +245,17 @@ class StrategyService:
                 snapshot=await self.store.artifact(source_key,"input",job_kind="optimization")
                 inputs=await asyncio.to_thread(
                     lambda: BacktestInput.model_validate_json(gzip.decompress(snapshot)))
-                if source.holdout:
+                if context.holdout:
                     def selected_input():
-                        if inputs.input_id!=source.holdout.full_input_id:
-                            raise ValueError("Optimization full history identity changed")
-                        training,holdout=split_inputs(inputs,source.holdout.start)
+                        original=inputs
+                        if window is not None:
+                            if original.input_id!=source.input_id:
+                                raise ValueError("Walk-Forward full history identity changed")
+                            original=slice_input(original,context.training_warmup_start,
+                                                 context.holdout.training_start,context.holdout.end)
+                        if original.input_id!=context.holdout.full_input_id:
+                            raise ValueError("Optimization window history identity changed")
+                        training,holdout=split_inputs(original,context.holdout.start)
                         subset=holdout if segment=="holdout" else training
                         if subset.input_id!=expected_input:
                             raise ValueError("Optimization segment identity changed")
@@ -246,7 +273,7 @@ class StrategyService:
                 if event.is_set(): raise BacktestCancelled()
                 snapshot=await asyncio.to_thread(pack_input,inputs,event)
             if event.is_set(): raise BacktestCancelled()
-            total=len(spec.indices())+int(spec.holdout_start is not None) if optimization else sum(1 for _ in inputs.dataset.trading_candles())
+            total=progress_total(spec,inputs.dataset.start,inputs.dataset.end) if optimization else sum(1 for _ in inputs.dataset.trading_candles())
             await self._require_transition(key,await self.store.transition(
                 key,"preparing","running",input_gzip=snapshot,total_bars=total),event)
             del snapshot
@@ -297,7 +324,7 @@ class StrategyService:
             if selection and (result.input_id!=selection["input_id"] or
                               result.run_id!=selection["expected_run_id"]):
                 raise ValueError("Candidate run identity changed; repeat optimization")
-            processed=len(result.trials)+int(result.holdout is not None) if optimization else result.processed_bars
+            processed=total if optimization and result.walk_forward_result is not None else (len(result.trials)+int(result.holdout is not None) if optimization else result.processed_bars)
             await self._require_transition(key,await self.store.transition(
                 key,"running","reporting",processed_bars=processed),event)
             if optimization:
@@ -308,6 +335,14 @@ class StrategyService:
                          "best":best.model_dump(mode="json") if best else None}
                 if result.holdout is not None:
                     summary["holdout"]=result.holdout.model_dump(mode="json")
+                if result.walk_forward_result is not None:
+                    wf=result.walk_forward_result
+                    summary.update(trial_count=sum(len(w.trials) for w in wf.windows),
+                        ranked_count=sum(len(w.ranking) for w in wf.windows),
+                        invalid_count=sum(t.status=="invalid" for w in wf.windows for t in w.trials),
+                        walk_forward={"window_count":len(wf.windows),"evaluated_windows":wf.evaluated_windows,
+                                      "skipped_windows":wf.skipped_windows,"unused_tail_minutes":wf.unused_tail_minutes})
+
                 report=await asyncio.to_thread(
                     lambda: pack_chunks((result.model_dump_json().encode(),),event))
                 exports={}

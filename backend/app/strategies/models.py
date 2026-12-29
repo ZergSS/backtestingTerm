@@ -105,6 +105,8 @@ class OptimizationRequest(FrozenModel):
 
     @model_validator(mode="after")
     def validate_holdout(self):
+        if self.spec.walk_forward is not None:
+            self.spec.walk_forward.periods(self.run.start,self.run.end)
         split=self.spec.holdout_start
         if split is not None:
             if not self.run.start < split < self.run.end:

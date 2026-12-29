@@ -7,13 +7,19 @@ export type Method='grid'|'random';
 export type Target={indicator_id:string|null;field:string;label:string;current:string|null;integer:boolean;min:number;max:number;exclusiveMin?:boolean;exclusiveMax?:boolean};
 export type AxisInput={target:string;mode:'list'|'range';values:string;from:string;to:string;step:string};
 export type Axis={indicator_id:string|null;field:string;values:string[]};
-export type OptimizationSpec={method:Method;objective:Objective;axes:Axis[];max_trials:number;seed:number;min_trades:number;holdout_start?:string};
-export type OptimizationForm={method:Method;objective:Objective;axes:AxisInput[];maxTrials:string;seed:string;minTrades:string;holdoutStart?:string};
+export type WalkForwardSpec={train_minutes:number;test_minutes:number;mode:"rolling"|"expanding"};
+export type WalkForwardForm={trainHours:string;testHours:string;mode:"rolling"|"expanding"};
+export type OptimizationSpec={method:Method;objective:Objective;axes:Axis[];max_trials:number;seed:number;min_trades:number;holdout_start?:string;walk_forward?:WalkForwardSpec};
+export type OptimizationForm={method:Method;objective:Objective;axes:AxisInput[];maxTrials:string;seed:string;minTrades:string;holdoutStart?:string;walkForward?:WalkForwardForm};
 export type Trial={index:number;values:string[];status:'completed'|'invalid'|'unranked';score:string|null;run_id:string|null;trade_count:number|null;final_equity:string|null;return_pct:string|null;net_profit:string|null;profit_factor:string|null;sharpe_ratio:string|null;max_drawdown_pct:string|null;reason:string|null};
 export type PythonAxis=Axis&{indicator_id:null;value_type:"int"|"float"};
 export type PythonOptimizationSpec=OptimizationSpec&{kind:"python";axes:PythonAxis[];optimizer?:"platform"|"native"};
 export type PythonTemplate=Extract<Draft,{kind:"python"}>;
-export type OptimizationReport={kind?:"python";format_version:'1';input_id:string;template:Definition|PythonTemplate;spec:OptimizationSpec|PythonOptimizationSpec;trials:Trial[];ranking:number[];holdout?:{full_input_id:string;input_id:string;training_start:string;start:string;end:string;warmup_start:string;trial:Trial|null}|null;native_result?:{version:string;scores:(string|null)[];best_index:number|null}|null};
+export type HoldoutResult={full_input_id:string;input_id:string;training_start:string;start:string;end:string;warmup_start:string;trial:Trial|null};
+export type NativeOptimizationSummary={version:string;scores:(string|null)[];best_index:number|null};
+export type WalkForwardWindow={index:number;input_id:string;training_warmup_start:string;trials:Trial[];ranking:number[];holdout:HoldoutResult;native_result?:NativeOptimizationSummary|null};
+export type WalkForwardResult={windows:WalkForwardWindow[];evaluated_windows:number;skipped_windows:number;unused_tail_minutes:number};
+export type OptimizationReport={kind?:"python";format_version:'1';input_id:string;template:Definition|PythonTemplate;spec:OptimizationSpec|PythonOptimizationSpec;trials:Trial[];ranking:number[];holdout?:HoldoutResult|null;native_result?:NativeOptimizationSummary|null;walk_forward_result?:WalkForwardResult|null};
 export type OptimizationJob={id:string;strategy_id:string;revision:number;status:string;processed_trials:number;total_trials:number|null;error:string|null;cancel_requested:boolean;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string};optimization_spec:OptimizationSpec|PythonOptimizationSpec;summary?:{input_id:string;objective:Objective;trial_count:number;ranked_count:number;invalid_count:number;best:Trial|null}|null};
 
 const names:Record<string,string>={period:'Период',fast:'Быстрый период',slow:'Медленный период',signal:'Сигнал',adx_period:'ADX',multiplier:'Множитель',tenkan:'Tenkan',kijun:'Kijun',span_b:'Span B',displacement:'Сдвиг',margin:'Маржа',leverage:'Плечо',stop_loss_pct:'SL, % цены',take_profit_pct:'TP, % цены'};
@@ -118,6 +124,22 @@ function evaluations(run:ReturnType<typeof makeRun>,trialCount:number,split?:str
   return Math.round((boundary-warm)/60000)*trialCount+
     Math.round((end-Math.max(warm,boundary-(start-warm)))/60000);
 }
+function walkForwardPlan(run:ReturnType<typeof makeRun>,form:OptimizationForm|PythonOptimizationForm,trialCount:number,python=false,native=false){
+  if(!form.walkForward)return undefined;
+  if(form.holdoutStart?.trim())throw Error("Выберите либо один Out-of-Sample, либо Walk-Forward.");
+  const train_minutes=integer(form.walkForward.trainHours,"Обучение, часов",1,17544)*60;
+  const test_minutes=integer(form.walkForward.testHours,"Проверка, часов",1,17544)*60;
+  const mode=form.walkForward.mode;
+  const minutes=(Date.parse(run.end)-Date.parse(run.start))/60000;
+  const windows=Math.floor((minutes-train_minutes)/test_minutes);
+  if(windows<2||windows>16)throw Error("Walk-Forward: требуется от 2 до 16 полных окон проверки.");
+  const factor=native?2*trialCount+1:trialCount;
+  if(windows*(factor+1)>(python?128:512))throw Error("Walk-Forward: превышен общий лимит запусков.");
+  const warm=(Date.parse(run.start)-Date.parse(run.warmup_start))/60000;
+  let maximumBars=0;
+  for(let i=0;i<windows;i++)maximumBars+=(train_minutes+(mode==="expanding"?i*test_minutes:0)+warm)*factor+test_minutes+warm;
+  return {spec:{train_minutes,test_minutes,mode} satisfies WalkForwardSpec,windows,maximumBars,unusedTail:minutes-train_minutes-windows*test_minutes};
+}
 export function makeOptimizationRequest(id:string,revision:number,scenario:Scenario,definition:Definition,form:OptimizationForm){
   if(definition.signal_timeframe==='30s')throw Error('30s требует базовую историю 30s.');
   if(scenario.market==='spot'&&definition.short_entry)throw Error('Спот: только Long.');
@@ -126,8 +148,9 @@ export function makeOptimizationRequest(id:string,revision:number,scenario:Scena
   const run=makeRun(id,revision,scenario);
   const {spec,cardinality,trialCount}=compileOptimization(definition,form);
   const holdout_start=holdoutBoundary(run.start,run.end,form.holdoutStart);
-  const maximumBars=evaluations(run,trialCount,holdout_start);
-  return {body:{run,spec:{...spec,holdout_start}},cardinality,trialCount,maximumBars};
+  const wf=walkForwardPlan(run,form,trialCount);
+  const maximumBars=wf?.maximumBars??evaluations(run,trialCount,holdout_start);
+  return {body:{run,spec:{...spec,holdout_start,walk_forward:wf?.spec}},cardinality,trialCount:trialCount*(wf?.windows??1),maximumBars,windowCount:wf?.windows,unusedTail:wf?.unusedTail};
 }
 export const isActive=(job:OptimizationJob)=>['queued','preparing','running','reporting'].includes(job.status);
 export function rankedTrials(report:OptimizationReport):Trial[]{
@@ -177,7 +200,8 @@ export function makePythonOptimizationRequest(id:string,revision:number,scenario
   }
   const trialCount=Math.min(cardinality,max_trials);
   const holdout_start=holdoutBoundary(run.start,run.end,form.holdoutStart);
-  const maximumBars=evaluations(run,form.optimizer==="native"?2*trialCount+1:trialCount,holdout_start);
-  const spec:PythonOptimizationSpec={kind:"python",optimizer:form.optimizer,method:form.method,objective:form.objective,axes,max_trials,seed,min_trades,holdout_start};
-  return {body:{run,spec},cardinality,trialCount,maximumBars};
+  const wf=walkForwardPlan(run,form,trialCount,true,form.optimizer==="native");
+  const maximumBars=wf?.maximumBars??evaluations(run,form.optimizer==="native"?2*trialCount+1:trialCount,holdout_start);
+  const spec:PythonOptimizationSpec={kind:"python",optimizer:form.optimizer,method:form.method,objective:form.objective,axes,max_trials,seed,min_trades,holdout_start,walk_forward:wf?.spec};
+  return {body:{run,spec},cardinality,trialCount:trialCount*(wf?.windows??1),maximumBars,windowCount:wf?.windows,unusedTail:wf?.unusedTail};
 }

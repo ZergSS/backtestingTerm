@@ -111,3 +111,18 @@ test('holdout boundary is UTC and accounts for one independent evaluation',async
   assert.equal(defaultHoldout(scenario),'2025-12-02 09:36');
   assert.throws(()=>makeOptimizationRequest('x',1,scenario,definition,form(axes,{holdoutStart:scenario.end})),/Out-of-Sample/);
 });
+
+test('Walk-Forward uses complete disjoint test windows and accounts for expanding training',()=>{
+  const scenario={...preset('moex','shares','SBER'),start:'2025-12-01',end:'2025-12-04',warmupDays:0};
+  const axes=[axis('period','fast','5; 9')];
+  const walkForward={trainHours:'24',testHours:'24',mode:'rolling'};
+  const plan=makeOptimizationRequest('x',1,scenario,definition,form(axes,{walkForward}));
+  assert.deepEqual(plan.body.spec.walk_forward,{train_minutes:1440,test_minutes:1440,mode:'rolling'});
+  assert.equal(plan.windowCount,2);
+  assert.equal(plan.trialCount,4);
+  assert.equal(plan.maximumBars,8640);
+  const expanded=makeOptimizationRequest('x',1,scenario,definition,form(axes,{walkForward:{...walkForward,mode:'expanding'}}));
+  assert.equal(expanded.maximumBars,11520);
+  assert.throws(()=>makeOptimizationRequest('x',1,scenario,definition,form(axes,{walkForward:{...walkForward,testHours:'48'}})),/2 до 16/);
+  assert.throws(()=>makeOptimizationRequest('x',1,scenario,definition,form(axes,{walkForward,holdoutStart:'2025-12-02'})),/либо/);
+});

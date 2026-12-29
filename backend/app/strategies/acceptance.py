@@ -280,7 +280,61 @@ def run_holdout(client,payload,engine,timeout,repeat=False):
     print(f"PASS: {engine} In-Sample / Out-of-Sample; winner {best}; exact frozen segment Backtests; full={full.input_id}",flush=True)
 
 
-def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False):
+def run_walk_forward(client,payload,engine,timeout,repeat=False):
+    from app.backtest.data import BacktestInput
+    from app.strategies.optimization import slice_input,split_inputs
+    axis={"field":"units" if engine=="backtesting" else "margin","indicator_id":None,
+          "values":[1,2] if engine=="backtesting" else [10000,20000]}
+    spec={"method":"grid","objective":"return_pct","min_trades":0,
+          "walk_forward":{"train_minutes":480,"test_minutes":480,"mode":"rolling"},"axes":[axis]}
+    if engine!="visual":
+        axis["value_type"]="int"
+        spec.update(kind="python",optimizer="native" if engine=="backtesting" else "platform")
+    def sweep():
+        job=call(client,"POST","/api/optimizations",status=202,json={"run":payload,"spec":spec}).json()
+        path="/api/optimizations/"+job["id"]
+        completed=wait(client,path,timeout,done={"completed"},failures={"failed","cancelled"})
+        require(completed["processed_trials"]==completed["total_trials"]==6,"Walk-Forward step count mismatch")
+        result=call(client,"GET",path+"/report").json()
+        wf=result["walk_forward_result"]
+        require(len(wf["windows"])==wf["evaluated_windows"]==2 and not result["ranking"],
+                "Expected two independently selected winners")
+        return path,result
+    path,result=sweep()
+    if repeat:
+        _,again=sweep()
+        require(result==again,"Repeated Walk-Forward report differs")
+    full=BacktestInput.model_validate_json(call(client,"GET",path+"/export/input").content)
+    require(full.input_id==result["input_id"],"Full input identity mismatch")
+    previous_end=None
+    for w in result["walk_forward_result"]["windows"]:
+        h=w["holdout"]
+        require(h["trial"]["index"]==w["ranking"][0],"Wrong window winner")
+        if engine=="backtesting":
+            require(w["native_result"]["version"]=="0.6.6","Missing native IS optimizer")
+        segment=slice_input(full,datetime.fromisoformat(w["training_warmup_start"]),
+                            datetime.fromisoformat(h["training_start"]),datetime.fromisoformat(h["end"]))
+        train,forward=split_inputs(segment,datetime.fromisoformat(h["start"]))
+        require(segment.input_id==h["full_input_id"] and train.input_id==w["input_id"]
+                and forward.input_id==h["input_id"],"Window input identity mismatch")
+        require(previous_end is None or previous_end==forward.dataset.start,"OOS windows overlap or gap")
+        previous_end=forward.dataset.end
+        best=h["trial"]["index"]
+        for name,frozen,trial in (("training",train,next(t for t in w["trials"] if t["index"]==best)),
+                                   ("holdout",forward,h["trial"])):
+            key=call(client,"POST",path+f"/trials/{best}/backtest?window={w['index']}&segment={name}",status=202).json()["id"]
+            backtest="/api/backtests/"+key
+            wait(client,backtest,timeout,done={"completed"},failures={"failed","cancelled"})
+            report=call(client,"GET",backtest+"/report").json()
+            exported=BacktestInput.model_validate_json(call(client,"GET",backtest+"/export/input").content)
+            require(frozen==exported and report["metadata"]["run_id"]==trial["run_id"]
+                    and report["metadata"]["input_id"]==frozen.input_id
+                    and Decimal(report["statistics"]["return_pct"])==Decimal(trial["return_pct"]),
+                    "Walk-Forward replay differs")
+    print(f"PASS: {engine} Walk-Forward 2/2; exact IS/OOS Backtests for both windows; input={full.input_id}",flush=True)
+
+
+def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False, walk_forward=False):
     name = name or PREFIX + uuid4().hex[:8]
     root = PROJECTS + "/" + name
     wait_for_services(client,min(timeout,60))
@@ -288,7 +342,7 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
     print(f"Acceptance project (retained): {name}", flush=True)
 
     call(client,"POST",PROJECTS,status=202,json={"name":name,"python":"3.12",
-                                               "dependencies":["backtesting==0.6.6" if native_optimize or holdout else "backtesting>=0.6.5,<0.7"]})
+                                               "dependencies":["backtesting==0.6.6" if native_optimize or holdout or walk_forward else "backtesting>=0.6.5,<0.7"]})
     wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
     call(client,"POST",root+"/packages",status=202,json={"action":"add","package":"pytest>=8,<10","group":"dev"})
     project=wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
@@ -335,6 +389,8 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
             run_optimization(client,payload,engine,timeout,repeat,native=True)
         if holdout:
             run_holdout(client,payload,engine,timeout,repeat)
+        if walk_forward:
+            run_walk_forward(client,payload,engine,timeout,repeat)
     rule={"conditions":[{"left":{"kind":"price","field":"close"},"operator":"gt",
                          "right":{"kind":"constant","value":0}}]}
     visual=call(client,"POST","/api/strategies",status=201,json={"kind":"visual","definition":{
@@ -343,6 +399,8 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
     run_backtest(client,scenario(exchange,day,visual),"visual",None,None,timeout)
     if holdout:
         run_holdout(client,scenario(exchange,day,visual),"visual",timeout,repeat)
+    if walk_forward:
+        run_walk_forward(client,scenario(exchange,day,visual),"visual",timeout,repeat)
     print(f"PASS: API/Docker acceptance {name}, {exchange}, {day}; no real orders",flush=True)
     print("Keep the project name for the separate ZIP restore check.",flush=True)
     return name
@@ -358,11 +416,12 @@ def main():
     parser.add_argument("--optimize",action="store_true",help="Also sweep numeric SDK and native project parameters")
     parser.add_argument("--native-optimize",action="store_true",help="Also call native Backtest.optimize() and verify its selected candidate")
     parser.add_argument("--holdout",action="store_true",help="Verify independent In-Sample / Out-of-Sample segments for all engines")
+    parser.add_argument("--walk-forward",action="store_true",help="Verify two Walk-Forward windows and exact segment replays for all engines")
     args=parser.parse_args()
     if not 1<=args.port<=65535 or not 1<=args.timeout<=3600 or args.date>=datetime.now(UTC).date():
         parser.error("Choose valid port, timeout and a completed UTC day")
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}",timeout=45,trust_env=False) as client:
-        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout)
+        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout,walk_forward=args.walk_forward)
 
 
 if __name__=="__main__":
