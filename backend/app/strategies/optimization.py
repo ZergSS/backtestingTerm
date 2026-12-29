@@ -13,6 +13,7 @@ from app.backtest.data import BacktestInput, FrozenModel, HistoricalDataset
 from app.backtest.runner import BacktestCancelled
 from app.models.market import Exchange
 from app.statistics import report
+from app.strategies.walk_forward_analytics import WalkForwardAnalytics
 from app.strategies.visual import VisualStrategyDefinition, run_visual
 
 MAX_TRIALS = 128
@@ -247,6 +248,7 @@ class WalkForwardResult(FrozenModel):
     evaluated_windows: int
     skipped_windows: int
     unused_tail_minutes: int
+    analytics: WalkForwardAnalytics | None = None
 
 
 class OptimizationResult(FrozenModel):
@@ -296,7 +298,7 @@ def _check_market(inputs, definition):
         raise ValueError("Strategy leverage exceeds account limit")
 
 
-def _trial(inputs, template, spec, index, cancelled):
+def _trial(inputs, template, spec, index, cancelled, observer=None):
     values = spec.values_at(index)
     try:
         definition = candidate_definition(template, spec, index)
@@ -309,6 +311,8 @@ def _trial(inputs, template, spec, index, cancelled):
 
     # Do not hide unexpected execution/data errors as invalid parameter combinations.
     run = run_visual(inputs, definition, cancelled=cancelled)
+    if observer is not None:
+        observer(run.equity_history, inputs.account_config().balance)
     moex = run.instrument.exchange == Exchange.MOEX
     with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
         # Same statistics as build_report, but retain only bounded chart samples.
@@ -335,7 +339,7 @@ def score_trial(spec, index, values, run_id, stats):
 
 def optimize_visual(inputs: BacktestInput, template: VisualStrategyDefinition,
                     spec: OptimizationSpec, *, cancelled: Callable[[], bool] | None = None,
-                    progress: Callable[[int, int], None] | None = None) -> OptimizationResult:
+                    progress: Callable[[int, int], None] | None = None, holdout_observer=None) -> OptimizationResult:
     """Run sequential independent trials; cancellation raises, with no partial result."""
     if spec.walk_forward is not None:
         from app.strategies.walk_forward import optimize_walk_forward
@@ -366,7 +370,7 @@ def optimize_visual(inputs: BacktestInput, template: VisualStrategyDefinition,
     holdout=None
     if validation is not None:
         holdout=complete_holdout(full,validation,ranking,
-            lambda segment,index:_trial(segment,template,spec,index,cancelled),cancelled)
+            lambda segment,index:_trial(segment,template,spec,index,cancelled,holdout_observer),cancelled)
         if progress: progress(total,total)
     return OptimizationResult(input_id=inputs.input_id, template=template, spec=spec,
                               trials=tuple(trials), ranking=ranking,holdout=holdout)

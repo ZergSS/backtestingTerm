@@ -224,6 +224,15 @@ async def get_optimization_report(request:Request,key:str):
 
 @router.get("/optimizations/{key}/export/{kind}")
 async def export_optimization(request:Request,key:str,kind:str):
+    if kind in ("walk-forward","oos-curve","walk-forward-summary"):
+        from app.strategies.walk_forward_analytics import analytics_csv
+        result=await call(service(request).optimization_result(key))
+        wf=result.walk_forward_result
+        if wf is None or wf.analytics is None:
+            raise HTTPException(409,"Walk-Forward analytics unavailable; run a new research job")
+        data=await asyncio.to_thread(analytics_csv,wf,kind)
+        return Response(data,media_type="text/csv",headers={
+            "Content-Disposition":f'attachment; filename="{kind}.csv"',"Cache-Control":"no-store"})
     if kind not in ("report","input"):
         raise HTTPException(422,"Unsupported optimization export kind")
     packed=await call(service(request).store.artifact(key,kind,job_kind="optimization"))

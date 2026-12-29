@@ -37,7 +37,7 @@ RESULT_ADAPTER = TypeAdapter(PythonOptimizationResult | OptimizationResult)
 
 
 def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpec, *,
-                    broker_socket, cancelled=None, progress=None, deadline=None):
+                    broker_socket, cancelled=None, progress=None, deadline=None, holdout_observer=None):
     if broker_socket is None:
         raise SandboxError("Python isolated runner broker unavailable")
     if spec.walk_forward is not None:
@@ -64,7 +64,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
             raise SandboxError("Python optimization time limit exceeded")
         return False
 
-    def evaluate(inputs,index):
+    def evaluate(inputs,index,observer=None):
         params=spec.parameters_at(index)
         remaining=max(.01,deadline-monotonic())
         # Fresh approved sandbox each time. Any unexpected user-code/transport
@@ -80,7 +80,11 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
                 cancelled=check,total_seconds=remaining)
         if isinstance(run,NativeRun):
             stats=run.native_report.statistics
+            if observer is not None:
+                observer(stats["curve"],inputs.account_config().balance)
         else:
+            if observer is not None:
+                observer(run.equity_history,inputs.account_config().balance)
             moex=run.instrument.exchange==Exchange.MOEX
             with localcontext(Context(prec=28,rounding=ROUND_HALF_EVEN)):
                 stats=report(run.trades,run.equity_history,inputs.account_config().balance,
@@ -109,7 +113,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
     ranking=rank_trials(spec,trials)
     holdout=None
     if validation is not None:
-        holdout=complete_holdout(full,validation,ranking,evaluate,check)
+        holdout=complete_holdout(full,validation,ranking,lambda segment,index:evaluate(segment,index,holdout_observer),check)
         if progress: progress(total,total)
     return PythonOptimizationResult(input_id=inputs.input_id,template=definition,spec=spec,
                                     trials=tuple(trials),ranking=ranking,native_result=native_result,holdout=holdout)

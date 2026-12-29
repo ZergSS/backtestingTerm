@@ -342,6 +342,10 @@ class StrategyService:
                         invalid_count=sum(t.status=="invalid" for w in wf.windows for t in w.trials),
                         walk_forward={"window_count":len(wf.windows),"evaluated_windows":wf.evaluated_windows,
                                       "skipped_windows":wf.skipped_windows,"unused_tail_minutes":wf.unused_tail_minutes})
+                    if wf.analytics is not None:
+                        summary["walk_forward"]["analytics"]=wf.analytics.model_dump(mode="json",
+                            exclude={"curve","parameters","combinations"})
+
 
                 report=await asyncio.to_thread(
                     lambda: pack_chunks((result.model_dump_json().encode(),),event))

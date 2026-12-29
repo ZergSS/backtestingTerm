@@ -52,6 +52,12 @@ def test_windows_reproduce_and_future_mutation_does_not_change_earlier_result():
     assert not result.trials and not result.ranking
     wf=result.walk_forward_result
     assert wf.evaluated_windows==2 and wf.skipped_windows==0 and wf.unused_tail_minutes==0
+    assert wf.analytics.curve_status=="complete"
+    assert wf.analytics.curve[0].equity_index==100
+    assert wf.analytics.curve[-1].equity_index==wf.analytics.final_index
+    assert wf.analytics.total_trades==sum(w.holdout.trial.trade_count for w in wf.windows)
+    assert wf.analytics.profitable_windows+wf.analytics.losing_windows+wf.analytics.flat_windows==2
+
     for window in wf.windows:
         original=slice_input(inputs,window.training_warmup_start,window.holdout.training_start,window.holdout.end)
         train,test=split_inputs(original,window.holdout.start)

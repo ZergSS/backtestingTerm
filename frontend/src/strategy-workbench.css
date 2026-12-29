@@ -158,3 +158,7 @@
 .sw-opt-selected{background:#173439}
 .sw-opt-history-table td:first-child button{max-width:230px;white-space:normal;overflow-wrap:anywhere;text-align:left}
 @media(max-width:1100px){.sw-opt-axis-head{grid-template-columns:minmax(0,1fr) auto}.sw-opt-axis-head label:first-child{grid-column:1/-1}}
+
+.sw-wf-analytics{display:grid;gap:12px;min-width:0;margin:16px 0}
+.sw-wf-analytics h3,.sw-wf-analytics h4{margin:0 0 6px}
+.sw-wf-curve{height:220px}

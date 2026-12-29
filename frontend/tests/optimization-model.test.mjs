@@ -126,3 +126,15 @@ test('Walk-Forward uses complete disjoint test windows and accounts for expandin
   assert.throws(()=>makeOptimizationRequest('x',1,scenario,definition,form(axes,{walkForward:{...walkForward,testHours:'48'}})),/2 до 16/);
   assert.throws(()=>makeOptimizationRequest('x',1,scenario,definition,form(axes,{walkForward,holdoutStart:'2025-12-02'})),/либо/);
 });
+
+test('Walk-Forward charts preserve window gaps and only deduplicate within each window',async()=>{
+  const {walkForwardSeries}=await import('../src/optimization-model.ts');
+  const row=(window_index,time,equity_index,drawdown_pct)=>({window_index,time,equity_index,drawdown_pct});
+  const t='2025-12-01T01:00:00Z';
+  const points=[row(0,t,'110','0'),row(0,t,'108','2'),row(2,t,'108','2'),
+    row(2,'2025-12-01T02:00:00Z','100','10')];
+  const result=walkForwardSeries(points,'equity_index');
+  assert.deepEqual(result.map(r=>r.window),[0,2]);
+  assert.deepEqual(result.map(r=>r.data.map(p=>p.value)),[[108],[108,100]]);
+  assert.deepEqual(walkForwardSeries(points,'drawdown_pct').map(r=>r.data.map(p=>p.value)),[[2],[2,10]]);
+});

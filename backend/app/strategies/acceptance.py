@@ -281,6 +281,7 @@ def run_holdout(client,payload,engine,timeout,repeat=False):
 
 
 def run_walk_forward(client,payload,engine,timeout,repeat=False):
+    from decimal import Context, ROUND_HALF_EVEN, localcontext
     from app.backtest.data import BacktestInput
     from app.strategies.optimization import slice_input,split_inputs
     axis={"field":"units" if engine=="backtesting" else "margin","indicator_id":None,
@@ -307,6 +308,11 @@ def run_walk_forward(client,payload,engine,timeout,repeat=False):
     full=BacktestInput.model_validate_json(call(client,"GET",path+"/export/input").content)
     require(full.input_id==result["input_id"],"Full input identity mismatch")
     previous_end=None
+    index_value=peak=Decimal(100)
+    max_drawdown=Decimal(0)
+    observed=total_trades=0
+    analytics=result["walk_forward_result"]["analytics"]
+    require(analytics["curve_status"]=="complete","Missing complete Walk-Forward analytics")
     for w in result["walk_forward_result"]["windows"]:
         h=w["holdout"]
         require(h["trial"]["index"]==w["ranking"][0],"Wrong window winner")
@@ -331,6 +337,27 @@ def run_walk_forward(client,payload,engine,timeout,repeat=False):
                     and report["metadata"]["input_id"]==frozen.input_id
                     and Decimal(report["statistics"]["return_pct"])==Decimal(trial["return_pct"]),
                     "Walk-Forward replay differs")
+            if name=="holdout":
+                with localcontext(Context(prec=28,rounding=ROUND_HALF_EVEN)):
+                    points=report["statistics"]["curve"]
+                    initial=frozen.account_config().balance
+                    opening=index_value
+                    for point in points:
+                        equity=Decimal(point["equity"])
+                        require(equity>0,"Acceptance fixture should maintain positive equity")
+                        index_value=opening*(equity/initial)
+                        peak=max(peak,index_value)
+                        max_drawdown=max(max_drawdown,(peak-index_value)/peak*100)
+                    observed+=len(points)
+                    total_trades+=trial["trade_count"]
+    require(Decimal(analytics["final_index"])==index_value and
+            Decimal(analytics["max_drawdown_pct"])==max_drawdown and analytics["observed_points"]==observed
+            and analytics["total_trades"]==total_trades,"OOS analytics differ from exact replay")
+    for kind in ("walk-forward","oos-curve","walk-forward-summary"):
+        response=call(client,"GET",path+"/export/"+kind)
+        require("text/csv" in response.headers.get("content-type","") and response.content.startswith(b"\xef\xbb\xbf"),
+                "Missing Walk-Forward CSV export "+kind)
+    print(f"PASS: {engine} Walk-Forward analytics; index={index_value}; drawdown={max_drawdown}; points={observed}; CSV exports",flush=True)
     print(f"PASS: {engine} Walk-Forward 2/2; exact IS/OOS Backtests for both windows; input={full.input_id}",flush=True)
 
 

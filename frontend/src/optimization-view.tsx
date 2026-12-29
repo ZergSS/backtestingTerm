@@ -1,3 +1,4 @@
+import {WalkForwardAnalyticsView} from "./walk-forward-analytics";
 import {WalkForwardFields} from "./walk-forward-fields";
 import {useEffect,useRef,useState,type Dispatch,type SetStateAction} from 'react';
 import {PythonOptimizationBuilder} from "./python-optimization-builder";
@@ -18,7 +19,7 @@ function Reason({trial}:{trial:Trial}){
   const translated:Record<string,string>={'Minimum closed trade count not reached':'Не достигнут минимум закрытых сделок','Objective undefined':'Целевая метрика не определена'};
   return <small className="sw-note">{translated[reason]??reason}</small>;
 }
-function WalkForwardTable({report,locked,onCandidate}:{report:OptimizationReport;locked:boolean;onCandidate:(window:number,index:number,segment:"training"|"holdout")=>void}){
+function WalkForwardTable({report,jobId,locked,onCandidate}:{report:OptimizationReport;jobId:string;locked:boolean;onCandidate:(window:number,index:number,segment:"training"|"holdout")=>void}){
   const wf=report.walk_forward_result!;
   const [selected,setSelected]=useState(0);
   const window=wf.windows[selected];
@@ -29,6 +30,7 @@ function WalkForwardTable({report,locked,onCandidate}:{report:OptimizationReport
     <div className="sw-table-wrap"><table><thead><tr><th>Окно</th><th>In-Sample (UTC)</th><th>Out-of-Sample (UTC)</th><th>Параметры</th><th>Доходность IS, %</th><th>Доходность OOS, %</th><th>Сделок OOS</th></tr></thead><tbody>
       {wf.windows.map(w=><tr key={w.index} className={selected===w.index?"sw-opt-selected":""}><td><button className="secondary" onClick={()=>setSelected(w.index)}>{w.index+1}</button></td><td>{when(w.holdout.training_start)} — {when(w.holdout.start)}</td><td>{when(w.holdout.start)} — {when(w.holdout.end)}</td><td>{w.holdout.trial?report.spec.axes.map((a,i)=>a.field+"="+w.holdout.trial!.values[i]).join("; "):"Нет кандидата"}</td><td>{format(w.trials.find(t=>t.index===w.ranking[0])?.return_pct)}</td><td>{format(w.holdout.trial?.return_pct)}</td><td>{format(w.holdout.trial?.trade_count)}</td></tr>)}
     </tbody></table></div>
+    <WalkForwardAnalyticsView report={report} jobId={jobId}/>
     <h3>Окно {window.index+1}</h3>
     {winner?<><div className="sw-table-wrap"><table><thead><tr><th>Метрика</th><th>In-Sample</th><th>Out-of-Sample</th></tr></thead><tbody>{metricColumns.map(k=><tr key={k}><td>{metricLabels[k]}</td><td>{format(win?.[k])}</td><td>{format(winner[k])}</td></tr>)}</tbody></table></div><Reason trial={winner}/>
     <button disabled={locked||!winner.run_id} onClick={()=>onCandidate(window.index,winner.index,"holdout")}>Backtest Out-of-Sample</button></>:<p className="sw-note">Нет подходящего кандидата In-Sample.</p>}
@@ -178,7 +180,7 @@ export function OptimizationView(props:Props){
       {current.error&&<p className="sw-error" role="alert">{current.error}</p>}{actionError?.area==='result'&&<p className="sw-error" role="alert">{actionError.message}</p>}
       {current.status==='completed'&&<><div className="sw-exports">{['report','input'].map(k=><a key={k} href={'/api/optimizations/'+current.id+'/export/'+k} download>{k}.json</a>)}</div>
         {!report&&!jobError&&<p>Загрузка результатов…</p>}
-        {report&&(report.walk_forward_result?<WalkForwardTable key={current.id} report={report} locked={locked} onCandidate={(window,index,segment)=>void action(async()=>{
+        {report&&(report.walk_forward_result?<WalkForwardTable key={current.id} report={report} jobId={current.id} locked={locked} onCandidate={(window,index,segment)=>void action(async()=>{
           const run=await api<{id:string}>('/optimizations/'+current.id+'/trials/'+index+'/backtest?window='+window+'&segment='+segment,'POST');
           if(mounted.current)onBacktest(run.id);
         })}/>:<><div className="sw-opt-plan"><div><span>В рейтинге</span><strong>{report.ranking.length} / {report.trials.length}</strong></div><div><span>{metricLabels[report.spec.objective]} · лучший вариант</span><strong>{format(current.summary?.best?.score)}</strong></div><div><span>Недопустимых</span><strong>{report.trials.filter(t=>t.status==='invalid').length}</strong></div></div>

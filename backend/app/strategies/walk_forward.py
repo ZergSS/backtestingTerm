@@ -6,6 +6,7 @@ from app.backtest.runner import BacktestCancelled
 from app.strategies import optimization as visual
 from app.strategies import python_optimization as python
 from app.strategies.isolated.protocol import SandboxError
+from app.strategies.walk_forward_analytics import OOSAccumulator
 
 MAX_VISUAL_WALK_FORWARD_TRIALS = 512
 MAX_PYTHON_WALK_FORWARD_TRIALS = 128
@@ -54,6 +55,7 @@ def optimize_walk_forward(inputs, definition, spec, *, broker_socket=None, cance
     if budget>(python.MAX_PYTHON_BAR_EVALUATIONS if is_python else visual.MAX_BAR_EVALUATIONS):
         raise ValueError("Walk-Forward exceeds total candle-evaluation budget")
     results=[]
+    analytics=OOSAccumulator()
     for window in windows:
         check()
         warmup=window.start-duration
@@ -63,11 +65,13 @@ def optimize_walk_forward(inputs, definition, spec, *, broker_socket=None, cance
         offset=window.index*steps
         def update(n,_):
             if progress and (offset==0 or n>0): progress(offset+n,total)
+        def observe(points,balance):
+            analytics.add(window.index,points,balance,cancelled)
         if is_python:
             result=python.optimize_python(segment,definition,child,broker_socket=broker_socket,
-                cancelled=cancelled,progress=update,deadline=deadline)
+                cancelled=cancelled,progress=update,deadline=deadline,holdout_observer=observe)
         else:
-            result=visual.optimize_visual(segment,definition,child,cancelled=cancelled,progress=update)
+            result=visual.optimize_visual(segment,definition,child,cancelled=cancelled,progress=update,holdout_observer=observe)
         results.append(visual.WalkForwardWindow(index=window.index,input_id=result.input_id,
             training_warmup_start=warmup,trials=result.trials,ranking=result.ranking,holdout=result.holdout,
             native_result=getattr(result,"native_result",None)))
@@ -75,7 +79,7 @@ def optimize_walk_forward(inputs, definition, spec, *, broker_socket=None, cance
     evaluated=sum(w.holdout.trial is not None for w in results)
     wf=visual.WalkForwardResult(windows=tuple(results),evaluated_windows=evaluated,
         skipped_windows=len(results)-evaluated,
-        unused_tail_minutes=int((dataset.end-windows[-1].end).total_seconds()//60))
+        unused_tail_minutes=int((dataset.end-windows[-1].end).total_seconds()//60),analytics=analytics.summarize(results))
     cls=python.PythonOptimizationResult if is_python else visual.OptimizationResult
     # No global ranking: order and selection are meaningful only within a window.
     return cls(input_id=inputs.input_id,template=definition,spec=spec,trials=(),ranking=(),walk_forward_result=wf)

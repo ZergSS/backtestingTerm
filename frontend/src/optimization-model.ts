@@ -18,7 +18,32 @@ export type PythonTemplate=Extract<Draft,{kind:"python"}>;
 export type HoldoutResult={full_input_id:string;input_id:string;training_start:string;start:string;end:string;warmup_start:string;trial:Trial|null};
 export type NativeOptimizationSummary={version:string;scores:(string|null)[];best_index:number|null};
 export type WalkForwardWindow={index:number;input_id:string;training_warmup_start:string;trials:Trial[];ranking:number[];holdout:HoldoutResult;native_result?:NativeOptimizationSummary|null};
-export type WalkForwardResult={windows:WalkForwardWindow[];evaluated_windows:number;skipped_windows:number;unused_tail_minutes:number};
+export type WalkForwardPoint={window_index:number;time:string;equity_index:string;drawdown_pct:string};
+// Keep gaps between independent windows; deduplicate within a window only.
+export function walkForwardSeries(points:WalkForwardPoint[],kind:"equity_index"|"drawdown_pct"){
+  const groups=new Map<number,Map<number,{time:number;value:number}>>();
+  for(const p of points){
+    const time=Date.parse(p.time)/1000,value=Number(p[kind]);
+    if(!Number.isFinite(time)||!Number.isFinite(value))continue;
+    let group=groups.get(p.window_index);
+    if(!group){group=new Map();groups.set(p.window_index,group);}
+    group.set(time,{time,value});
+  }
+  return [...groups.entries()].sort(([a],[b])=>a-b).map(([window,group])=>({
+    window,data:[...group.values()].sort((a,b)=>a.time-b.time)
+  }));
+}
+export type WalkForwardAnalytics={
+  version:"1";curve_status:"complete"|"partial"|"nonpositive_equity"|"no_evaluated_windows";
+  curve:WalkForwardPoint[];observed_points:number;final_index:string|null;compounded_return_pct:string|null;max_drawdown_pct:string|null;
+  profitable_windows:number;losing_windows:number;flat_windows:number;profitable_share_pct:string|null;total_trades:number;
+  mean_is_return_pct:string|null;mean_oos_return_pct:string|null;median_oos_return_pct:string|null;best_oos_return_pct:string|null;
+  worst_oos_return_pct:string|null;worst_window_drawdown_pct:string|null;is_daily_return_pct:string|null;oos_daily_return_pct:string|null;wfe_pct:string|null;
+  adjacent_comparisons:number;parameter_changes:number;
+  parameters:{axis_index:number;distinct_values:number;minimum:string;maximum:string;dominant_share_pct:string;frequencies:{value:string;count:number}[]}[];
+  combinations:{values:string[];count:number}[];
+};
+export type WalkForwardResult={windows:WalkForwardWindow[];evaluated_windows:number;skipped_windows:number;unused_tail_minutes:number;analytics?:WalkForwardAnalytics|null};
 export type OptimizationReport={kind?:"python";format_version:'1';input_id:string;template:Definition|PythonTemplate;spec:OptimizationSpec|PythonOptimizationSpec;trials:Trial[];ranking:number[];holdout?:HoldoutResult|null;native_result?:NativeOptimizationSummary|null;walk_forward_result?:WalkForwardResult|null};
 export type OptimizationJob={id:string;strategy_id:string;revision:number;status:string;processed_trials:number;total_trials:number|null;error:string|null;cancel_requested:boolean;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string};optimization_spec:OptimizationSpec|PythonOptimizationSpec;summary?:{input_id:string;objective:Objective;trial_count:number;ranked_count:number;invalid_count:number;best:Trial|null}|null};
 

@@ -555,6 +555,13 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
             result=(await client.get(path+"/report")).json()
             full=BacktestInput.model_validate_json((await client.get(path+"/export/input")).content)
             self.assertEqual(full.input_id,result["input_id"])
+            analytics=result["walk_forward_result"]["analytics"]
+            self.assertEqual(analytics["curve_status"],"complete")
+            for kind in ("walk-forward","oos-curve","walk-forward-summary"):
+                export=await client.get(path+"/export/"+kind)
+                self.assertEqual(export.status_code,200)
+                self.assertIn("text/csv",export.headers["content-type"])
+                self.assertTrue(export.content.startswith(b"\xef\xbb\xbf"))
             self.assertEqual((await client.post(path+"/trials/0/backtest")).status_code,409)
             self.assertEqual((await client.post(path+"/trials/0/backtest?window=9")).status_code,404)
             for w in result["walk_forward_result"]["windows"]:

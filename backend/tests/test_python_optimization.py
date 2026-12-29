@@ -165,6 +165,10 @@ def test_native_parameters_are_forwarded_in_sandbox_and_change_identity(monkeypa
         with patch.object(NativeSession,"optimize",screened):
             wf=optimize_python(longer,definition(),walk,broker_socket="/unused").walk_forward_result
         assert len(wf.windows)==2
+        assert wf.analytics.curve_status=="complete"
+        assert wf.analytics.observed_points>0
+        assert wf.analytics.curve[-1].equity_index==wf.analytics.final_index
+
         assert seen==[int((w.holdout.start-MIN).timestamp()) for w in wf.windows]
         assert all(w.native_result is not None and w.holdout.trial.index==w.ranking[0] for w in wf.windows)
         with pytest.raises(ValueError,match="Unknown numeric"):
