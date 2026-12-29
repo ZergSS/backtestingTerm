@@ -1,5 +1,6 @@
 """Private Unix-socket build manager. Only fixed build requests are accepted."""
 import json
+import tomllib
 import logging
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ from app.strategies.isolated.manager_protocol import (
 )
 from app.strategies.isolated.protocol import SandboxError,decode,encode
 from app.backtest.runner import BacktestCancelled
-from app.project_snapshot import ProjectSnapshot,canonical,validate_snapshot,SHA,NAME
+from app.project_snapshot import ProjectSnapshot,canonical,validate_snapshot,read_snapshot,SHA,NAME
 from app.strategies.isolated.project_build import read_record,approve_project
 import re
 
@@ -104,6 +105,10 @@ class BuildManager:
             record=read_record(self.directory,digest)
             if record["name"]!=name or not record.get("checked"):
                 raise ValueError("Check this project first")
+            snap = read_snapshot(self.directory/("project-snapshot-"+digest+".json"), digest)
+            lock = tomllib.loads(snap.files["uv.lock"])
+            if not any(pkg.get("name") == "pytest" for pkg in lock["package"]):
+                raise ValueError("pytest отсутствует в снимке проекта. Добавьте pytest в Dev, синхронизируйте uv и повторите проверку проекта.")
             module,class_name=record["module"],record["class_name"]
         else:
             raise ValueError("Invalid project operation")

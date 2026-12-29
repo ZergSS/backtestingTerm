@@ -13,6 +13,7 @@ async function request<T>(path='',body?:unknown):Promise<T>{
 }
 export function PythonProjects({onDirty,onConnect}:{onDirty:(value:boolean)=>void;onConnect:(id:string)=>void}){
   const dirty=useRef(false);
+  const archiveInput=useRef<HTMLInputElement>(null);
   const [filesDirty,setFilesDirty]=useState(false);
   const setFileDirty=useCallback((value:boolean)=>{dirty.current=value;setFilesDirty(value);onDirty(value);},[onDirty]);
   const [view,setView]=useState<'files'|'environment'|'checks'>('files');
@@ -25,7 +26,7 @@ export function PythonProjects({onDirty,onConnect}:{onDirty:(value:boolean)=>voi
   const [preset,setPreset]=useState('technical');
   const [pkg,setPkg]=useState('');
   const [group,setGroup]=useState<'runtime'|'dev'>('runtime');
-  const [devDependencies,setDevDependencies]=useState('');
+  const [devDependencies,setDevDependencies]=useState('pytest');
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const [available,setAvailable]=useState(false);
@@ -39,6 +40,26 @@ export function PythonProjects({onDirty,onConnect}:{onDirty:(value:boolean)=>voi
   const project=rows.find(p=>p.name===selected);
   const installing=busy||rows.some(p=>p.status==='installing');
   async function perform(fn:()=>Promise<Project>){setBusy(true);setError('');try{const p=await fn();setSelected(p.name);setRows(old=>[...old.filter(x=>x.name!==p.name),p].sort((a,b)=>a.name.localeCompare(b.name)));}catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}}
+  async function importZip(file:File){
+    if(installing||filesDirty||!available)return;
+    if(file.size>8*1024*1024){setError('ZIP превышает 8 МиБ.');return;}
+    await perform(async()=>{
+      const r=await fetch('/api/python-projects/import',{method:'POST',headers:{'Content-Type':'application/zip'},body:file});
+      const data=await r.json();if(!r.ok)throw Error(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail??data));
+      setView('files');return data as Project;
+    });
+  }
+  async function downloadZip(){
+    if(!project||installing||filesDirty||project.status!=='ready')return;
+    setBusy(true);setError('');
+    try{
+      const r=await fetch('/api/python-projects/'+encodeURIComponent(project.name)+'/archive');
+      if(!r.ok){const data=await r.json();throw Error(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail??data));}
+      const url=URL.createObjectURL(await r.blob());
+      const a=document.createElement('a');a.href=url;a.download=project.name+'.zip';document.body.appendChild(a);a.click();a.remove();
+      window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}
+  }
   function add(){if(!project||!pkg.trim()||installing||filesDirty)return;void perform(async()=>{const p=await request<Project>('/'+project.name+'/packages',{action:'add',package:pkg.trim(),group});setPkg('');return p;});}
   function change(action:'remove'|'sync'|'upgrade'|'upgrade_all',packageName='',targetGroup:'runtime'|'dev'='runtime'){
     if(!project||installing||filesDirty)return;
@@ -48,7 +69,7 @@ export function PythonProjects({onDirty,onConnect}:{onDirty:(value:boolean)=>voi
   }
   async function copy(value:string){try{await navigator.clipboard.writeText(value);setCopied(value);window.setTimeout(()=>setCopied(''),1500);}catch{setError('Не удалось скопировать. Выделите путь вручную.');}}
   return <section className="sw-projects">
-    <div className="sw-row sw-project-top"><h3>Python-проекты · uv</h3><button onClick={()=>select('')}>+ Создать проект</button></div>
+    <div className="sw-row sw-project-top"><h3>Python-проекты · uv</h3><div className="sw-row"><input ref={archiveInput} type="file" accept=".zip,application/zip" hidden onChange={e=>{const f=e.target.files?.[0];e.target.value='';if(f)void importZip(f);}}/><button className="secondary" disabled={!available||installing||filesDirty} onClick={()=>archiveInput.current?.click()}>Импорт ZIP</button><button onClick={()=>select('')}>+ Создать проект</button></div></div>
     {!available&&<p className="sw-error">Сервис Python-проектов недоступен. Проверьте docker compose ps python-projects.</p>}
     {error&&<p className="sw-error" role="alert">{error}</p>}
     <div className="sw-project-layout">
@@ -69,7 +90,7 @@ export function PythonProjects({onDirty,onConnect}:{onDirty:(value:boolean)=>voi
         <p className="sw-note">uv создаст lock-файл и виртуальное окружение внутри Docker. Выбирайте пакеты с готовыми wheels для указанной версии Python. Подключение проекта к Backtest — отдельный этап.</p>
         <button disabled={!available||installing}>Создать и установить</button>
       </form>:<>
-        <div className="sw-row"><h3>{project.name}</h3><span className={'sw-status '+(project.status==='ready'?'completed':project.status==='failed'?'failed':'')}>Python {project.python} · {labels[project.status]}</span></div>
+        <div className="sw-row"><h3>{project.name}</h3><button className="secondary" disabled={!available||installing||filesDirty||project.status!=='ready'} onClick={()=>void downloadZip()}>Скачать ZIP</button><span className={'sw-status '+(project.status==='ready'?'completed':project.status==='failed'?'failed':'')}>Python {project.python} · {labels[project.status]}</span></div>
         {project.error&&<p className="sw-error">{project.error}</p>}
         <div className="sw-row"><button className={view==='files'?'active':'secondary'} onClick={()=>setView('files')}>Файлы проекта</button><button className={view==='environment'?'active':'secondary'} onClick={()=>setView('environment')}>Окружение и VS Code</button><button className={view==='checks'?'active':'secondary'} onClick={()=>setView('checks')}>Проверка и Backtest</button></div>
         <div hidden={view!=='files'}><ProjectFiles key={project.name} project={project.name} disabled={project.status==='installing'||!available} onDirty={setFileDirty}/></div>

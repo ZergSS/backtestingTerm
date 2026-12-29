@@ -10,21 +10,25 @@ import re
 import subprocess
 from threading import Lock, Thread
 import tomllib
+from tempfile import TemporaryDirectory
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
+from starlette.concurrency import run_in_threadpool
 from packaging.requirements import Requirement, InvalidRequirement
 from packaging.utils import canonicalize_name
 from pydantic import BaseModel, ConfigDict, Field
 try:
     from . import python_project_files as files
+    from . import project_archive as archives
 except ImportError:  # standalone workspace container
     import python_project_files as files
+    import project_archive as archives
 
 try:
-    from .project_snapshot import CheckProject, ProjectSnapshot, allowed_path, validate_snapshot, MAX_FILES
+    from .project_snapshot import CheckProject, ProjectSnapshot, allowed_path, validate_snapshot, validate_lock, MAX_FILES
 except ImportError:
-    from project_snapshot import CheckProject, ProjectSnapshot, allowed_path, validate_snapshot, MAX_FILES
+    from project_snapshot import CheckProject, ProjectSnapshot, allowed_path, validate_snapshot, validate_lock, MAX_FILES
 
 NAME = r"^[a-z0-9][a-z0-9-]{0,47}$"
 PYTHONS = ("3.11", "3.12", "3.13", "3.14")
@@ -308,6 +312,66 @@ class Projects:
             self.start(meta)
         return self.detail(req.name)
 
+    def export_archive(self, name):
+        with self.lock:
+            self.ensure_idle()
+            meta = self.load(name)
+            path = self.folder(name)
+            if self.detail(name)["status"] != "ready":
+                raise ValueError("Synchronize the project before exporting")
+            managed_config(path, name, meta["python"])
+            raw = archives.pack(path)
+            contents = archives.unpack(raw)
+            validate_lock(tomllib.loads(contents["uv.lock"].decode()), name)
+            if self.detail(name)["status"] != "ready" or files.digest(contents["uv.lock"]) != meta["lock_sha"]:
+                raise ValueError("Project environment changed during export")
+            return raw
+
+    def import_archive(self, raw):
+        contents = archives.unpack(raw)
+        config = tomllib.loads(contents["pyproject.toml"].decode())
+        project = config.get("project")
+        if not isinstance(project, dict):
+            raise ValueError("Invalid project metadata")
+        name = project.get("name")
+        if not isinstance(name, str) or not re.fullmatch(NAME, name):
+            raise ValueError("Invalid project name")
+        version = next((v for v in PYTHONS if project.get("requires-python") ==
+                        f">={v},<3.{int(v.split('.')[1])+1}"), None)
+        if not version or (".python-version" in contents and contents[".python-version"].decode().strip() != version):
+            raise ValueError("Unsupported Python version")
+        validate_lock(tomllib.loads(contents["uv.lock"].decode()), name)
+        with self.lock:
+            self.ensure_idle()
+            path = self.folder(name)
+            if path.exists() or (self.state / (name + ".json")).exists():
+                raise HTTPException(409, "Project already exists; import never overwrites a project")
+            with TemporaryDirectory(dir=self.root, prefix=".import-") as tmp:
+                stage = Path(tmp)
+                for filename, content in contents.items():
+                    target = stage / filename
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(content)
+                _, values, dev = managed_config(stage, name, version)
+                atomic_write(stage / ".python-version", version + "\n")
+                if not (stage / ".gitignore").exists():
+                    atomic_write(stage / ".gitignore", ".venv/\n__pycache__/\n.pytest_cache/\n")
+                (stage / ".vscode").mkdir()
+                atomic_write(stage / ".vscode/settings.json", json.dumps({
+                    "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+                    "python.analysis.extraPaths": ["/opt/zergs-sdk", "${workspaceFolder}/src"]
+                }, indent=2))
+                (stage / "src").mkdir(exist_ok=True)
+                (stage / "tests").mkdir(exist_ok=True)
+                # Atomic no-overwrite rename into the project registry.
+                with files.directory(self.root) as fd:
+                    files.rename_no_replace(fd, stage.name, fd, name)
+            meta = {"name": name, "python": version, "dependencies": values,
+                    "dev_dependencies": dev, "status": "installing", "error": None,
+                    "last_action": {"action": "import", "package": "", "group": "runtime"}}
+            self.start(meta, "__restore_locked__")
+        return self.detail(name)
+
     def action(self, name, req):
         with self.lock:
             self.ensure_idle()
@@ -382,10 +446,11 @@ class Projects:
         lock_args = ["lock", *options]
         if upgrade == "*":
             lock_args.append("--upgrade")
-        elif upgrade:
+        elif upgrade and upgrade != "__restore_locked__":
             lock_args.extend(["--upgrade-package", upgrade])
         with log.open("wb") as stream:
-            for args in (lock_args, ["sync", "--locked", "--no-install-project", *options]):
+            sync_args = ["sync", "--locked", "--no-install-project", *options]
+            for args in ([sync_args] if upgrade == "__restore_locked__" else [lock_args, sync_args]):
                 stream.write(("uv " + " ".join(args) + "\n").encode())
                 stream.flush()
                 subprocess.run(["uv", *args], cwd=path, env=env, stdout=stream,
@@ -550,3 +615,21 @@ def snapshot_project(name: str, body: CheckProject):
             return snap.model_dump()
         except (ValueError, KeyError, TypeError, OSError) as exc:
             raise HTTPException(422, "Snapshot validation: " + str(exc)[:400]) from exc
+
+@app.get("/projects/{name}/archive")
+def export_project(name: str):
+    try:
+        raw = manager().export_archive(name)
+        return Response(raw, media_type="application/zip",
+                        headers={"Content-Disposition": f'attachment; filename="{name}.zip"'})
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError) as exc:
+        raise HTTPException(422, "Archive export: " + str(exc)[:300]) from exc
+
+
+@app.post("/projects/import", status_code=202)
+async def import_project(request: Request):
+    raw = await archives.read_body(request)
+    try:
+        return await run_in_threadpool(manager().import_archive, raw)
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError) as exc:
+        raise HTTPException(422, "Archive import: " + str(exc)[:300]) from exc

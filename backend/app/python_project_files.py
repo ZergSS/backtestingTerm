@@ -82,13 +82,13 @@ def info(fd, name):
     return os.stat(name, dir_fd=fd, follow_symlinks=False)
 
 
-def read_raw(fd, name):
+def read_raw(fd, name, *, limit=MAX_BYTES):
     with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as stream:
         st = os.fstat(stream.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_BYTES:
-            raise HTTPException(422, "Not a regular text file or file exceeds 256 KiB")
-        raw = stream.read(MAX_BYTES + 1)
-    if len(raw) > MAX_BYTES or b"\x00" in raw:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
+            raise HTTPException(422, "Not a regular text file or file exceeds size limit")
+        raw = stream.read(limit + 1)
+    if len(raw) > limit or b"\x00" in raw:
         raise HTTPException(422, "Binary or oversized file")
     try:
         raw.decode("utf-8")

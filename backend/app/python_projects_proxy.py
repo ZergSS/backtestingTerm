@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from app.python_projects import CreateProject, PackageAction, NAME
 from app.python_project_files import FileWrite, FileAction
+from app.project_archive import read_body, MAX_ARCHIVE
 
 router = APIRouter(prefix="/api/python-projects", tags=["python-projects"])
 
@@ -138,3 +139,36 @@ async def connect_project(request:Request,name:str,body:ConnectProject):
                       environment_image=record["image_id"],signal_timeframe=body.signal_timeframe,
                       project_snapshot=body.snapshot,project_module=record["module"],project_class=record["class_name"])
     return await request.app.state.strategy_service.store.create(draft)
+
+@router.get("/{name}/archive")
+async def archive_export(name: str):
+    suffix = project_path(name)
+    base = os.environ.get("PYTHON_PROJECTS_URL")
+    if not base:
+        raise HTTPException(503, "Python project service not configured")
+    try:
+        async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
+            response = await client.get(base + "/projects" + suffix + "/archive")
+        if response.status_code != 200:
+            return Response(response.content, status_code=response.status_code, media_type="application/json")
+        if len(response.content) > MAX_ARCHIVE or response.headers.get("content-type") != "application/zip":
+            raise HTTPException(502, "Invalid archive response")
+        return Response(response.content, media_type="application/zip",
+                        headers={"Content-Disposition": f'attachment; filename="{name}.zip"'})
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, "Python project service unavailable") from exc
+
+
+@router.post("/import")
+async def archive_import(request: Request):
+    raw = await read_body(request)
+    base = os.environ.get("PYTHON_PROJECTS_URL")
+    if not base:
+        raise HTTPException(503, "Python project service not configured")
+    try:
+        async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
+            response = await client.post(base + "/projects/import", content=raw,
+                                         headers={"Content-Type": "application/zip"})
+        return Response(response.content, status_code=response.status_code, media_type="application/json")
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, "Python project service unavailable") from exc

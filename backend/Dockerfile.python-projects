@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
     && mkdir -p /workspace/projects /workspace/toolchains /workspace/cache \
     && chown -R developer:developer /workspace
 WORKDIR /opt/project-manager
-COPY app/python_projects.py app/python_project_files.py app/project_snapshot.py ./
+COPY app/python_projects.py app/python_project_files.py app/project_snapshot.py app/project_archive.py ./
 # IDE-only SDK sources, matching the trusted runner copy; no API/provider code.
 COPY app/__init__.py app/trading.py app/statistics.py app/execution.py app/inverse.py app/spot.py app/moex_futures.py /opt/zergs-sdk/app/
 COPY app/models/__init__.py app/models/market.py /opt/zergs-sdk/app/models/

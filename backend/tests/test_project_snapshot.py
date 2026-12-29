@@ -76,6 +76,8 @@ def test_docker_recipe_only_copies_source_after_sync():
 def test_manager_fixed_project_jobs_and_approval(tmp_path):
     manager=BuildManager(tmp_path)
     snap=fixture()
+    snap.files["pyproject.toml"]=project_toml("demo","3.12",[],["pytest"])
+    snap.files["uv.lock"]+='\n[[package]]\nname="pytest"\nversion="8.3.5"\nsource={registry="https://pypi.org/simple"}\n'
     process=Mock()
     process.poll.return_value=None
     with patch("app.strategies.isolated.environment_manager.subprocess.Popen",return_value=process) as launch:
@@ -149,3 +151,18 @@ def test_workspace_snapshot_api(tmp_path, monkeypatch):
     assert result.files==snap.files
     assert ".env" not in result.files
     assert validate_snapshot(result)==validate_snapshot(snap)
+
+
+def test_missing_pytest_rejected_before_builder(tmp_path):
+    manager=BuildManager(tmp_path)
+    snap=fixture()
+    sha=validate_snapshot(snap)
+    (tmp_path/("project-snapshot-"+sha+".json")).write_bytes(canonical(snap))
+    save_record(tmp_path,{"name":"demo","snapshot":sha,"image_id":"sha256:"+"a"*64,
+                         "base_image_id":"sha256:"+"b"*64,"runtime_base":"sha256:"+"c"*64,
+                         "python":"3.12","module":"strategy","class_name":"MyStrategy",
+                         "checked":True,"tested":False,"created_at":"2026-12-29T00:00:00+00:00"})
+    with patch("app.strategies.isolated.environment_manager.subprocess.Popen") as launch:
+        with pytest.raises(ValueError,match="pytest"):
+            manager.start_project("demo","test",sha)
+        launch.assert_not_called()
