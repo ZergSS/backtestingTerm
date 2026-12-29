@@ -90,8 +90,8 @@ def serve(reader, writer, *, guard):
             elif native is not None:
                 if kind == "native_bars":
                     result = native.bars(data)
-                elif kind == "native_run" and data == {}:
-                    result = native.run()
+                elif kind == "native_run" and set(data) in (set(), {"parameters"}):
+                    result = native.run(data.get("parameters"))
                 elif kind == "native_page":
                     result = native.page(data)
                 else:

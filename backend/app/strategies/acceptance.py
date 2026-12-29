@@ -1,6 +1,7 @@
 """v0.9.0 local acceptance via the deployed API; only synthetic strategies, no real orders."""
 import argparse
 from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
 from hashlib import sha256
 from time import monotonic, sleep
 from uuid import uuid4
@@ -16,8 +17,9 @@ from app.strategies.sdk import SignalStrategy, OrderRequest, Submit, Close
 from signals import direction
 
 class MyStrategy(SignalStrategy):
-    def __init__(self, environment):
+    def __init__(self, environment, margin=10000):
         super().__init__(environment)
+        self.margin = Decimal(str(margin))
         self.submitted = False
 
     def on_signal(self, context):
@@ -25,12 +27,14 @@ class MyStrategy(SignalStrategy):
             return [Close(position_id=p.id) for p in context.account.positions if not p.close_pending]
         if not self.submitted and direction(2, 1) == 1:
             self.submitted = True
-            return [Submit(request=OrderRequest(side="long", margin=Decimal("10000")))]
+            return [Submit(request=OrderRequest(side="long", margin=self.margin))]
 '''
 NATIVE = '''from backtesting import Strategy
 from signals import direction
 
 class MyStrategy(Strategy):
+    units = 1
+
     def init(self):
         self.submitted = False
 
@@ -39,7 +43,7 @@ class MyStrategy(Strategy):
             self.position.close()
         elif not self.submitted and direction(2, 1) == 1:
             self.submitted = True
-            self.buy(size=1)
+            self.buy(size=self.units)
 '''
 FILES = {
     "src/sdk_strategy.py": SDK,
@@ -151,7 +155,39 @@ def run_backtest(client, payload, engine, snapshot, image, timeout):
     return report
 
 
-def acceptance(client, *, exchange, day, timeout, repeat=False, name=None):
+def run_optimization(client,payload,engine,timeout,repeat=False):
+    axis=dict(field="margin" if engine=="sdk" else "units",indicator_id=None,value_type="int",
+              values=[10000,20000] if engine=="sdk" else [1,2])
+    body={"run":payload,"spec":{"kind":"python","method":"grid","objective":"return_pct","axes":[axis]}}
+    def sweep():
+        job=call(client,"POST","/api/optimizations",status=202,json=body).json()
+        path="/api/optimizations/"+job["id"]
+        completed=wait(client,path,timeout,done={"completed"},failures={"failed","cancelled"})
+        require(completed["processed_trials"]==completed["total_trials"]==2,"Python trial count mismatch")
+        report=call(client,"GET",path+"/report").json()
+        require(report["kind"]=="python" and report["template"]["engine"]==engine,"Wrong optimization engine")
+        require(len(report["ranking"])==2 and len({t["run_id"] for t in report["trials"]})==2,
+                "Expected two rankable independent Python candidates")
+        return path,report
+
+    path,report=sweep()
+    if repeat:
+        _,again=sweep()
+        require(report==again,"Repeated Python optimization differs")
+    best=next(t for t in report["trials"] if t["index"]==report["ranking"][0])
+    selected=call(client,"POST",path+f"/trials/{best['index']}/backtest",status=202).json()
+    backtest="/api/backtests/"+selected["id"]
+    wait(client,backtest,timeout,done={"completed"},failures={"failed","cancelled"})
+    full=call(client,"GET",backtest+"/report").json()
+    require(full["metadata"]["run_id"]==best["run_id"] and full["metadata"]["input_id"]==report["input_id"],
+            "Candidate identity mismatch")
+    require(Decimal(full["statistics"]["return_pct"])==Decimal(best["return_pct"]),"Candidate return mismatch")
+    require(call(client,"GET",path+"/export/input").json()==call(client,"GET",backtest+"/export/input").json(),
+            "Candidate input differs")
+    print(f"PASS: {engine} Python optimization, 2/2; exact candidate Backtest; {best['values']}; input={report['input_id']}",flush=True)
+
+
+def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False):
     name = name or PREFIX + uuid4().hex[:8]
     root = PROJECTS + "/" + name
     print(f"Acceptance project (retained): {name}", flush=True)
@@ -203,6 +239,8 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None):
             again=run_backtest(client,payload,engine,snapshot,tested["image_id"],timeout)
             require(report==again, "Repeated report differs for "+engine)
             print(f"PASS: {engine} identical repeated report",flush=True)
+        if optimize:
+            run_optimization(client,payload,engine,timeout,repeat)
     rule={"conditions":[{"left":{"kind":"price","field":"close"},"operator":"gt",
                          "right":{"kind":"constant","value":0}}]}
     visual=call(client,"POST","/api/strategies",status=201,json={"kind":"visual","definition":{
@@ -221,11 +259,12 @@ def main():
     parser.add_argument("--port",type=int,default=8000,help="Local backend port (inside Docker: 8000)")
     parser.add_argument("--timeout",type=float,default=1800,help="Maximum seconds per operation")
     parser.add_argument("--repeat",action="store_true",help="Repeat each backtest and compare complete reports")
+    parser.add_argument("--optimize",action="store_true",help="Also sweep numeric SDK and native project parameters")
     args=parser.parse_args()
     if not 1<=args.port<=65535 or not 1<=args.timeout<=3600 or args.date>=datetime.now(UTC).date():
         parser.error("Choose valid port, timeout and a completed UTC day")
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}",timeout=45,trust_env=False) as client:
-        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat)
+        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize)
 
 
 if __name__=="__main__":

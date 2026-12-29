@@ -54,11 +54,32 @@ class NativeSession:
             self.rows.append((stamp,o,h,l,c,v))
         return {"received":len(self.rows)}
 
-    def run(self):
+    def run(self, parameters=None):
         from backtesting import Backtest
         import pandas as pd
         if self.equity is not None or len(self.rows)-self.warmup<3:
             raise ValueError("Need at least three trading candles")
+        parameters={} if parameters is None else parameters
+        if not isinstance(parameters,dict) or len(parameters)>8:
+            raise ValueError("Invalid native parameters")
+        for key,value in parameters.items():
+            if not isinstance(key,str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}",key):
+                raise ValueError("Invalid native parameter name")
+            if type(value) not in (int,float) or not math.isfinite(value) or abs(value)>10**12:
+                raise ValueError("Invalid native numeric parameter")
+            # Only numeric attributes declared by the user's strategy hierarchy,
+            # never library internals or methods.
+            default=None
+            for cls in self.cls.__mro__:
+                if cls is self.base:
+                    break
+                if key in vars(cls):
+                    default=vars(cls)[key]
+                    break
+            if type(default) not in (int,float):
+                raise ValueError(f"Unknown numeric strategy parameter: {key}")
+            if type(default) is int and type(value) is not int:
+                raise ValueError(f"Integer strategy parameter required: {key}")
         frame = pd.DataFrame(self.rows,columns=["Time","Open","High","Low","Close","Volume"])
         frame.index=pd.to_datetime(frame.pop("Time"),unit="s",utc=True)
         warmup = self.warmup
@@ -77,7 +98,7 @@ class NativeSession:
 
         stats = Backtest(frame,TradingOnly,cash=self.cash,commission=self.commission,
                          margin=1,trade_on_close=False,hedging=False,exclusive_orders=False,
-                         finalize_trades=True).run()
+                         finalize_trades=True).run(**parameters)
         equity = stats["_equity_curve"]["Equity"]
         trades = stats["_trades"]
         if len(equity)!=len(self.rows) or len(trades)>MAX_TRADES:

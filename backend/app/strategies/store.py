@@ -10,7 +10,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.strategies.models import RunRequest, StrategyDraft
-from app.strategies.optimization import OptimizationSpec, validate_targets
+from app.strategies.optimization import OptimizationSpec, PythonOptimizationSpec, validate_targets
 
 metadata=sa.MetaData()
 json_type=sa.JSON().with_variant(JSONB(),"postgresql")
@@ -167,8 +167,8 @@ class StrategyStore:
             if row is None: raise NotFound("Strategy revision not found")
             if row["archived"]: raise Conflict("Strategy is archived")
             if row["payload"]["kind"]=="python":
-                if optimization is not None or selection is not None:
-                    raise Conflict("Only visual strategies support optimization at this stage")
+                if optimization is not None and not isinstance(optimization,PythonOptimizationSpec):
+                    raise Conflict("Python strategies require a Python optimization specification")
                 if not allow_python:
                     raise Conflict("Python execution requires the isolated runner broker (not available)")
                 from app.strategies.models import PythonDraft
@@ -184,6 +184,8 @@ class StrategyStore:
                 if draft.signal_timeframe.value=="30s":
                     raise Conflict("30s signals require 30s base history")
             else:
+                if isinstance(optimization,PythonOptimizationSpec):
+                    raise Conflict("Visual strategies require a visual optimization specification")
                 from app.strategies.visual import VisualStrategyDefinition
                 definition=VisualStrategyDefinition.model_validate(row["payload"]["definition"])
                 if definition.signal_timeframe.value=="30s":

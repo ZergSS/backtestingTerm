@@ -501,7 +501,7 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
             await self.service.enqueue_optimization(OptimizationRequest(run=req,spec=OptimizationSpec(
                 axes=(ParameterAxis(indicator_id="missing",field="period",values=(5,)),))))
         py=await self.store.create(PythonDraft(kind="python",name="Python",source="pass"))
-        with self.assertRaisesRegex(Conflict,"Only visual"):
+        with self.assertRaisesRegex(Conflict,"Python strategies require"):
             await self.service.enqueue_optimization(OptimizationRequest(run=request(py["id"]),spec=spec))
         self.assertEqual(len(await self.store.list_runs(kind="optimization")),1)
 
@@ -534,6 +534,63 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.store.claim())["id"],queued["id"])
         await self.store.recover()
         self.assertEqual((await self.store.get_run(queued["id"],kind="optimization"))["status"],"failed")
+
+    async def test_python_optimization_api_and_selected_immutable_candidate(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from app.strategies.optimization import PythonOptimizationSpec,PythonParameterAxis
+        from app.strategies.sdk import SignalStrategy,run_strategy
+        from app.backtest.data import StrategySpec
+        draft=PythonDraft(kind="python",name="Parameterized SDK",source="pass")
+        row=await self.store.create(draft)
+        spec=PythonOptimizationSpec(kind="python",axes=(PythonParameterAxis(field="period",
+            value_type="int",values=(5,9)),),min_trades=0)
+        body=OptimizationRequest(run=request(row["id"]),spec=spec)
+        with self.assertRaisesRegex(Conflict,"isolated runner"):
+            await self.service.enqueue_optimization(body)
+        self.service.broker_socket=Path(self.temp.name)/"runner.sock"
+        self.service.python_available=lambda:True
+        seen=[]
+        def runner(inputs,source,**kwargs):
+            seen.append(kwargs["parameters"])
+            return run_strategy(inputs,SignalStrategy,signal_timeframe=kwargs["signal_timeframe"],
+                strategy_spec=StrategySpec.from_parameters("isolated-python","1",kwargs["parameters"]),
+                cancelled=kwargs["cancelled"])
+        app=FastAPI();app.state.strategy_service=self.service;app.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+            response=await client.post("/api/optimizations",json=body.model_dump(mode="json"))
+            self.assertEqual(response.status_code,202,response.text)
+            key=response.json()["id"]
+            self.service.start()
+            with patch("app.strategies.python_optimization.run_isolated",side_effect=runner),patch(
+                    "app.strategies.service.run_isolated",side_effect=runner):
+                result=await await_status(self.store,key,kind="optimization")
+                self.assertEqual(result["status"],"completed",result)
+                report=(await client.get(f"/api/optimizations/{key}/report")).json()
+                self.assertEqual(report["kind"],"python")
+                self.assertEqual(report["ranking"],[0,1])
+                await self.store.revise(row["id"],1,PythonDraft(kind="python",name="Changed",source="pass"))
+                selected=await client.post(f"/api/optimizations/{key}/trials/1/backtest")
+                self.assertEqual(selected.status_code,202,selected.text)
+                done=await await_status(self.store,selected.json()["id"])
+                self.assertEqual(done["status"],"completed",done)
+                self.assertEqual(done["revision"],1)
+                self.assertEqual(done["summary"]["metadata"]["run_id"],report["trials"][1]["run_id"])
+                self.assertEqual(done["summary"]["metadata"]["input_id"],report["input_id"])
+                self.assertEqual(seen,[{"period":5},{"period":9},{"period":9}])
+                # The identity alone cannot detect nondeterministic economics.
+                from app.strategies.service import make_artifacts
+                def changed(result,event):
+                    summary,packed,exports=make_artifacts(result,event)
+                    summary["statistics"]["return_pct"]="123"
+                    return summary,packed,exports
+                with patch("app.strategies.service.make_artifacts",side_effect=changed):
+                    mismatch=await client.post(f"/api/optimizations/{key}/trials/1/backtest")
+                    self.assertEqual(mismatch.status_code,202)
+                    failed=await await_status(self.store,mismatch.json()["id"])
+                    self.assertEqual(failed["status"],"failed",failed)
+                    self.assertIn("Candidate result differs for return_pct",failed["error"])
+                    self.assertEqual((await client.get(f"/api/backtests/{failed['id']}/report")).status_code,409)
 
     async def test_cooperative_cancel_never_returns_partial_run(self):
         data=await prepare(request("0"*32))

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from decimal import Decimal as D
 from hashlib import sha256
 import math
+import json
 import re
 
 from app.backtest.reporting import BacktestReport
@@ -105,15 +106,27 @@ class NativeRun:
     processed_bars: int
     native_report: BacktestReport
 
+    @property
+    def input_id(self):
+        return self.native_report.metadata["input_id"]
 
-def run_native(inputs, definition, *, broker_socket, cancelled=None, progress=None):
+    @property
+    def run_id(self):
+        return self.native_report.metadata["run_id"]
+
+
+def run_native(inputs, definition, *, broker_socket, cancelled=None, progress=None,
+               parameters=None,total_seconds=900):
     dataset=inputs.dataset
     config=inputs.account_config()
     validate_native_scenario(dataset.instrument,config)
     if not definition.project_snapshot or not definition.environment_image:
         raise SandboxError("Native engine requires an approved project")
+    parameters={} if parameters is None else parameters
+    if not isinstance(parameters,dict):
+        raise SandboxError("Native parameters must be an object")
     rows,warmup=signal_bars(inputs,definition.signal_timeframe,definition.require_full_coverage,cancelled)
-    with BrokerSandbox(broker_socket,cancelled=cancelled,profile_image=definition.environment_image) as sandbox:
+    with BrokerSandbox(broker_socket,cancelled=cancelled,profile_image=definition.environment_image,total_seconds=total_seconds) as sandbox:
         channel=NativeChannel(sandbox)
         if channel.call("native_init",{"module":definition.project_module,"class_name":definition.project_class,
             "cash":float(config.balance),"commission":float(config.fee_rate),"warmup_bars":warmup},15)!={}:
@@ -124,7 +137,12 @@ def run_native(inputs, definition, *, broker_socket, cancelled=None, progress=No
             expected=i+len(batch)
             if channel.call("native_bars",{"rows":batch})!={"received":expected}:
                 raise SandboxError("Native candle count mismatch")
-        result=channel.call("native_run",{},122)
+        try:
+            result=channel.call("native_run",{"parameters":parameters} if parameters else {},122)
+        except SandboxError as exc:
+            if parameters and "Unknown native request" in str(exc):
+                raise SandboxError("Project image predates parameterized Backtesting.py; re-check, test and connect project using the new runner") from exc
+            raise
         if set(result)!={"equity_count","trade_count","open_count","version"} or result["equity_count"]!=len(rows)-warmup:
             raise SandboxError("Native result count mismatch")
         eq_count=integer(result["equity_count"],3,MAX_BARS)
@@ -162,6 +180,8 @@ def run_native(inputs, definition, *, broker_socket, cancelled=None, progress=No
     dataset_id,input_id=inputs.identities()
     identity="|".join((input_id,definition.project_snapshot,definition.environment_image,
                        definition.signal_timeframe.value,str(definition.require_full_coverage),version))
+    if parameters:
+        identity+="|"+json.dumps(parameters,sort_keys=True,separators=(",",":"),allow_nan=False)
     metadata=dict(report_schema_version=1,engine="backtesting",engine_version=version,
         dataset_id=dataset_id,input_id=input_id,run_id=sha256(identity.encode()).hexdigest(),
         execution_version="backtesting.py/"+version,exchange=dataset.instrument.exchange.value,
@@ -172,6 +192,8 @@ def run_native(inputs, definition, *, broker_socket, cancelled=None, progress=No
         processed_bars=total,signal_bars=eq_count,sample_count=len(points),strategy_name=definition.name,
         strategy_version=definition.project_snapshot,image_id=definition.environment_image,
         finalize_trades=True,trade_on_close=False,margin=1)
+    if parameters:
+        metadata["strategy_parameters"]=parameters
     account=dict(initial_balance=config.balance,final_equity=points[-1].equity,
         equity_change=points[-1].equity-config.balance,closed_net_pnl=stats["overall"]["net_profit"],
         total_commissions=stats["overall"]["commissions"] if not open_count else None)

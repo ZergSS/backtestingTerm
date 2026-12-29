@@ -76,6 +76,43 @@ class OptimizationSpec(FrozenModel):
         return tuple(reversed(result))
 
 
+MAX_PYTHON_TRIALS = 32
+
+
+class PythonParameterAxis(FrozenModel):
+    # Same stable axis key as the visual API, but the field names a Python
+    # constructor kwarg (SDK) or numeric class parameter (Backtesting.py).
+    indicator_id: Literal[None] = None
+    field: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+    value_type: Literal["int", "float"]
+    values: tuple[Number, ...] = Field(min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def check_values(self):
+        if self.field in {"environment", "self", "init", "next", "data", "orders", "trades",
+                          "position", "equity", "closed_trades", "buy", "sell", "I"}:
+            raise ValueError("Reserved Python parameter")
+        if len(set(self.values)) != len(self.values):
+            raise ValueError("Duplicate parameter value")
+        if any(abs(v) > 10**12 for v in self.values):
+            raise ValueError("Python numeric parameter exceeds bounds")
+        if self.value_type == "int" and any(v != v.to_integral_value() for v in self.values):
+            raise ValueError("Integer axis requires integer values")
+        if self.value_type == "float" and len({float(v) for v in self.values}) != len(self.values):
+            raise ValueError("Values collapse to duplicate Python floats")
+        return self
+
+
+class PythonOptimizationSpec(OptimizationSpec):
+    kind: Literal["python"]
+    axes: tuple[PythonParameterAxis, ...] = Field(min_length=1, max_length=8)
+    max_trials: int = Field(default=16, ge=1, le=MAX_PYTHON_TRIALS, strict=True)
+
+    def parameters_at(self, index: int) -> dict[str, int | float]:
+        return {axis.field: int(value) if axis.value_type == "int" else float(value)
+                for axis, value in zip(self.axes, self.values_at(index), strict=True)}
+
+
 class Trial(FrozenModel):
     index: int
     values: tuple[Decimal, ...]
@@ -156,6 +193,10 @@ def _trial(inputs, template, spec, index, cancelled):
         stats = report(run.trades, run.equity_history, inputs.account_config().balance,
                        252 if moex else 365, "Europe/Moscow" if moex else "UTC",
                        curve_stride=max(1, len(run.equity_history)))
+    return score_trial(spec, index, values, run.run_id, stats)
+
+
+def score_trial(spec, index, values, run_id, stats):
     metrics = {key: stats[key] for key in ("return_pct", "max_drawdown_pct", "sharpe_ratio")}
     metrics.update({key: stats["overall"][key] for key in ("profit_factor", "net_profit")})
     trade_count = stats["overall"]["trade_count"]
@@ -166,7 +207,7 @@ def _trial(inputs, template, spec, index, cancelled):
     elif score is None or not score.is_finite():
         reason = "Objective undefined"
     return Trial(index=index, values=values, status="unranked" if reason else "completed",
-                 score=None if reason else score, run_id=run.run_id, trade_count=trade_count,
+                 score=None if reason else score, run_id=run_id, trade_count=trade_count,
                  final_equity=stats["final_equity"], reason=reason, **metrics)
 
 
@@ -190,9 +231,13 @@ def optimize_visual(inputs: BacktestInput, template: VisualStrategyDefinition,
             progress(len(trials), len(indices))
     if cancelled and cancelled():
         raise BacktestCancelled()
+    return OptimizationResult(input_id=inputs.input_id, template=template, spec=spec,
+                              trials=tuple(trials), ranking=rank_trials(spec,trials))
+
+
+def rank_trials(spec,trials):
     eligible = [trial for trial in trials if trial.status == "completed"]
     # Decimal.copy_negate is exact even under a caller's low-precision decimal context.
     eligible.sort(key=lambda t: (t.score if spec.objective == "max_drawdown_pct"
                                  else t.score.copy_negate(), t.index))
-    return OptimizationResult(input_id=inputs.input_id, template=template, spec=spec,
-                              trials=tuple(trials), ranking=tuple(t.index for t in eligible))
+    return tuple(t.index for t in eligible)

@@ -1,5 +1,6 @@
 """One bounded local background worker; persistent queue and immutable artifacts."""
 import asyncio
+from decimal import Decimal
 from collections.abc import Awaitable, Callable
 import gzip
 import json
@@ -19,8 +20,9 @@ from app.strategies.isolated.native_host import run_native, NativeRun, validate_
 from app.strategies.isolated.protocol import SandboxError
 from app.strategies.isolated.environment_registry import read_registry, registry_path
 from app.strategies.store import Conflict, NotFound, StrategyStore
-from app.strategies.optimization import (OptimizationSpec, OptimizationResult,
+from app.strategies.optimization import (OptimizationSpec, PythonOptimizationSpec,
                                          candidate_definition, optimize_visual)
+from app.strategies.python_optimization import RESULT_ADAPTER, optimize_python
 from app.strategies.visual import VisualStrategyDefinition, run_visual
 
 log=logging.getLogger(__name__)
@@ -95,13 +97,14 @@ class StrategyService:
         return row
 
     async def enqueue_optimization(self,request):
-        row=await self.store.enqueue(request.run,self.capacity,optimization=request.spec)
+        row=await self.store.enqueue(request.run,self.capacity,optimization=request.spec,
+            allow_python=self.python_available(),approved_images={p.image_id for p in self.environments()})
         self.wake.set()
         return row
 
     async def optimization_result(self,key):
         packed=await self.store.artifact(key,"report",job_kind="optimization")
-        return await asyncio.to_thread(lambda: OptimizationResult.model_validate_json(gzip.decompress(packed)))
+        return await asyncio.to_thread(lambda: RESULT_ADAPTER.validate_json(gzip.decompress(packed)))
 
     async def enqueue_candidate(self,key,index):
         source=await self.store.get_run(key,kind="optimization")
@@ -112,7 +115,8 @@ class StrategyService:
         selection={"optimization_id":key,"candidate_index":index,
                    "expected_run_id":trial.run_id,"input_id":result.input_id}
         row=await self.store.enqueue(RunRequest.model_validate(source["request"]),self.capacity,
-                                     selection=selection)
+                                     selection=selection,allow_python=self.python_available(),
+                                     approved_images={p.image_id for p in self.environments()})
         self.wake.set()
         return row
 
@@ -169,7 +173,8 @@ class StrategyService:
             optimization=row["job_kind"]=="optimization"
             selection=row["selection"]
             python=row["draft"]["kind"]=="python"
-            spec=OptimizationSpec.model_validate(row["optimization_spec"]) if optimization else None
+            spec=(PythonOptimizationSpec if python else OptimizationSpec).model_validate(row["optimization_spec"]) if optimization else None
+            parameters=None
             if python:
                 if not self.python_available():
                     raise SandboxError("Python isolated runner broker unavailable")
@@ -191,7 +196,10 @@ class StrategyService:
                 source=await self.optimization_result(source_key)
                 if source.template!=definition or source.input_id!=selection["input_id"]:
                     raise ValueError("Optimization snapshot mismatch")
-                definition=candidate_definition(source.template,source.spec,selection["candidate_index"])
+                if python:
+                    parameters=source.spec.parameters_at(selection["candidate_index"])
+                else:
+                    definition=candidate_definition(source.template,source.spec,selection["candidate_index"])
                 snapshot=await self.store.artifact(source_key,"input",job_kind="optimization")
                 inputs=await asyncio.to_thread(
                     lambda: BacktestInput.model_validate_json(gzip.decompress(snapshot)))
@@ -213,8 +221,12 @@ class StrategyService:
             del snapshot
             def progress(n): self.processed=n
             if optimization:
-                work=asyncio.to_thread(optimize_visual,inputs,definition,spec,
-                                       cancelled=event.is_set,progress=lambda n,_:progress(n))
+                if python:
+                    work=asyncio.to_thread(optimize_python,inputs,definition,spec,broker_socket=self.broker_socket,
+                                           cancelled=event.is_set,progress=lambda n,_:progress(n))
+                else:
+                    work=asyncio.to_thread(optimize_visual,inputs,definition,spec,
+                                           cancelled=event.is_set,progress=lambda n,_:progress(n))
             elif python:
                 # The only Python execution path from HTTP is the configured Unix broker.
                 # Never call the local Docker CLI or trust a client-supplied path.
@@ -222,13 +234,13 @@ class StrategyService:
                     raise SandboxError("Python isolated runner broker unavailable")
                 if definition.engine=="backtesting":
                     work=asyncio.to_thread(run_native,inputs,definition,broker_socket=self.broker_socket,
-                                           cancelled=event.is_set,progress=progress)
+                                           cancelled=event.is_set,progress=progress,parameters=parameters)
                 else:
                     work=asyncio.to_thread(run_isolated,inputs,definition.source,
                         signal_timeframe=definition.signal_timeframe,
                         require_full_coverage=definition.require_full_coverage,
                         broker_socket=self.broker_socket,profile_image=definition.environment_image,
-                        cancelled=event.is_set,progress=progress)
+                        cancelled=event.is_set,progress=progress,parameters=parameters)
             else:
                 work=asyncio.to_thread(run_visual,inputs,definition,
                     cancelled=event.is_set,progress=progress)
@@ -268,6 +280,15 @@ class StrategyService:
                 exports={}
             else:
                 summary,report,exports=await asyncio.to_thread(make_artifacts,result,event)
+                if selection:
+                    expected=next(t for t in source.trials if t.index==selection["candidate_index"])
+                    stats=summary["statistics"]
+                    metrics={key:stats[key] for key in ("return_pct","max_drawdown_pct","sharpe_ratio","final_equity")}
+                    metrics.update({key:stats["overall"][key] for key in ("profit_factor","net_profit","trade_count")})
+                    for metric,value in metrics.items():
+                        actual=None if value is None else Decimal(str(value))
+                        if actual!=getattr(expected,metric):
+                            raise ValueError(f"Candidate result differs for {metric}; strategy may be nondeterministic; repeat optimization")
             if event.is_set(): raise BacktestCancelled()
             await self._require_transition(key,await self.store.complete(
                 key,summary,report,exports,processed),event)

@@ -1,7 +1,8 @@
 import {useEffect,useRef,useState,type Dispatch,type SetStateAction} from 'react';
+import {PythonOptimizationBuilder} from "./python-optimization-builder";
 import {api,errorText} from './strategy-api';
 import {metricLabels} from './metric-labels';
-import {availableTargets,axisLabel,isActive,makeOptimizationRequest,MAX_AXES,MAX_BAR_EVALUATIONS,newAxis,newForm,objectives,rankedTrials,targetKey,type AxisInput,type Method,type Objective,type OptimizationForm,type OptimizationJob,type OptimizationReport,type Trial} from './optimization-model';
+import {availableTargets,axisLabel,isActive,makeOptimizationRequest,makePythonOptimizationRequest,MAX_AXES,MAX_BAR_EVALUATIONS,newAxis,newForm,objectives,rankedTrials,targetKey,type AxisInput,type Method,type Objective,type OptimizationForm,type OptimizationJob,type OptimizationReport,type Trial} from './optimization-model';
 import type {Definition,Draft,Scenario} from './strategy-model';
 
 const stateLabels:Record<string,string>={queued:'В очереди',preparing:'Загрузка истории',running:'Расчёт',reporting:'Отчёт',completed:'Готово',failed:'Ошибка',cancelled:'Отменён'};
@@ -16,8 +17,8 @@ function Reason({trial}:{trial:Trial}){
   const translated:Record<string,string>={'Minimum closed trade count not reached':'Не достигнут минимум закрытых сделок','Objective undefined':'Целевая метрика не определена'};
   return <small className="sw-note">{translated[reason]??reason}</small>;
 }
-type Props={draft:Draft;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;busy:boolean;selectedId:string;setSelectedId:Dispatch<SetStateAction<string>>;revisions:{revision:number}[];onRevision:(v:number)=>void;strategyNames:Record<string,string>;onBacktest:(id:string)=>void};
-type Plan=ReturnType<typeof makeOptimizationRequest>;
+type Props={draft:Draft;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;busy:boolean;pythonAvailable:boolean;selectedId:string;setSelectedId:Dispatch<SetStateAction<string>>;revisions:{revision:number}[];onRevision:(v:number)=>void;strategyNames:Record<string,string>;onBacktest:(id:string)=>void};
+type Plan=ReturnType<typeof makeOptimizationRequest>|ReturnType<typeof makePythonOptimizationRequest>;
 function Builder({definition,scenario,strategyId,version,dirty,archived,locked,onLaunch}:{
   definition:Definition;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;locked:boolean;onLaunch:(plan:Plan)=>void;
 }){
@@ -77,7 +78,7 @@ function TrialTable({report,locked,onCandidate}:{report:OptimizationReport;locke
     </div></>;
 }
 export function OptimizationView(props:Props){
-  const {draft,scenario,strategyId,version,dirty,archived,busy,selectedId,setSelectedId,revisions,onRevision,strategyNames,onBacktest}=props;
+  const {draft,scenario,strategyId,version,dirty,archived,busy,pythonAvailable,selectedId,setSelectedId,revisions,onRevision,strategyNames,onBacktest}=props;
   const [jobs,setJobs]=useState<OptimizationJob[]>([]);
   const [offset,setOffset]=useState(0);
   const [onlySelected,setOnlySelected]=useState(false);
@@ -120,12 +121,14 @@ export function OptimizationView(props:Props){
   const current=job?.id===selectedId?job:null,report=loaded?.id===selectedId?loaded.report:null;
   useEffect(()=>{if(current&&scrollToResult.current){scrollToResult.current=false;resultRef.current?.scrollIntoView({block:'start',behavior:'smooth'});}},[current?.id]);
   const locked=pending||busy;
+  function launch(plan:Plan){void action(async()=>{
+    const next=await api<OptimizationJob>("/optimizations","POST",plan.body);
+    if(mounted.current){scrollToResult.current=true;setSelectedId(next.id);setOffset(0);setRefresh(r=>r+1);}
+  },"builder");}
   return <section className="sw-opt">
     <div className="sw-row"><div><h3>Оптимизация стратегии</h3><strong>{draft.kind==='visual'?draft.definition.name:draft.name}{version?' · v'+version:''}</strong></div>{strategyId&&<label>Версия<select value={version} disabled={locked} onChange={e=>{onRevision(Number(e.target.value));}}>{revisions.map(v=><option key={v.revision} value={v.revision}>v{v.revision}</option>)}</select></label>}</div>
-    {draft.kind==='visual'?<Builder key={strategyId+':'+version+':'+JSON.stringify(draft.definition.indicators.map(i=>[i.id,i.kind]))} definition={draft.definition} scenario={scenario} strategyId={strategyId} version={version} dirty={dirty} archived={archived} locked={locked} onLaunch={plan=>void action(async()=>{
-      const next=await api<OptimizationJob>('/optimizations','POST',plan.body);
-      if(mounted.current){scrollToResult.current=true;setSelectedId(next.id);setOffset(0);setRefresh(r=>r+1);}
-    },'builder')}/>:<p className="sw-note">Оптимизация Python-стратегий будет подключена следующим этапом. Сейчас доступен подбор параметров визуальных стратегий; история предыдущих исследований доступна ниже.</p>}
+    {draft.kind==='visual'?<Builder key={strategyId+':'+version+':'+JSON.stringify(draft.definition.indicators.map(i=>[i.id,i.kind]))} definition={draft.definition} scenario={scenario} strategyId={strategyId} version={version} dirty={dirty} archived={archived} locked={locked} onLaunch={launch}/>:<PythonOptimizationBuilder key={strategyId+':'+version} draft={draft} scenario={scenario} strategyId={strategyId} version={version} dirty={dirty} archived={archived} locked={locked} available={pythonAvailable} onLaunch={launch}/>}
+
     {actionError?.area==='builder'&&<p className="sw-error" role="alert">{actionError.message}</p>}
     <section className="sw-opt-history">
       <div className="sw-row"><h3>История оптимизаций</h3><div className="sw-row"><label className="sw-check"><input type="checkbox" checked={onlySelected} disabled={!strategyId} onChange={e=>setOnlySelected(e.target.checked)}/>Только выбранная стратегия</label><button className="secondary" onClick={()=>setRefresh(r=>r+1)}>↻</button></div></div>

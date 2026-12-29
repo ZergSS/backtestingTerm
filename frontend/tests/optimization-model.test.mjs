@@ -66,3 +66,24 @@ test('server ranking is authoritative, invalid and unranked follow in index orde
   assert.deepEqual(rankedTrials(report).map(t=>t.index),[3,0,1,2]);
   assert.deepEqual(report.trials.map(t=>t.index),[2,0,1,3]);
 });
+
+test('Python optimizer preserves parameter names and int/float types, not visual risk fields',async()=>{
+  const {makePythonOptimizationRequest,newPythonForm,newPythonAxis}=await import('../src/optimization-model.ts');
+  const draft={kind:'python',name:'Python',description:'',source:'pass',signal_timeframe:'5m',require_full_coverage:false,engine:'sdk'};
+  const scenario={...preset('bybit','linear','BTCUSDT'),start:'2025-12-01',end:'2025-12-02',warmupDays:1};
+  const form={...newPythonForm(),axes:[
+    {...newPythonAxis(),target:'period',values:'5; 10'},
+    {...newPythonAxis(),target:'threshold',valueType:'float',mode:'range',from:'0.1',to:'0.3',step:'0.1'}
+  ]};
+  const plan=makePythonOptimizationRequest('a'.repeat(32),2,scenario,draft,form);
+  assert.equal(plan.body.spec.kind,'python');
+  assert.equal(plan.body.run.revision,2);
+  assert.deepEqual(plan.body.spec.axes,[
+    {indicator_id:null,field:'period',value_type:'int',values:['5','10']},
+    {indicator_id:null,field:'threshold',value_type:'float',values:['0.1','0.2','0.3']}
+  ]);
+  assert.equal(plan.trialCount,6);
+  assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,maxTrials:'33'}),/32/);
+  assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,axes:[{...newPythonAxis(),target:'environment',values:'1'}]}),/имя/);
+  assert.throws(()=>makePythonOptimizationRequest('x',1,{...scenario,market:'spot'},{...draft,engine:'backtesting'},form),/Backtesting.py/);
+});

@@ -1,4 +1,4 @@
-import {indicatorKinds,makeRun,type Definition,type Scenario} from './strategy-model.ts';
+import {indicatorKinds,makeRun,type Definition,type Draft,type Scenario} from './strategy-model.ts';
 
 export const MAX_AXES=8, MAX_AXIS_VALUES=64, MAX_TRIALS=128, MAX_BAR_EVALUATIONS=20_000_000;
 export const objectives=['return_pct','net_profit','profit_factor','sharpe_ratio','max_drawdown_pct'] as const;
@@ -10,8 +10,11 @@ export type Axis={indicator_id:string|null;field:string;values:string[]};
 export type OptimizationSpec={method:Method;objective:Objective;axes:Axis[];max_trials:number;seed:number;min_trades:number};
 export type OptimizationForm={method:Method;objective:Objective;axes:AxisInput[];maxTrials:string;seed:string;minTrades:string};
 export type Trial={index:number;values:string[];status:'completed'|'invalid'|'unranked';score:string|null;run_id:string|null;trade_count:number|null;final_equity:string|null;return_pct:string|null;net_profit:string|null;profit_factor:string|null;sharpe_ratio:string|null;max_drawdown_pct:string|null;reason:string|null};
-export type OptimizationReport={format_version:'1';input_id:string;template:Definition;spec:OptimizationSpec;trials:Trial[];ranking:number[]};
-export type OptimizationJob={id:string;strategy_id:string;revision:number;status:string;processed_trials:number;total_trials:number|null;error:string|null;cancel_requested:boolean;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string};optimization_spec:OptimizationSpec;summary?:{input_id:string;objective:Objective;trial_count:number;ranked_count:number;invalid_count:number;best:Trial|null}|null};
+export type PythonAxis=Axis&{indicator_id:null;value_type:"int"|"float"};
+export type PythonOptimizationSpec=OptimizationSpec&{kind:"python";axes:PythonAxis[]};
+export type PythonTemplate=Extract<Draft,{kind:"python"}>;
+export type OptimizationReport={kind?:"python";format_version:'1';input_id:string;template:Definition|PythonTemplate;spec:OptimizationSpec|PythonOptimizationSpec;trials:Trial[];ranking:number[]};
+export type OptimizationJob={id:string;strategy_id:string;revision:number;status:string;processed_trials:number;total_trials:number|null;error:string|null;cancel_requested:boolean;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string};optimization_spec:OptimizationSpec|PythonOptimizationSpec;summary?:{input_id:string;objective:Objective;trial_count:number;ranked_count:number;invalid_count:number;best:Trial|null}|null};
 
 const names:Record<string,string>={period:'Период',fast:'Быстрый период',slow:'Медленный период',signal:'Сигнал',adx_period:'ADX',multiplier:'Множитель',tenkan:'Tenkan',kijun:'Kijun',span_b:'Span B',displacement:'Сдвиг',margin:'Маржа',leverage:'Плечо',stop_loss_pct:'SL, % цены',take_profit_pct:'TP, % цены'};
 export const targetKey=(target:Pick<Target,'indicator_id'|'field'>)=>JSON.stringify([target.indicator_id,target.field]);
@@ -111,6 +114,43 @@ export function rankedTrials(report:OptimizationReport):Trial[]{
   const rank=new Map(report.ranking.map((index,i)=>[index,i]));
   return [...report.trials].sort((a,b)=>(rank.get(a.index)??Infinity)-(rank.get(b.index)??Infinity)||a.index-b.index);
 }
-export function axisLabel(definition:Definition,axis:Axis):string{
+export function axisLabel(definition:Definition|PythonTemplate,axis:Axis):string{
+  if("kind" in definition)return axis.field;
   return availableTargets(definition).find(t=>targetKey(t)===targetKey(axis))?.label??[axis.indicator_id,axis.field].filter(Boolean).join(' · ');
+}
+
+
+export type PythonAxisInput=AxisInput&{valueType:"int"|"float"};
+export type PythonOptimizationForm=Omit<OptimizationForm,"axes">&{axes:PythonAxisInput[]};
+export const MAX_PYTHON_TRIALS=32;
+export const MAX_PYTHON_BAR_EVALUATIONS=2_000_000;
+const RESERVED=new Set(["environment","self","init","next","data","orders","trades","position",
+  "equity","closed_trades","buy","sell","I"]);
+export function newPythonAxis():PythonAxisInput{
+  return {target:"",valueType:"int",mode:"list",values:"",from:"",to:"",step:"1"};
+}
+export function newPythonForm():PythonOptimizationForm{
+  return {method:"grid",objective:"return_pct",maxTrials:"16",seed:"42",minTrades:"1",axes:[newPythonAxis()]};
+}
+export function makePythonOptimizationRequest(id:string,revision:number,scenario:Scenario,draft:PythonTemplate,form:PythonOptimizationForm){
+  if(draft.signal_timeframe==="30s")throw Error("30s требует базовую историю 30s.");
+  if(draft.engine==="backtesting"&&(!["shares","linear"].includes(scenario.market)||Number(scenario.config.max_leverage)!==1||Number(scenario.config.slippage_bps)!==0))
+    throw Error("Backtesting.py: MOEX shares или Bybit linear, плечо 1, нулевое проскальзывание.");
+  const run=makeRun(id,revision,scenario);
+  const max_trials=integer(form.maxTrials,"Лимит испытаний",1,MAX_PYTHON_TRIALS);
+  const seed=integer(form.seed,"Seed",0,2**32-1),min_trades=integer(form.minTrades,"Минимум сделок",0,1_000_000);
+  if(form.axes.length<1||form.axes.length>MAX_AXES)throw Error("Выберите от 1 до 8 параметров.");
+  if(new Set(form.axes.map(a=>a.target.trim())).size!==form.axes.length)throw Error("Один параметр нельзя выбирать дважды.");
+  const axes:PythonAxis[]=form.axes.map(a=>{
+    const name=a.target.trim();
+    if(!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)||RESERVED.has(name))throw Error("Введите допустимое имя Python-параметра (без зарезервированных имён).");
+    const values=axisValues(a,{indicator_id:null,field:name,label:name,current:null,integer:a.valueType==="int",min:-1e12,max:1e12});
+    if(a.valueType==="float"&&new Set(values.map(Number)).size!==values.length)throw Error(name+": значения совпадают после преобразования в float.");
+    return {indicator_id:null,field:name,value_type:a.valueType,values};
+  });
+  const cardinality=axes.reduce((n,a)=>n*a.values.length,1);
+  if(form.method==="grid"&&cardinality>max_trials)throw Error("Полный перебор превышает лимит испытаний.");
+  const trialCount=Math.min(cardinality,max_trials),maximumBars=Math.round((Date.parse(run.end)-Date.parse(run.warmup_start))/60000)*trialCount;
+  const spec:PythonOptimizationSpec={kind:"python",method:form.method,objective:form.objective,axes,max_trials,seed,min_trades};
+  return {body:{run,spec},cardinality,trialCount,maximumBars};
 }

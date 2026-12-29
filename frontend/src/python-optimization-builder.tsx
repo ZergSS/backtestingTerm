@@ -1,0 +1,45 @@
+import {useState} from 'react';
+import {metricLabels} from './metric-labels';
+import {errorText} from './strategy-api';
+import {makePythonOptimizationRequest,MAX_AXES,MAX_PYTHON_BAR_EVALUATIONS,newPythonAxis,newPythonForm,objectives,type Method,type Objective,type PythonAxisInput,type PythonOptimizationForm,type PythonTemplate} from './optimization-model';
+import type {Scenario} from './strategy-model';
+
+type Plan=ReturnType<typeof makePythonOptimizationRequest>;
+export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dirty,archived,locked,available,onLaunch}:{
+  draft:PythonTemplate;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;locked:boolean;
+  available:boolean;onLaunch:(plan:Plan)=>void;
+}){
+  const [form,setForm]=useState<PythonOptimizationForm>(newPythonForm);
+  const patch=(part:Partial<PythonOptimizationForm>)=>setForm(f=>({...f,...part}));
+  const change=(index:number,part:Partial<PythonAxisInput>)=>setForm(f=>({...f,axes:f.axes.map((a,i)=>i===index?{...a,...part}:a)}));
+  let plan:Plan|null=null,problem="";
+  if(!strategyId||!version||dirty)problem="Сохраните стратегию перед запуском оптимизации.";
+  else if(archived)problem="Восстановите стратегию из архива.";
+  else if(!available)problem="Python-брокер или выбранное окружение недоступны.";
+  else try{plan=makePythonOptimizationRequest(strategyId,version,scenario,draft,form);}catch(e){problem=errorText(e);}
+  return <form className="sw-opt-builder" onSubmit={e=>{e.preventDefault();if(!locked&&plan)onLaunch(plan);}}>
+    <p className="sw-note">{draft.engine==="backtesting"?"Backtesting.py: имя числового параметра класса Strategy (например, period = 20).":"Python SDK: имя аргумента конструктора __init__(self, environment, period=20)."} Каждая комбинация выполняется в новом изолированном контейнере; исходный проект не изменяется.</p>
+    <fieldset className="sw-opt-fieldset" disabled={locked||archived}>
+      <div className="sw-fields">
+        <label>Метод<select value={form.method} onChange={e=>patch({method:e.target.value as Method})}><option value="grid">Полный перебор (Grid Search)</option><option value="random">Случайный поиск (Random Search)</option></select></label>
+        <label>Целевая метрика<select value={form.objective} onChange={e=>patch({objective:e.target.value as Objective})}>{objectives.map(k=><option key={k} value={k}>{metricLabels[k]}</option>)}</select></label>
+        <label>Лимит испытаний<input type="number" min={1} max={32} step={1} value={form.maxTrials} onChange={e=>patch({maxTrials:e.target.value})}/></label>
+        <label>Мин. закрытых сделок<input type="number" min={0} max={1_000_000} step={1} value={form.minTrades} onChange={e=>patch({minTrades:e.target.value})}/></label>
+        {form.method==="random"&&<label>Случайное зерно (Seed)<input type="number" min={0} max={2**32-1} step={1} value={form.seed} onChange={e=>patch({seed:e.target.value})}/></label>}
+      </div>
+      <div className="sw-row"><h3>Python-параметры</h3><button type="button" className="secondary" disabled={form.axes.length>=MAX_AXES} onClick={()=>patch({axes:[...form.axes,newPythonAxis()]})}>+ Параметр</button></div>
+      {form.axes.map((axis,i)=><div className="sw-opt-axis" key={i}>
+        <div className="sw-fields"><label>Имя параметра<input aria-label={"Имя параметра "+(i+1)} value={axis.target} placeholder="period" onChange={e=>change(i,{target:e.target.value})}/></label>
+          <label>Тип<select value={axis.valueType} onChange={e=>change(i,{valueType:e.target.value as PythonAxisInput["valueType"]})}><option value="int">Целое (int)</option><option value="float">Дробное (float)</option></select></label>
+          <label>Способ задания<select value={axis.mode} onChange={e=>change(i,{mode:e.target.value as PythonAxisInput["mode"]})}><option value="list">Список</option><option value="range">Диапазон</option></select></label>
+          <button type="button" className="secondary" disabled={form.axes.length<=1} onClick={()=>patch({axes:form.axes.filter((_,j)=>i!==j)})} aria-label={"Удалить параметр "+(i+1)}>×</button></div>
+        {axis.mode==="range"?<div className="sw-fields">{([["from","От"],["to","До"],["step","Шаг"]] as const).map(([k,label])=><label key={k}>{label}<input inputMode="decimal" value={axis[k]} onChange={e=>change(i,{[k]:e.target.value})}/></label>)}</div>:<label>Значения<input value={axis.values} placeholder="5; 10; 20" onChange={e=>change(i,{values:e.target.value})}/></label>}
+      </div>)}
+      <p className="sw-note">До 32 испытаний, 2 млн базовых свечей × испытаний, до 15 минут на исследование. Имена и типы должны соответствовать коду стратегии. Ошибки исполнения останавливают исследование; используйте точку для дробных значений.</p>
+    </fieldset>
+    {problem&&<p className="sw-error" role="alert">{problem}</p>}
+    {plan&&<div className="sw-opt-plan"><div><span>Всего комбинаций</span><strong>{plan.cardinality.toLocaleString("ru-RU")}</strong></div><div><span>Будет проверено</span><strong>{plan.trialCount}</strong></div><div><span>Свечей × испытаний (макс.)</span><strong>{plan.maximumBars.toLocaleString("ru-RU")}</strong></div></div>}
+    {plan&&plan.maximumBars>MAX_PYTHON_BAR_EVALUATIONS&&<p className="sw-note">Оценка превышает лимит 2 млн свечей; сервер проверит фактическую историю.</p>}
+    <div className="sw-row"><p className="sw-note">Подбор на истории (in-sample). Условия исполнения — справа.</p><button type="submit" disabled={locked||!plan}>Запустить оптимизацию</button></div>
+  </form>;
+}
