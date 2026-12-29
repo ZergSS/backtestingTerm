@@ -99,3 +99,15 @@ test('native optimize uses a bounded full grid and includes verification cost',a
   assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,method:'random'}),/полный перебор/);
   assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,{...draft,engine:'sdk'},form),/Backtesting.py/);
 });
+
+test('holdout boundary is UTC and accounts for one independent evaluation',async()=>{
+  const {defaultHoldout}=await import('../src/optimization-model.ts');
+  const scenario={...preset('moex','shares','SBER'),start:'2025-12-01',end:'2025-12-03',warmupDays:1};
+  const axes=[axis('period','fast','5; 9')];
+  const plan=makeOptimizationRequest('x',1,scenario,definition,form(axes,{holdoutStart:'2025-12-02'}));
+  assert.equal(plan.body.spec.holdout_start,'2025-12-02T00:00:00.000Z');
+  assert.equal(plan.maximumBars,2880*3);
+  assert.equal(plan.trialCount,2);
+  assert.equal(defaultHoldout(scenario),'2025-12-02 09:36');
+  assert.throws(()=>makeOptimizationRequest('x',1,scenario,definition,form(axes,{holdoutStart:scenario.end})),/Out-of-Sample/);
+});

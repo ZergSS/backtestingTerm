@@ -3,6 +3,7 @@ import asyncio
 import gzip
 import json
 from io import BytesIO
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
@@ -232,5 +233,5 @@ async def export_optimization(request:Request,key:str,kind:str):
 
 
 @router.post("/optimizations/{key}/trials/{index}/backtest",status_code=202)
-async def backtest_candidate(request:Request,key:str,index:int):
-    return await call(service(request).enqueue_candidate(key,index))
+async def backtest_candidate(request:Request,key:str,index:int,segment:Literal["training","holdout"]="training"):
+    return await call(service(request).enqueue_candidate(key,index,segment))

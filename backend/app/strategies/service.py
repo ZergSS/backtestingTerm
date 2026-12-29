@@ -21,7 +21,7 @@ from app.strategies.isolated.protocol import SandboxError
 from app.strategies.isolated.environment_registry import read_registry, registry_path
 from app.strategies.store import Conflict, NotFound, StrategyStore
 from app.strategies.optimization import (OptimizationSpec, PythonOptimizationSpec,
-                                         candidate_definition, optimize_visual)
+                                         candidate_definition, optimize_visual, split_inputs)
 from app.strategies.python_optimization import RESULT_ADAPTER, optimize_python
 from app.strategies.visual import VisualStrategyDefinition, run_visual
 
@@ -106,15 +106,31 @@ class StrategyService:
         packed=await self.store.artifact(key,"report",job_kind="optimization")
         return await asyncio.to_thread(lambda: RESULT_ADAPTER.validate_json(gzip.decompress(packed)))
 
-    async def enqueue_candidate(self,key,index):
+    async def enqueue_candidate(self,key,index,segment="training"):
         source=await self.store.get_run(key,kind="optimization")
         result=await self.optimization_result(key)
         trial=next((trial for trial in result.trials if trial.index==index),None)
         if trial is None: raise NotFound("Candidate not found")
+        payload=RunRequest.model_validate(source["request"])
+        input_id=result.input_id
+        if segment=="holdout":
+            if not result.holdout or not result.holdout.trial or result.holdout.trial.index!=index:
+                raise Conflict("Only the selected training winner has a holdout result")
+            trial=result.holdout.trial
+            input_id=result.holdout.input_id
+            payload=RunRequest.model_validate({**payload.model_dump(),
+                "warmup_start":result.holdout.warmup_start,"start":result.holdout.start,"end":result.holdout.end})
+        elif segment=="training":
+            if result.holdout:
+                payload=RunRequest.model_validate({**payload.model_dump(),"end":result.holdout.start})
+        else:
+            raise Conflict("Unknown optimization segment")
         if trial.run_id is None: raise Conflict("Invalid candidate cannot be backtested")
         selection={"optimization_id":key,"candidate_index":index,
-                   "expected_run_id":trial.run_id,"input_id":result.input_id}
-        row=await self.store.enqueue(RunRequest.model_validate(source["request"]),self.capacity,
+                   "expected_run_id":trial.run_id,"input_id":input_id}
+        if result.holdout:
+            selection["segment"]=segment
+        row=await self.store.enqueue(payload,self.capacity,
                                      selection=selection,allow_python=self.python_available(),
                                      approved_images={p.image_id for p in self.environments()})
         self.wake.set()
@@ -194,7 +210,12 @@ class StrategyService:
                 # optimization; never fetch market history again.
                 source_key=selection["optimization_id"]
                 source=await self.optimization_result(source_key)
-                if source.template!=definition or source.input_id!=selection["input_id"]:
+                segment=selection.get("segment","training")
+                expected=source.holdout.trial if segment=="holdout" and source.holdout else next(
+                    (t for t in source.trials if t.index==selection["candidate_index"]),None)
+                expected_input=source.holdout.input_id if segment=="holdout" and source.holdout else source.input_id
+                if (source.template!=definition or expected_input!=selection["input_id"] or
+                    expected is None or expected.index!=selection["candidate_index"] or expected.run_id!=selection["expected_run_id"]):
                     raise ValueError("Optimization snapshot mismatch")
                 if python:
                     parameters=source.spec.parameters_at(selection["candidate_index"])
@@ -203,6 +224,16 @@ class StrategyService:
                 snapshot=await self.store.artifact(source_key,"input",job_kind="optimization")
                 inputs=await asyncio.to_thread(
                     lambda: BacktestInput.model_validate_json(gzip.decompress(snapshot)))
+                if source.holdout:
+                    def selected_input():
+                        if inputs.input_id!=source.holdout.full_input_id:
+                            raise ValueError("Optimization full history identity changed")
+                        training,holdout=split_inputs(inputs,source.holdout.start)
+                        subset=holdout if segment=="holdout" else training
+                        if subset.input_id!=expected_input:
+                            raise ValueError("Optimization segment identity changed")
+                        return subset,pack_input(subset,event)
+                    inputs,snapshot=await asyncio.to_thread(selected_input)
             else:
                 self.preparation=asyncio.create_task(self.prepare(request))
                 try:
@@ -215,7 +246,7 @@ class StrategyService:
                 if event.is_set(): raise BacktestCancelled()
                 snapshot=await asyncio.to_thread(pack_input,inputs,event)
             if event.is_set(): raise BacktestCancelled()
-            total=len(spec.indices()) if optimization else sum(1 for _ in inputs.dataset.trading_candles())
+            total=len(spec.indices())+int(spec.holdout_start is not None) if optimization else sum(1 for _ in inputs.dataset.trading_candles())
             await self._require_transition(key,await self.store.transition(
                 key,"preparing","running",input_gzip=snapshot,total_bars=total),event)
             del snapshot
@@ -266,22 +297,23 @@ class StrategyService:
             if selection and (result.input_id!=selection["input_id"] or
                               result.run_id!=selection["expected_run_id"]):
                 raise ValueError("Candidate run identity changed; repeat optimization")
-            processed=len(result.trials) if optimization else result.processed_bars
+            processed=len(result.trials)+int(result.holdout is not None) if optimization else result.processed_bars
             await self._require_transition(key,await self.store.transition(
                 key,"running","reporting",processed_bars=processed),event)
             if optimization:
                 best=next((t for t in result.trials if result.ranking and t.index==result.ranking[0]),None)
                 summary={"input_id":result.input_id,"objective":result.spec.objective,
-                         "trial_count":processed,"ranked_count":len(result.ranking),
+                         "trial_count":len(result.trials),"ranked_count":len(result.ranking),
                          "invalid_count":sum(t.status=="invalid" for t in result.trials),
                          "best":best.model_dump(mode="json") if best else None}
+                if result.holdout is not None:
+                    summary["holdout"]=result.holdout.model_dump(mode="json")
                 report=await asyncio.to_thread(
                     lambda: pack_chunks((result.model_dump_json().encode(),),event))
                 exports={}
             else:
                 summary,report,exports=await asyncio.to_thread(make_artifacts,result,event)
                 if selection:
-                    expected=next(t for t in source.trials if t.index==selection["candidate_index"])
                     stats=summary["statistics"]
                     metrics={key:stats[key] for key in ("return_pct","max_drawdown_pct","sharpe_ratio","final_equity")}
                     metrics.update({key:stats["overall"][key] for key in ("profit_factor","net_profit","trade_count")})

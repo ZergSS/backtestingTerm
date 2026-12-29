@@ -2,7 +2,7 @@ import {useEffect,useRef,useState,type Dispatch,type SetStateAction} from 'react
 import {PythonOptimizationBuilder} from "./python-optimization-builder";
 import {api,errorText} from './strategy-api';
 import {metricLabels} from './metric-labels';
-import {availableTargets,axisLabel,isActive,makeOptimizationRequest,makePythonOptimizationRequest,MAX_AXES,MAX_BAR_EVALUATIONS,newAxis,newForm,objectives,rankedTrials,targetKey,type AxisInput,type Method,type Objective,type OptimizationForm,type OptimizationJob,type OptimizationReport,type Trial} from './optimization-model';
+import {availableTargets,axisLabel,defaultHoldout,isActive,makeOptimizationRequest,makePythonOptimizationRequest,MAX_AXES,MAX_BAR_EVALUATIONS,newAxis,newForm,objectives,rankedTrials,targetKey,type AxisInput,type Method,type Objective,type OptimizationForm,type OptimizationJob,type OptimizationReport,type Trial} from './optimization-model';
 import type {Definition,Draft,Scenario} from './strategy-model';
 
 const stateLabels:Record<string,string>={queued:'В очереди',preparing:'Загрузка истории',running:'Расчёт',reporting:'Отчёт',completed:'Готово',failed:'Ошибка',cancelled:'Отменён'};
@@ -40,6 +40,12 @@ function Builder({definition,scenario,strategyId,version,dirty,archived,locked,o
         <label>Мин. закрытых сделок<input type="number" min={0} max={1_000_000} step={1} value={form.minTrades} onChange={e=>patch({minTrades:e.target.value})}/></label>
         {form.method==='random'&&<label>Случайное зерно (Seed)<input type="number" min={0} max={2**32-1} step={1} value={form.seed} onChange={e=>patch({seed:e.target.value})}/></label>}
       </div>
+      <div className="sw-fields">
+        <label>Начало Out-of-Sample (UTC, необязательно)<input value={form.holdoutStart??""} onChange={e=>patch({holdoutStart:e.target.value})} placeholder="ГГГГ-ММ-ДД ЧЧ:ММ"/></label>
+        <button type="button" className="secondary" onClick={()=>patch({holdoutStart:defaultHoldout(scenario)})}>Разделить 70 / 30</button>
+        <button type="button" className="secondary" disabled={!form.holdoutStart} onClick={()=>patch({holdoutStart:""})}>Только In-Sample</button>
+      </div>
+      {form.holdoutStart&&<p className="sw-note">Подбор до указанной даты. После неё — независимая проверка только победителя платформы, с новым счётом.</p>}
       <div className="sw-row"><h3>Оптимизируемые параметры</h3><button type="button" className="secondary" disabled={!unused.length||form.axes.length>=MAX_AXES} onClick={()=>unused[0]&&patch({axes:[...form.axes,newAxis(unused[0])]})}>+ Параметр</button></div>
       {form.axes.map((axis,i)=><div className="sw-opt-axis" key={i}>
         <div className="sw-opt-axis-head">
@@ -156,6 +162,18 @@ export function OptimizationView(props:Props){
             <div className="sw-table-wrap"><table><thead><tr><th>Комбинация</th><th>Оценка библиотеки</th><th>Выбор библиотеки</th><th>Backtest</th></tr></thead><tbody>
               {report.trials.map(t=><tr key={t.index}><td>{report.spec.axes.map((a,i)=>a.field+"="+t.values[i]).join("; ")}</td><td>{format(report.native_result!.scores[t.index])}</td><td>{report.native_result!.best_index===t.index?"Лучший":"—"}</td><td><button className="secondary" disabled={locked||!t.run_id} onClick={()=>void action(async()=>{const run=await api<{id:string}>('/optimizations/'+current.id+'/trials/'+t.index+'/backtest','POST');if(mounted.current)onBacktest(run.id);})}>Backtest</button></td></tr>)}
             </tbody></table></div></section>}
+          {report.holdout&&<section><h3>Проверка вне выборки (Out-of-Sample)</h3>
+            <p className="sw-note">In-Sample: {when(report.holdout.training_start)} — {when(report.holdout.start)} UTC. Out-of-Sample: {when(report.holdout.start)} — {when(report.holdout.end)} UTC.</p>
+            {report.holdout.trial?<><div className="sw-table-wrap"><table><thead><tr><th>Метрика</th><th>In-Sample</th><th>Out-of-Sample</th></tr></thead><tbody>
+              {metricColumns.map(k=><tr key={k}><td>{metricLabels[k]}</td><td>{format(report.trials.find(t=>t.index===report.holdout!.trial!.index)?.[k])}</td><td>{format(report.holdout!.trial![k])}</td></tr>)}
+            </tbody></table></div><Reason trial={report.holdout.trial}/>
+            <div className="sw-row"><span>{report.spec.axes.map((a,i)=>a.field+"="+report.holdout!.trial!.values[i]).join("; ")}</span>
+            <button type="button" disabled={locked||!report.holdout.trial.run_id} onClick={()=>void action(async()=>{
+              const run=await api<{id:string}>('/optimizations/'+current.id+'/trials/'+report.holdout!.trial!.index+'/backtest?segment=holdout','POST');
+              if(mounted.current)onBacktest(run.id);
+            })}>Backtest Out-of-Sample</button></div></>:<p className="sw-note">Проверка пропущена: нет подходящего кандидата In-Sample.</p>}
+            <p className="sw-note">Рейтинг построен только на In-Sample; контрольный период не использовался при подборе.</p>
+          </section>}
           <TrialTable key={current.id} report={report} locked={locked} onCandidate={index=>void action(async()=>{
             const run=await api<{id:string}>('/optimizations/'+current.id+'/trials/'+index+'/backtest','POST');
             if(mounted.current)onBacktest(run.id);

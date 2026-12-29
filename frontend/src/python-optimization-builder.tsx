@@ -1,7 +1,7 @@
 import {useState} from 'react';
 import {metricLabels} from './metric-labels';
 import {errorText} from './strategy-api';
-import {makePythonOptimizationRequest,MAX_AXES,MAX_PYTHON_BAR_EVALUATIONS,newPythonAxis,newPythonForm,objectives,type Method,type Objective,type PythonAxisInput,type PythonOptimizationForm,type PythonTemplate} from './optimization-model';
+import {defaultHoldout,makePythonOptimizationRequest,MAX_AXES,MAX_PYTHON_BAR_EVALUATIONS,newPythonAxis,newPythonForm,objectives,type Method,type Objective,type PythonAxisInput,type PythonOptimizationForm,type PythonTemplate} from './optimization-model';
 import type {Scenario} from './strategy-model';
 
 type Plan=ReturnType<typeof makePythonOptimizationRequest>;
@@ -28,6 +28,12 @@ export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dir
         <label>Мин. закрытых сделок<input type="number" min={0} max={1_000_000} step={1} value={form.minTrades} onChange={e=>patch({minTrades:e.target.value})}/></label>
         {form.method==="random"&&<label>Случайное зерно (Seed)<input type="number" min={0} max={2**32-1} step={1} value={form.seed} onChange={e=>patch({seed:e.target.value})}/></label>}
       </div>
+      <div className="sw-fields">
+        <label>Начало Out-of-Sample (UTC, необязательно)<input value={form.holdoutStart??""} onChange={e=>patch({holdoutStart:e.target.value})} placeholder="ГГГГ-ММ-ДД ЧЧ:ММ"/></label>
+        <button type="button" className="secondary" onClick={()=>patch({holdoutStart:defaultHoldout(scenario)})}>Разделить 70 / 30</button>
+        <button type="button" className="secondary" disabled={!form.holdoutStart} onClick={()=>patch({holdoutStart:""})}>Только In-Sample</button>
+      </div>
+      {form.holdoutStart&&<p className="sw-note">Подбор до указанной даты. После неё — независимая проверка только победителя платформы, с новым счётом.</p>}
       <div className="sw-row"><h3>Python-параметры</h3><button type="button" className="secondary" disabled={form.axes.length>=MAX_AXES} onClick={()=>patch({axes:[...form.axes,newPythonAxis()]})}>+ Параметр</button></div>
       {form.axes.map((axis,i)=><div className="sw-opt-axis" key={i}>
         <div className="sw-fields"><label>Имя параметра<input aria-label={"Имя параметра "+(i+1)} value={axis.target} placeholder="period" onChange={e=>change(i,{target:e.target.value})}/></label>

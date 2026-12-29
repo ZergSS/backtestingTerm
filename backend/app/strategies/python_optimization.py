@@ -14,7 +14,7 @@ from app.strategies.isolated.native_host import run_native, NativeRun, optimize_
 from app.strategies.isolated.protocol import SandboxError
 from app.strategies.models import PythonDraft
 from app.strategies.optimization import (OptimizationResult, PythonOptimizationSpec,
-                                         Trial, rank_trials, score_trial)
+                                         Trial, HoldoutResult, split_inputs, complete_holdout, rank_trials, score_trial)
 
 MAX_PYTHON_BAR_EVALUATIONS = 2_000_000
 MAX_PYTHON_SECONDS = 900
@@ -35,6 +35,7 @@ class PythonOptimizationResult(FrozenModel):
     trials: tuple[Trial, ...]
     ranking: tuple[int, ...]
     native_result: NativeOptimizationSummary | None = None
+    holdout: HoldoutResult | None = None
 
 
 RESULT_ADAPTER = TypeAdapter(PythonOptimizationResult | OptimizationResult)
@@ -49,7 +50,12 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
     if native and definition.engine!="backtesting":
         raise ValueError("Backtest.optimize requires a Backtesting.py project")
     evaluations=2*len(indices)+1 if native else len(indices)
-    if len(inputs.dataset.candles)*evaluations>MAX_PYTHON_BAR_EVALUATIONS:
+    full=inputs
+    validation=None
+    if spec.holdout_start is not None:
+        inputs,validation=split_inputs(full,spec.holdout_start)
+    total=len(indices)+int(validation is not None)
+    if len(inputs.dataset.candles)*evaluations+(len(validation.dataset.candles) if validation else 0)>MAX_PYTHON_BAR_EVALUATIONS:
         raise ValueError("Python optimization exceeds candle-evaluation budget")
     deadline=monotonic()+MAX_PYTHON_SECONDS
 
@@ -60,19 +66,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
             raise SandboxError("Python optimization time limit exceeded")
         return False
 
-    trials=[]
-    if progress:
-        progress(0,len(indices))
-    native_result=None
-    if native:
-        if check():
-            raise BacktestCancelled()
-        native_result=NativeOptimizationSummary.model_validate(optimize_native(
-            inputs,definition,spec,broker_socket=broker_socket,cancelled=check,
-            total_seconds=max(.01,deadline-monotonic())))
-    for index in indices:
-        if check():
-            raise BacktestCancelled()
+    def evaluate(inputs,index):
         params=spec.parameters_at(index)
         remaining=max(.01,deadline-monotonic())
         # Fresh approved sandbox each time. Any unexpected user-code/transport
@@ -94,10 +88,30 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
                 stats=report(run.trades,run.equity_history,inputs.account_config().balance,
                     252 if moex else 365,"Europe/Moscow" if moex else "UTC",
                     curve_stride=max(1,len(run.equity_history)))
-        trials.append(score_trial(spec,index,spec.values_at(index),run.run_id,stats))
+        return score_trial(spec,index,spec.values_at(index),run.run_id,stats)
+
+    trials=[]
+    if progress:
+        progress(0,total)
+    native_result=None
+    if native:
+        if check():
+            raise BacktestCancelled()
+        native_result=NativeOptimizationSummary.model_validate(optimize_native(
+            inputs,definition,spec,broker_socket=broker_socket,cancelled=check,
+            total_seconds=max(.01,deadline-monotonic())))
+    for index in indices:
+        if check():
+            raise BacktestCancelled()
+        trials.append(evaluate(inputs,index))
         if progress:
-            progress(len(trials),len(indices))
+            progress(len(trials),total)
     if check():
         raise BacktestCancelled()
+    ranking=rank_trials(spec,trials)
+    holdout=None
+    if validation is not None:
+        holdout=complete_holdout(full,validation,ranking,evaluate,check)
+        if progress: progress(total,total)
     return PythonOptimizationResult(input_id=inputs.input_id,template=definition,spec=spec,
-                                    trials=tuple(trials),ranking=rank_trials(spec,trials),native_result=native_result)
+                                    trials=tuple(trials),ranking=ranking,native_result=native_result,holdout=holdout)

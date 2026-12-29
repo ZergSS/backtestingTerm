@@ -234,7 +234,53 @@ def run_optimization(client,payload,engine,timeout,repeat=False, native=False):
     print(f"PASS: {engine} {'Backtest.optimize()' if native else 'Python optimization'}, 2/2; exact candidate Backtest; {best['values']}; input={report['input_id']}",flush=True)
 
 
-def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False):
+def run_holdout(client,payload,engine,timeout,repeat=False):
+    from app.backtest.data import BacktestInput
+    from app.strategies.optimization import split_inputs
+    boundary=datetime.fromisoformat(payload["start"])+timedelta(hours=12)
+    axis={"field":"units" if engine=="backtesting" else "margin","indicator_id":None,
+          "values":[1,2] if engine=="backtesting" else [10000,20000]}
+    spec={"method":"grid","objective":"return_pct","min_trades":0,
+          "holdout_start":boundary.isoformat(),"axes":[axis]}
+    if engine!="visual":
+        axis["value_type"]="int"
+        spec.update(kind="python",optimizer="native" if engine=="backtesting" else "platform")
+    def sweep():
+        job=call(client,"POST","/api/optimizations",status=202,json={"run":payload,"spec":spec}).json()
+        path="/api/optimizations/"+job["id"]
+        completed=wait(client,path,timeout,done={"completed"},failures={"failed","cancelled"})
+        require(completed["processed_trials"]==completed["total_trials"]==3,"Holdout step count mismatch")
+        result=call(client,"GET",path+"/report").json()
+        require(bool(result["ranking"]) and result["holdout"]["trial"]["index"]==result["ranking"][0],
+                "Holdout must evaluate only the training winner")
+        if engine=="backtesting":
+            require(result["native_result"]["version"]=="0.6.6","Missing native IS optimizer")
+        return path,result
+    path,result=sweep()
+    if repeat:
+        _,again=sweep()
+        require(result==again,"Repeated holdout report differs")
+    holdout=result["holdout"]
+    full=BacktestInput.model_validate_json(call(client,"GET",path+"/export/input").content)
+    train,forward=split_inputs(full,boundary)
+    require(full.input_id==holdout["full_input_id"] and train.input_id==result["input_id"]
+            and forward.input_id==holdout["input_id"],"Holdout input identity mismatch")
+    best=holdout["trial"]["index"]
+    for segment,frozen,trial in (("training",train,next(t for t in result["trials"] if t["index"]==best)),
+                                 ("holdout",forward,holdout["trial"])):
+        key=call(client,"POST",path+f"/trials/{best}/backtest?segment={segment}",status=202).json()["id"]
+        backtest="/api/backtests/"+key
+        wait(client,backtest,timeout,done={"completed"},failures={"failed","cancelled"})
+        report=call(client,"GET",backtest+"/report").json()
+        exported=BacktestInput.model_validate_json(call(client,"GET",backtest+"/export/input").content)
+        require(frozen==exported and report["metadata"]["run_id"]==trial["run_id"]
+                and report["metadata"]["input_id"]==frozen.input_id
+                and Decimal(report["statistics"]["return_pct"])==Decimal(trial["return_pct"]),
+                "Holdout segment replay differs")
+    print(f"PASS: {engine} In-Sample / Out-of-Sample; winner {best}; exact frozen segment Backtests; full={full.input_id}",flush=True)
+
+
+def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False):
     name = name or PREFIX + uuid4().hex[:8]
     root = PROJECTS + "/" + name
     wait_for_services(client,min(timeout,60))
@@ -242,7 +288,7 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
     print(f"Acceptance project (retained): {name}", flush=True)
 
     call(client,"POST",PROJECTS,status=202,json={"name":name,"python":"3.12",
-                                               "dependencies":["backtesting==0.6.6" if native_optimize else "backtesting>=0.6.5,<0.7"]})
+                                               "dependencies":["backtesting==0.6.6" if native_optimize or holdout else "backtesting>=0.6.5,<0.7"]})
     wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
     call(client,"POST",root+"/packages",status=202,json={"action":"add","package":"pytest>=8,<10","group":"dev"})
     project=wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
@@ -287,12 +333,16 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
             run_optimization(client,payload,engine,timeout,repeat)
         if native_optimize and engine=="backtesting":
             run_optimization(client,payload,engine,timeout,repeat,native=True)
+        if holdout:
+            run_holdout(client,payload,engine,timeout,repeat)
     rule={"conditions":[{"left":{"kind":"price","field":"close"},"operator":"gt",
                          "right":{"kind":"constant","value":0}}]}
     visual=call(client,"POST","/api/strategies",status=201,json={"kind":"visual","definition":{
         "name":name+" · visual","signal_timeframe":"5m","long_entry":rule,"long_exit":rule,
         "risk":{"margin":"10000","leverage":1}}}).json()
     run_backtest(client,scenario(exchange,day,visual),"visual",None,None,timeout)
+    if holdout:
+        run_holdout(client,scenario(exchange,day,visual),"visual",timeout,repeat)
     print(f"PASS: API/Docker acceptance {name}, {exchange}, {day}; no real orders",flush=True)
     print("Keep the project name for the separate ZIP restore check.",flush=True)
     return name
@@ -307,11 +357,12 @@ def main():
     parser.add_argument("--repeat",action="store_true",help="Repeat each backtest and compare complete reports")
     parser.add_argument("--optimize",action="store_true",help="Also sweep numeric SDK and native project parameters")
     parser.add_argument("--native-optimize",action="store_true",help="Also call native Backtest.optimize() and verify its selected candidate")
+    parser.add_argument("--holdout",action="store_true",help="Verify independent In-Sample / Out-of-Sample segments for all engines")
     args=parser.parse_args()
     if not 1<=args.port<=65535 or not 1<=args.timeout<=3600 or args.date>=datetime.now(UTC).date():
         parser.error("Choose valid port, timeout and a completed UTC day")
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}",timeout=45,trust_env=False) as client:
-        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize)
+        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout)
 
 
 if __name__=="__main__":

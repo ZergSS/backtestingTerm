@@ -102,3 +102,13 @@ class RunRequest(FrozenModel):
 class OptimizationRequest(FrozenModel):
     run: RunRequest
     spec: PythonOptimizationSpec | OptimizationSpec
+
+    @model_validator(mode="after")
+    def validate_holdout(self):
+        split=self.spec.holdout_start
+        if split is not None:
+            if not self.run.start < split < self.run.end:
+                raise ValueError("Holdout start must be strictly inside the trading period")
+            if split.microsecond or split.second % self.run.instrument.base_seconds:
+                raise ValueError("Holdout start must align to the base timeframe")
+        return self

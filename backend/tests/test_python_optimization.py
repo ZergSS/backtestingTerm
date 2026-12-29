@@ -141,6 +141,24 @@ def test_native_parameters_are_forwarded_in_sandbox_and_change_identity(monkeypa
         assert no_trades.native_result.best_index is None
         assert no_trades.native_result.scores==(None,None)
         assert not no_trades.ranking
+        longer=inputs([bar(i,100+i) for i in range(30)],start=START+3*MIN,
+                      config=AccountConfig(balance=1000,fee_rate=Decimal(".001"),max_leverage=1))
+        split=START+15*MIN
+        direct_holdout=direct.model_copy(update={"holdout_start":split})
+        seen=[]
+        native_optimize=NativeSession.optimize
+        def screened(session,data):
+            seen.append(session.rows[-1][0])
+            return native_optimize(session,data)
+        with patch.object(NativeSession,"optimize",screened):
+            holdout=optimize_python(longer,definition(),direct_holdout,broker_socket="/unused")
+        assert seen==[int((split-MIN).timestamp())]
+        assert holdout.holdout.trial.index==holdout.ranking[0]
+        from app.strategies.optimization import split_inputs
+        train,forward=split_inputs(longer,split)
+        assert holdout.input_id==train.input_id and holdout.holdout.input_id==forward.input_id
+        verify=run_native(forward,definition(),broker_socket="/unused",parameters=direct.parameters_at(holdout.ranking[0]))
+        assert verify.run_id==holdout.holdout.trial.run_id
         with pytest.raises(ValueError,match="Unknown numeric"):
             run_native(frozen,definition(),broker_socket="/unused",parameters={"unknown":1})
         with pytest.raises(ValueError,match="Integer"):

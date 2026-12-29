@@ -1,13 +1,14 @@
 """Bounded in-sample optimization of declarative strategies over prepared history."""
 from copy import deepcopy
+from datetime import UTC
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from math import prod
 from random import Random
 from typing import Annotated, Callable, Literal
 
-from pydantic import Field, ValidationError, model_validator
+from pydantic import AwareDatetime, Field, ValidationError, field_validator, model_validator
 
-from app.backtest.data import BacktestInput, FrozenModel
+from app.backtest.data import BacktestInput, FrozenModel, HistoricalDataset
 from app.backtest.runner import BacktestCancelled
 from app.models.market import Exchange
 from app.statistics import report
@@ -46,6 +47,12 @@ class OptimizationSpec(FrozenModel):
     max_trials: int = Field(default=MAX_TRIALS, ge=1, le=MAX_TRIALS, strict=True)
     seed: int = Field(default=0, ge=0, le=2**32-1, strict=True)
     min_trades: int = Field(default=1, ge=0, le=1_000_000, strict=True)
+    holdout_start: AwareDatetime | None = None
+
+    @field_validator("holdout_start")
+    @classmethod
+    def normalize_holdout(cls, value):
+        return value.astimezone(UTC) if value is not None else None
 
     @model_validator(mode="after")
     def check_space(self):
@@ -141,6 +148,48 @@ class Trial(FrozenModel):
     reason: str | None = None
 
 
+class HoldoutResult(FrozenModel):
+    # input_id on the outer report belongs to the training segment.
+    full_input_id: str
+    input_id: str
+    training_start: AwareDatetime
+    start: AwareDatetime
+    end: AwareDatetime
+    warmup_start: AwareDatetime
+    trial: Trial | None = None  # Only the highest ranked training candidate.
+
+
+def split_inputs(inputs: BacktestInput, split: AwareDatetime):
+    """Physically separate history; warmup for validation comes only from the past."""
+    dataset=inputs.dataset
+    if not dataset.start < split < dataset.end:
+        raise ValueError("Holdout start must be strictly inside the trading period")
+    if split.microsecond or split.second % dataset.instrument.base_seconds:
+        raise ValueError("Holdout start must align to the base timeframe")
+    warmup=max(dataset.warmup_start,split-(dataset.start-dataset.warmup_start))
+
+    def segment(warmup_start,start,end):
+        return BacktestInput(dataset=HistoricalDataset(
+            instrument=dataset.instrument,warmup_start=warmup_start,start=start,end=end,
+            candles=tuple(c for c in dataset.candles if warmup_start<=c.open_time and c.close_time<=end),
+            marks=tuple(m for m in dataset.marks if warmup_start<m.close_time<=end),
+            funding=tuple(f for f in dataset.funding if start<f.time<=end)),
+            account_config_json=inputs.account_config_json)
+
+    return segment(dataset.warmup_start,dataset.start,split),segment(warmup,split,dataset.end)
+
+
+def complete_holdout(full, validation, ranking, evaluate, cancelled):
+    if cancelled and cancelled():
+        raise BacktestCancelled()
+    trial=evaluate(validation,ranking[0]) if ranking else None
+    if cancelled and cancelled():
+        raise BacktestCancelled()
+    return HoldoutResult(full_input_id=full.input_id,input_id=validation.input_id,
+        training_start=full.dataset.start,start=validation.dataset.start,
+        end=validation.dataset.end,warmup_start=validation.dataset.warmup_start,trial=trial)
+
+
 class OptimizationResult(FrozenModel):
     format_version: Literal["1"] = "1"
     input_id: str
@@ -148,6 +197,7 @@ class OptimizationResult(FrozenModel):
     spec: OptimizationSpec
     trials: tuple[Trial, ...]
     ranking: tuple[int, ...]  # Candidate indices, best first; no invalid/unranked trials.
+    holdout: HoldoutResult | None = None
 
 
 def validate_targets(template, spec):
@@ -230,21 +280,33 @@ def optimize_visual(inputs: BacktestInput, template: VisualStrategyDefinition,
     template = VisualStrategyDefinition.model_validate_json(template.model_dump_json())
     validate_targets(template, spec)
     indices = spec.indices()
-    if len(inputs.dataset.candles) * len(indices) > MAX_BAR_EVALUATIONS:
+    full=inputs
+    validation=None
+    if spec.holdout_start is not None:
+        inputs,validation=split_inputs(full,spec.holdout_start)
+    total=len(indices)+int(validation is not None)
+    evaluations=len(inputs.dataset.candles)*len(indices)+(len(validation.dataset.candles) if validation else 0)
+    if evaluations > MAX_BAR_EVALUATIONS:
         raise ValueError("Optimization exceeds candle-evaluation budget")
     trials = []
     if progress:
-        progress(0, len(indices))
+        progress(0, total)
     for index in indices:
         if cancelled and cancelled():
             raise BacktestCancelled()
         trials.append(_trial(inputs, template, spec, index, cancelled))
         if progress:
-            progress(len(trials), len(indices))
+            progress(len(trials), total)
     if cancelled and cancelled():
         raise BacktestCancelled()
+    ranking=rank_trials(spec,trials)
+    holdout=None
+    if validation is not None:
+        holdout=complete_holdout(full,validation,ranking,
+            lambda segment,index:_trial(segment,template,spec,index,cancelled),cancelled)
+        if progress: progress(total,total)
     return OptimizationResult(input_id=inputs.input_id, template=template, spec=spec,
-                              trials=tuple(trials), ranking=rank_trials(spec,trials))
+                              trials=tuple(trials), ranking=ranking,holdout=holdout)
 
 
 def rank_trials(spec,trials):

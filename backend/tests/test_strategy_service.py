@@ -482,6 +482,54 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
             await self.store.purge(key)
             self.assertEqual((await client.get(f"/api/optimizations/{job}")).status_code,404)
 
+    async def test_holdout_http_replays_only_frozen_segment(self):
+        calls=[]
+        async def counted(body):
+            calls.append(body)
+            return await prepare(body)
+        self.service.prepare=counted
+        row=await self.store.create(visual())
+        body=OptimizationRequest(run=request(row["id"]),spec=OptimizationSpec(
+            axes=(ParameterAxis(field="margin",values=(5,10)),),
+            holdout_start=START+3*MIN,min_trades=0))
+        app=FastAPI();app.state.strategy_service=self.service;app.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+            response=await client.post("/api/optimizations",json=body.model_dump(mode="json"))
+            self.assertEqual(response.status_code,202,response.text)
+            job=response.json()["id"]
+            self.service.start()
+            done=await await_status(self.store,job,kind="optimization")
+            self.assertEqual(done["status"],"completed",done)
+            self.assertEqual(done["processed_bars"],3)
+            path=f"/api/optimizations/{job}"
+            result=(await client.get(path+"/report")).json()
+            holdout=result["holdout"]
+            best=result["ranking"][0]
+            self.assertEqual(holdout["trial"]["index"],best)
+            full=BacktestInput.model_validate_json((await client.get(path+"/export/input")).content)
+            self.assertEqual(full.input_id,holdout["full_input_id"])
+            self.assertEqual((await client.post(path+f"/trials/{1-best}/backtest?segment=holdout")).status_code,409)
+            for segment,expected_id,expected_trial in (
+                ("training",result["input_id"],result["trials"][best]),
+                ("holdout",holdout["input_id"],holdout["trial"])):
+                selected=await client.post(path+f"/trials/{best}/backtest?segment={segment}")
+                self.assertEqual(selected.status_code,202,selected.text)
+                key=selected.json()["id"]
+                run=await await_status(self.store,key)
+                self.assertEqual(run["status"],"completed",run)
+                backtest=f"/api/backtests/{key}"
+                report=(await client.get(backtest+"/report")).json()
+                self.assertEqual(report["metadata"]["run_id"],expected_trial["run_id"])
+                self.assertEqual(report["metadata"]["input_id"],expected_id)
+                frozen=BacktestInput.model_validate_json((await client.get(backtest+"/export/input")).content)
+                self.assertEqual(frozen.input_id,expected_id)
+                if segment=="training":
+                    self.assertEqual(frozen.dataset.end,START+3*MIN)
+                else:
+                    self.assertEqual(frozen.dataset.start,START+3*MIN)
+                self.assertEqual(datetime.fromisoformat(run["request"]["end"]),datetime.fromisoformat(report["metadata"]["end"]))
+            self.assertEqual(len(calls),1)
+
     async def test_optimization_shared_capacity_validation_and_queued_cancel(self):
         row=await self.store.create(visual())
         req=request(row["id"])
