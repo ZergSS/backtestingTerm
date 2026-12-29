@@ -98,6 +98,7 @@ def handle_connection(sock, image_id, *, stopping, sandbox_factory=DockerSandbox
     def cancelled():
         return stopping.is_set() or _pending(sock)
     try:
+        engine = "sdk"
         request=decode(lines.read(MAX_REQUEST, remaining(5)), MAX_REQUEST)
         if request!=OPEN:
             if (set(request)!=set(OPEN)|{"profile_image"} or request.get("broker")!=BROKER_VERSION
@@ -105,12 +106,13 @@ def handle_connection(sock, image_id, *, stopping, sandbox_factory=DockerSandbox
                     or not re.fullmatch(IMAGE_PATTERN,request["profile_image"]) or profile_registry is None):
                 raise SandboxError("Invalid broker open request")
             try:
-                allowed={p.image_id for p in read_registry(profile_registry,owner=os.getuid())}
+                allowed={p.image_id:p for p in read_registry(profile_registry,owner=os.getuid())}
             except (OSError,ValueError) as exc:
                 raise SandboxError("Python environment registry unavailable") from exc
             if request["profile_image"] not in allowed:
                 raise SandboxError("Python environment not approved by operator")
             image_id=request["profile_image"]
+            engine=allowed[image_id].engine
         with sandbox_factory(image_id, cancelled=cancelled, total_seconds=TOTAL_SECONDS) as sandbox:
             lines.write(encode({"broker": BROKER_VERSION, "op": "ready", "image_id": sandbox.image_id},
                                MAX_REPLY), remaining(5))
@@ -121,10 +123,11 @@ def handle_connection(sock, image_id, *, stopping, sandbox_factory=DockerSandbox
                 if msg == CLOSE:
                     break
                 validate_message(msg, ("version", "seq", "kind", "data"), seq)
-                if (msg["kind"] not in (("init",) if seq == 0 else ("warmup", "signal"))
+                kinds = (("native_init",) if seq==0 else ("native_bars","native_run","native_page")) if engine=="backtesting" else (("init",) if seq==0 else ("warmup","signal"))
+                if (msg["kind"] not in kinds
                         or not isinstance(msg["data"], dict)):
                     raise SandboxError("Invalid broker SDK request")
-                reply = sandbox.exchange(raw, timeout=15 if seq == 0 else 2)
+                reply = sandbox.exchange(raw, timeout=120 if msg["kind"]=="native_run" else 15 if seq == 0 else 2)
                 lines.write(reply, remaining(5))
                 seq += 1
         # A completed run is acknowledged only after successful container removal.

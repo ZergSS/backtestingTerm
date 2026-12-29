@@ -8,6 +8,6 @@ COPY app/replay/__init__.py app/replay/clock.py app/replay/aggregator.py ./app/r
 COPY app/backtest/__init__.py app/backtest/data.py app/backtest/runner.py ./app/backtest/
 COPY app/technical/*.py ./app/technical/
 COPY app/strategies/__init__.py app/strategies/sdk.py ./app/strategies/
-COPY app/strategies/isolated/__init__.py app/strategies/isolated/protocol.py app/strategies/isolated/worker.py ./app/strategies/isolated/
+COPY app/strategies/isolated/__init__.py app/strategies/isolated/protocol.py app/strategies/isolated/worker.py app/strategies/isolated/native_worker.py ./app/strategies/isolated/
 USER 65532:65532
 ENTRYPOINT ["python", "-I", "-B", "-u", "-c", "import sys; sys.path.insert(0, '/opt/runner'); from app.strategies.isolated.worker import main; main()"]

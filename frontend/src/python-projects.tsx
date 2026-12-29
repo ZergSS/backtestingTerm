@@ -5,7 +5,7 @@ import {ProjectChecks} from './project-checks';
 
 type Project={name:string;python:string;dependencies:string[];dev_dependencies?:string[];lock_sha?:string;last_action?:{action:string;package:string;group:string};status:'installing'|'ready'|'failed'|'outdated';error:string|null;path:string;interpreter:string;service:string;pyproject:string;log:string;locked:boolean};
 const labels={installing:'Установка зависимостей',ready:'Готово',failed:'Ошибка установки',outdated:'Требуется синхронизация'};
-const presets={empty:'',standard:'numpy\npandas',technical:'numpy\npandas\nTA-Lib',backtesting:'numpy\npandas\nbacktesting\nTA-Lib'};
+const presets={empty:'',standard:'numpy\npandas',technical:'numpy\npandas\nTA-Lib',backtesting:'numpy\npandas\nbacktesting>=0.6.5,<0.7\nTA-Lib'};
 async function request<T>(path='',body?:unknown):Promise<T>{
   const r=await fetch('/api/python-projects'+path,body===undefined?undefined:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const data=await r.json();if(!r.ok)throw Error(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail??data));

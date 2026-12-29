@@ -603,7 +603,7 @@ def snapshot_project(name: str, body: CheckProject):
                 raise ValueError("Invalid or oversized uv.lock")
             result["uv.lock"] = lock.read_bytes().decode("utf-8")
             snap = ProjectSnapshot(name=name, python=meta["python"], module=body.module,
-                                   class_name=body.class_name, files=result)
+                                   class_name=body.class_name, engine=body.engine, files=result)
             validate_snapshot(snap)
             # Refuse files modified during the snapshot capture.
             for filename, text in result.items():

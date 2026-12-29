@@ -28,3 +28,4 @@
 !app/strategies/isolated/__init__.py
 !app/strategies/isolated/protocol.py
 !app/strategies/isolated/worker.py
+!app/strategies/isolated/native_worker.py

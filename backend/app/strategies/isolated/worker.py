@@ -71,6 +71,7 @@ def load_strategy(source, environment, parameters, class_name=None):
 
 def serve(reader, writer, *, guard):
     strategy = None
+    native = None
     seq = 0
     signal_index = -1
     while True:
@@ -81,7 +82,21 @@ def serve(reader, writer, *, guard):
             message = decode(raw, MAX_REQUEST)
             validate_message(message, ("version", "seq", "kind", "data"), seq)
             kind, data = message["kind"], message["data"]
-            if seq == 0:
+            if seq == 0 and kind == "native_init":
+                guard()
+                from app.strategies.isolated.native_worker import NativeSession
+                native = NativeSession(data)
+                result = {}
+            elif native is not None:
+                if kind == "native_bars":
+                    result = native.bars(data)
+                elif kind == "native_run" and data == {}:
+                    result = native.run()
+                elif kind == "native_page":
+                    result = native.page(data)
+                else:
+                    raise SandboxError("Unknown native request")
+            elif seq == 0:
                 if kind != "init" or not isinstance(data, dict) or set(data) != {
                     "source", "environment", "parameters", "class_name"
                 }:
@@ -109,7 +124,8 @@ def serve(reader, writer, *, guard):
                 commands = encode_commands(strategy.on_signal(context))
             else:
                 raise SandboxError("Unknown message kind")
-            response = {"version": VERSION, "seq": seq, "ok": True, "commands": commands}
+            response = {"version": VERSION, "seq": seq, "ok": True,
+                        **({"result": result} if native is not None else {"commands": commands})}
             writer.write(encode(response, MAX_REPLY))
             writer.flush()
             seq += 1

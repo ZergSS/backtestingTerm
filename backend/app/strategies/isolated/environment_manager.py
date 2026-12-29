@@ -114,7 +114,7 @@ class BuildManager:
             raise ValueError("Invalid project operation")
         self.temp=TemporaryDirectory(prefix="zergs-project-manager-")
         self.job={"id":uuid4().hex,"name":name,"kind":"project","phase":phase,
-                  "snapshot":digest,"module":module,"class_name":class_name,"status":"building","image_id":None,"error":None}
+                  "snapshot":digest,"engine":snap.engine,"module":module,"class_name":class_name,"status":"building","image_id":None,"error":None}
         self.save()
         args=[sys.executable,"-m","app.strategies.isolated.project_build","--directory",str(self.directory),
               "--snapshot",digest,"--action",phase,"--result-file",str(Path(self.temp.name)/"result.json")]
@@ -179,7 +179,7 @@ class BuildManager:
                     if self.job.get("kind")=="project":
                         record=json.loads(path.read_bytes())
                         authoritative=read_record(self.directory,self.job["snapshot"])
-                        if record!=authoritative or record["name"]!=self.job["name"] or not record.get("checked") or (self.job["phase"]=="test" and not record.get("tested")):
+                        if record!=authoritative or record["name"]!=self.job["name"] or record.get("engine","sdk")!=self.job.get("engine","sdk") or not record.get("checked") or (self.job["phase"]=="test" and not record.get("tested")):
                             raise ValueError("Project result mismatch")
                         self.finish("completed",image_id=record["image_id"])
                         return self.job

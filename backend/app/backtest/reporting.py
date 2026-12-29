@@ -107,7 +107,10 @@ class BacktestReport:
     def write_csv(self, kind: str, stream):
         meta = self.metadata
         if kind == "trades":
-            fields, rows = ("execution_number", *TRADE_FIELDS), self.trades
+            fields = (("execution_number", "side", "opened_at", "closed_at", "entry", "exit", "quantity",
+                       "gross_pnl", "commission", "net_pnl", "reason") if meta.get("engine")=="backtesting"
+                      else ("execution_number", *TRADE_FIELDS))
+            rows = self.trades
         elif kind == "equity":
             fields, rows = EQUITY_FIELDS, self.statistics["curve"]
         elif kind == "statistics":

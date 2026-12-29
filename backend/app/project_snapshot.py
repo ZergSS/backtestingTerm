@@ -22,10 +22,14 @@ PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}")
 BLOCK = {"__pycache__", "build", "dist", "node_modules"}
 
 
+Engine = Literal["sdk", "backtesting"]
+
+
 class CheckProject(BaseModel):
     model_config = ConfigDict(extra="forbid")
     module: str = Field(pattern=MODULE, max_length=128)
     class_name: str = Field(pattern=CLASS)
+    engine: Engine = "sdk"
 
 
 class SnapshotId(BaseModel):
@@ -39,6 +43,7 @@ class ProjectSnapshot(BaseModel):
     python: Literal["3.11", "3.12", "3.13", "3.14"]
     module: str = Field(pattern=MODULE, max_length=128)
     class_name: str = Field(pattern=CLASS)
+    engine: Engine = "sdk"
     files: dict[str, str] = Field(min_length=3, max_length=MAX_FILES)
 
 
@@ -105,7 +110,7 @@ def validate_lock(lock, project):
 
 
 def canonical(snapshot):
-    raw = json.dumps(snapshot.model_dump(), sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    raw = json.dumps(snapshot.model_dump(exclude={"engine"} if snapshot.engine == "sdk" else set()), sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
     if len(raw) > MAX_SNAPSHOT:
         raise ValueError("Project snapshot exceeds 2 MiB")
     return raw
@@ -133,6 +138,10 @@ def validate_snapshot(snapshot):
         raise ValueError("Only the dev dependency group is supported")
     validate_requirements(groups.get("dev", []))
     validate_lock(tomllib.loads(snapshot.files["uv.lock"]), snapshot.name)
+    if snapshot.engine == "backtesting":
+        from packaging.utils import canonicalize_name
+        if not any(canonicalize_name(Requirement(req).name) == "backtesting" for req in project["dependencies"]):
+            raise ValueError("Backtesting.py must be a Runtime dependency")
     path = snapshot.module.replace(".", "/")
     if not any(candidate in snapshot.files for candidate in (path+".py", "src/"+path+".py", path+"/__init__.py", "src/"+path+"/__init__.py")):
         raise ValueError("Entry module not found in snapshot")

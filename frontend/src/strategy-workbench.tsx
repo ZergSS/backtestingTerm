@@ -28,7 +28,7 @@ async function api<T>(path:string,method='GET',body?:unknown,signal?:AbortSignal
 const fmt=(v:unknown,digits=2)=>v===null||v===undefined||v===''?'—':Number.isFinite(Number(v))?Number(v).toLocaleString('ru-RU',{maximumFractionDigits:digits}):String(v);
 const when=(v:unknown)=>typeof v==='string'?v.slice(0,16).replace('T',' '):'—';
 const labels:Record<string,string>={balance:'Начальный баланс',fee_rate:'Комиссия (доля)',max_leverage:'Макс. плечо',quantity_step:'Шаг количества',min_quantity:'Мин. количество',price_step:'Шаг цены',slippage_bps:'Проскальзывание, bps',min_notional:'Мин. номинал',contract_margin:'ГО на контракт',tick_value:'Стоимость шага'};
-function ScenarioEditor({scenario,switchMarket,setScenario}:{scenario:Scenario;switchMarket:(e:string,m:string)=>void;setScenario:(s:Scenario)=>void}){
+function ScenarioEditor({scenario,switchMarket,setScenario,native}:{native:boolean;scenario:Scenario;switchMarket:(e:string,m:string)=>void;setScenario:(s:Scenario)=>void}){
   const max=new Date().toISOString().slice(0,16);
   const period=validatePeriod(scenario);
   const maxEnd=maxBacktestEnd(scenario.start,scenario.warmupDays);
@@ -42,7 +42,7 @@ function ScenarioEditor({scenario,switchMarket,setScenario}:{scenario:Scenario;s
     <p className="sw-note">Дату можно ввести без времени (00:00 UTC). Например, 1 декабря: начало 2025-12-01, конец 2025-12-02.</p>
     {period.ok?<p className="sw-period-ok" role="status">Торги: {fmt(period.tradingDays,4)} дн. · с прогревом: {fmt(period.totalDays,4)} / {fmt(period.maxDays,0)} дн.</p>:<p className="sw-error sw-period-error" role="alert">{period.message}</p>}
     <p className="sw-note">Базовые свечи 1m. Исторический период вместе с прогревом до 24 календарных месяцев (2 года).</p><h3>Сценарные условия исполнения</h3><p className="sw-note">Параметры вводятся вручную; шаблон не подтверждает историческую спецификацию инструмента. Все операции виртуальные.</p>
-    <div className="sw-fields">{Object.entries(scenario.config).map(([k,v])=><label key={k}>{labels[k]??k}<input type="number" step="any" value={v} onChange={e=>setScenario({...scenario,config:{...scenario.config,[k]:e.target.value}})}/></label>)}</div>
+    {native&&<p className="sw-note">Backtesting.py: исполнение на выбранном таймфрейме, целое количество единиц, плечо 1, единая комиссия, максимум 60 000 свечей вместе с прогревом. Биржевые шаги, лоты, ГО, funding и проскальзывание не моделируются.</p>}<div className="sw-fields">{Object.entries(scenario.config).filter(([k])=>!native||['balance','fee_rate','max_leverage','slippage_bps'].includes(k)).map(([k,v])=><label key={k}>{labels[k]??k}<input type="number" step="any" value={v} onChange={e=>setScenario({...scenario,config:{...scenario.config,[k]:e.target.value}})}/></label>)}</div>
   </section>;
 }
 function EquityChart({curve}:{curve:CurvePoint[]}){
@@ -64,6 +64,7 @@ function ResultView({run,report,error,loading}:{run:Run|null;report:Report|null;
   useEffect(()=>setPage(0),[run?.id]);
   if(!run)return error?<p className="sw-error" role="alert">{error}</p>:<p className="sw-note">Выберите запуск в истории.</p>;
   const s=run.summary;
+  const native=s?.metadata.engine==='backtesting';
   const stats=s?.statistics??{};
   const overall=(stats.overall??{}) as Record<string,unknown>;
   const cards:[MetricKey,unknown][]=[['final_equity',s?.account.final_equity],['equity_change',s?.account.equity_change],['return_pct',stats.return_pct],['closed_execution_count',s?.execution.closed_execution_count],['win_rate',overall.win_rate],['profit_factor',overall.profit_factor],['max_drawdown_pct',stats.max_drawdown_pct],['total_commissions',s?.account.total_commissions]];
@@ -72,9 +73,9 @@ function ResultView({run,report,error,loading}:{run:Run|null;report:Report|null;
     <p>{run.processed_bars} / {run.total_bars??'…'} свечей {run.cancel_requested&&' · отмена запрошена'}</p>
     {active(run)&&<progress max={run.total_bars??1} value={run.total_bars?run.processed_bars:undefined}/>}
     {run.error&&<p role="alert" className="sw-error">{run.error}</p>}
-    {s&&<><div className="sw-metrics">{cards.map(([key,value])=><div key={key}><span>{metricLabels[key]}</span><strong>{fmt(value)}</strong></div>)}</div>
+    {s&&<>{native&&<p className="sw-note">Движок Backtesting.py {s.metadata.engine_version} · {fmt(s.metadata.signal_bars,0)} торговых свечей сигнала. Нативная модель исполнения, без биржевого риск-движка. Капитал учитывает возможные остаточные открытые позиции.</p>}<div className="sw-metrics">{cards.map(([key,value])=><div key={key}><span>{metricLabels[key]}</span><strong>{fmt(value)}</strong></div>)}</div>
       <p className="sw-note">Валюта (Currency): {s.metadata.currency} · {metricLabels.open_position_count}: {fmt(s.execution.open_position_count,0)} · {metricLabels.closed_net_pnl}: {fmt(s.account.closed_net_pnl)}</p>
-      <div className="sw-exports">{['report','input','trades','equity','statistics','orders','commands'].map(k=><a key={k} href={'/api/backtests/'+run.id+'/export/'+k} download>{k}.{['report','input'].includes(k)?'json':'csv'}</a>)}</div></>}
+      <div className="sw-exports">{(native?['report','input','trades','equity','statistics']:['report','input','trades','equity','statistics','orders','commands']).map(k=><a key={k} href={'/api/backtests/'+run.id+'/export/'+k} download>{k}.{['report','input'].includes(k)?'json':'csv'}</a>)}</div></>}
     {loading&&<p>Загрузка отчёта…</p>}{error&&<p className="sw-error" role="alert">{error}</p>}
     {report&&<><h3>Кривая капитала (Equity Curve)</h3>{Number(report.metadata.sample_count)>report.statistics.curve.length&&<p className="sw-note">График: {report.statistics.curve.length.toLocaleString('ru-RU')} из {fmt(report.metadata.sample_count,0)} точек. Полная история — в экспорте.</p>}<EquityChart curve={report.statistics.curve}/><h3>Закрытые исполнения</h3>
       <div className="sw-table-wrap"><table><thead><tr>{['№',...(['side','opened_at','closed_at','entry','exit','quantity','net_pnl','reason'] as const).map(k=>metricLabels[k])].map(h=><th key={h}>{h}</th>)}</tr></thead><tbody>{report.trades.slice(page*50,(page+1)*50).map((t,i)=><tr key={i}><td>{t.execution_number}</td><td>{t.side==='long'?'Лонг (Long)':t.side==='short'?'Шорт (Short)':t.side}</td><td>{when(t.opened_at)}</td><td>{when(t.closed_at)}</td><td>{fmt(t.entry,8)}</td><td>{fmt(t.exit,8)}</td><td>{fmt(t.quantity,8)}</td><td className={Number(t.net_pnl)<0?'sw-negative':'sw-positive'}>{fmt(t.net_pnl)}</td><td>{t.reason}</td></tr>)}</tbody></table>{!report.trades.length&&<p>Закрытых сделок нет.</p>}</div>
@@ -112,6 +113,8 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   const older=!!saved&&version!==saved.revision;
   const archived=!!saved?.archived;
   const strategyKind=draft.kind;
+  const native=draft.kind==='python'&&draft.engine==='backtesting';
+  const nativeInvalid=native&&(!['shares','linear'].includes(scenario.market)||Number(scenario.config.max_leverage)!==1||Number(scenario.config.slippage_bps)!==0);
   const environmentMissing=draft.kind==='python'&&!!draft.environment_image&&!environments.some(p=>p.image_id===draft.environment_image);
   const period=validatePeriod(scenario);
   const [projectsDirty,setProjectsDirty]=useState(false);
@@ -154,7 +157,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   async function archive(){if(!saved||!window.confirm('Переместить стратегию в архив? Несохранённые правки будут потеряны. История запусков сохранится.'))return;await action(async()=>{await api('/strategies/'+saved.id,'DELETE');clearSelection();await refreshStrategies();setNotice('Стратегия перемещена в архив.');});}
   async function restore(){if(!saved||!archived)return;await action(async()=>{await api('/strategies/'+saved.id+'/restore','POST');clearSelection();await refreshStrategies();setNotice('Стратегия восстановлена.');});}
   async function purge(){if(!saved||!archived||!window.confirm('Удалить навсегда «'+saved.name+'»? Будут удалены все её версии, результаты Backtest и файлы отчётов в базе. Это действие нельзя отменить.'))return;await action(async()=>{await api('/strategies/'+saved.id+'/permanent','DELETE');setRunId('');setRun(null);setReport(null);clearSelection();await refreshStrategies();setOffset(0);await refreshRuns(0);setNotice('Стратегия и её история удалены.');});}
-  async function launch(){if(!saved||archived||dirty||!version||environmentMissing||(draft.kind==='python'&&!pythonEnabled))return;await action(async()=>{const body=makeRun(saved.id,version,scenario,draft.kind==='visual'?draft.definition:undefined);const r=await api<Run>('/backtests','POST',body);setRunId(r.id);setTab('results');setOffset(0);setNotice('Запуск поставлен в очередь.');await refreshRuns(0);});}
+  async function launch(){if(!saved||archived||dirty||!version||environmentMissing||nativeInvalid||(draft.kind==='python'&&!pythonEnabled))return;await action(async()=>{const body=makeRun(saved.id,version,scenario,draft.kind==='visual'?draft.definition:undefined);const r=await api<Run>('/backtests','POST',body);setRunId(r.id);setTab('results');setOffset(0);setNotice('Запуск поставлен в очередь.');await refreshRuns(0);});}
   async function cancel(){if(!run)return;await action(async()=>{const r=await api<Run>('/backtests/'+run.id+'/cancel','POST');setRun(r);await refreshRuns();});}
   function switchMarket(e:string,m:string){setError('');setScenario(prev=>({...preset(e,m),start:prev.start,end:prev.end,warmupDays:prev.warmupDays}));}
   return <div className="sw-overlay"><section ref={dialogRef} tabIndex={-1} className="sw-window" role="dialog" aria-modal="true" aria-label="Стратегии и Backtest" onKeyDown={e=>{
@@ -182,8 +185,8 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
         {archived&&<p className="sw-note">Стратегия в архиве. Восстановите её для редактирования и запуска.</p>}
         {older&&!archived&&<p className="sw-note">Историческая версия доступна для просмотра и запуска. Для редактирования выберите текущую.</p>}
         <StrategyEditor draft={draft} setDraft={setDraft} disabled={older||archived||busy} environments={environments} documentKey={(saved?.id??'new')+':'+(version??0)} onSave={()=>{if(dirty&&!older&&!archived&&!busy)void save();}}/></>:<><ResultView run={run} report={report} error={reportError} loading={loadingReport}/>{run&&active(run)&&<button disabled={busy||run.cancel_requested} className="secondary" onClick={()=>void cancel()}>Отменить запуск</button>}</>}</div>
-      <aside className="sw-config"><ScenarioEditor scenario={scenario} switchMarket={switchMarket} setScenario={next=>{setScenario(next);setError('');}}/><button className="sw-launch" disabled={busy||!saved||archived||dirty||environmentMissing||(strategyKind==='python'&&!pythonEnabled)||!period.ok} onClick={()=>void launch()}>Запустить Backtest</button>
-        {strategyKind==='python'&&!pythonEnabled?<p className="sw-note">Для запуска Python подключите локальный брокер исполнителя. Визуальные стратегии остаются доступны.</p>:environmentMissing?<p className="sw-note">Выбранное окружение недоступно. Установите его на хосте или выберите другое и сохраните версию.</p>:dirty?<p className="sw-note">Сохраните стратегию перед запуском.</p>:saved&&<p className="sw-note">Будет выполнена версия v{version}.</p>}</aside>
+      <aside className="sw-config"><ScenarioEditor native={native} scenario={scenario} switchMarket={switchMarket} setScenario={next=>{setScenario(next);setError('');}}/><button className="sw-launch" disabled={busy||!saved||archived||dirty||environmentMissing||nativeInvalid||(strategyKind==='python'&&!pythonEnabled)||!period.ok} onClick={()=>void launch()}>Запустить Backtest</button>
+        {nativeInvalid?<p className="sw-error">Backtesting.py: выберите MOEX shares или Bybit linear, плечо 1 и нулевое проскальзывание.</p>:strategyKind==='python'&&!pythonEnabled?<p className="sw-note">Для запуска Python подключите локальный брокер исполнителя. Визуальные стратегии остаются доступны.</p>:environmentMissing?<p className="sw-note">Выбранное окружение недоступно. Установите его на хосте или выберите другое и сохраните версию.</p>:dirty?<p className="sw-note">Сохраните стратегию перед запуском.</p>:saved&&<p className="sw-note">Будет выполнена версия v{version}.</p>}</aside>
     </div>
   </section></div>;
 }

@@ -14,6 +14,7 @@ from app.strategies.artifacts import pack_chunks, pack_csv, pack_input
 from app.backtest.runner import BacktestCancelled
 from app.strategies.models import PythonDraft, RunRequest
 from app.strategies.isolated.host import run_isolated
+from app.strategies.isolated.native_host import run_native, NativeRun, validate_native_scenario
 from app.strategies.isolated.protocol import SandboxError
 from app.strategies.isolated.environment_registry import read_registry, registry_path
 from app.strategies.store import StrategyStore
@@ -24,7 +25,7 @@ log=logging.getLogger(__name__)
 
 def make_artifacts(result,event):
     if event.is_set(): raise BacktestCancelled()
-    report=build_report(result)
+    report=result.native_report if isinstance(result,NativeRun) else build_report(result)
     summary=json.loads(json.dumps({
         "metadata":report.metadata,"account":report.account,"execution":report.execution,
         "statistics":{k:v for k,v in report.statistics.items() if k!="curve"},
@@ -32,7 +33,7 @@ def make_artifacts(result,event):
     payload=report.payload()
     full=pack_chunks(json_chunks(payload),event)
     exports={"preview":pack_chunks(json_chunks(report_preview(payload)),event)}
-    for kind in CSV_KINDS:
+    for kind in (("trades","equity","statistics") if isinstance(result,NativeRun) else CSV_KINDS):
         if event.is_set(): raise BacktestCancelled()
         exports[kind]=pack_csv(report,kind,event)
     return summary,full,exports
@@ -147,8 +148,10 @@ class StrategyService:
                 definition=PythonDraft.model_validate(row["draft"])
                 if definition.environment_image:
                     profile=next((p for p in self.environments() if p.image_id==definition.environment_image),None)
-                    if profile is None or profile.project_sha!=definition.project_snapshot or profile.project_module!=definition.project_module or profile.project_class!=definition.project_class:
+                    if profile is None or profile.project_sha!=definition.project_snapshot or profile.project_module!=definition.project_module or profile.project_class!=definition.project_class or profile.engine!=definition.engine:
                         raise SandboxError("Python environment not approved or project snapshot mismatch")
+                if definition.engine=="backtesting":
+                    validate_native_scenario(request.instrument,request.config)
                 if definition.signal_timeframe.value=="30s":
                     raise ValueError("30s signals require 30s base history")
             else:
@@ -173,11 +176,15 @@ class StrategyService:
                 # Never call the local Docker CLI or trust a client-supplied path.
                 if self.broker_socket is None:
                     raise SandboxError("Python isolated runner broker unavailable")
-                work=asyncio.to_thread(run_isolated,inputs,definition.source,
-                    signal_timeframe=definition.signal_timeframe,
-                    require_full_coverage=definition.require_full_coverage,
-                    broker_socket=self.broker_socket,profile_image=definition.environment_image,
-                    cancelled=event.is_set,progress=progress)
+                if definition.engine=="backtesting":
+                    work=asyncio.to_thread(run_native,inputs,definition,broker_socket=self.broker_socket,
+                                           cancelled=event.is_set,progress=progress)
+                else:
+                    work=asyncio.to_thread(run_isolated,inputs,definition.source,
+                        signal_timeframe=definition.signal_timeframe,
+                        require_full_coverage=definition.require_full_coverage,
+                        broker_socket=self.broker_socket,profile_image=definition.environment_image,
+                        cancelled=event.is_set,progress=progress)
             else:
                 work=asyncio.to_thread(run_visual,inputs,definition,
                     cancelled=event.is_set,progress=progress)

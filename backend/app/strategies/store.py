@@ -167,6 +167,12 @@ class StrategyStore:
                 draft=PythonDraft.model_validate(row["payload"])
                 if draft.environment_image and draft.environment_image not in approved_images:
                     raise Conflict("Python environment not approved or unavailable")
+                if draft.engine=="backtesting":
+                    from app.strategies.isolated.native_host import validate_native_scenario
+                    try:
+                        validate_native_scenario(request.instrument,request.config)
+                    except ValueError as exc:
+                        raise Conflict(str(exc)) from exc
                 if draft.signal_timeframe.value=="30s":
                     raise Conflict("30s signals require 30s base history")
             else:

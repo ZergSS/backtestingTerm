@@ -136,7 +136,7 @@ async def connect_project(request:Request,name:str,body:ConnectProject):
     draft=PythonDraft(kind="python",name=name+" · "+body.snapshot[:8],
                       description=f"Published Python {record['python']} project snapshot {body.snapshot}",
                       source=strategy_wrapper(record["module"],record["class_name"]),
-                      environment_image=record["image_id"],signal_timeframe=body.signal_timeframe,
+                      environment_image=record["image_id"],signal_timeframe=body.signal_timeframe,engine=record.get("engine","sdk"),
                       project_snapshot=body.snapshot,project_module=record["module"],project_class=record["class_name"])
     return await request.app.state.strategy_service.store.create(draft)
 

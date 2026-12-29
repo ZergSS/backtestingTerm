@@ -32,7 +32,12 @@ ENTRY = BOOT + "from app.strategies.isolated.worker import main\nmain()"
 CHECK = BOOT + """
 from pathlib import Path
 from importlib import import_module
-from app.strategies.sdk import SignalStrategy
+engine=sys.argv[3] if len(sys.argv)>3 else 'sdk'
+if engine=='backtesting':
+    from app.strategies.isolated.native_worker import strategy_base
+    StrategyBase=strategy_base()
+else:
+    from app.strategies.sdk import SignalStrategy as StrategyBase
 root=Path('/opt/project')
 for file in root.glob('*.py'):
     compile(file.read_text(encoding='utf-8'),str(file),'exec')
@@ -43,9 +48,9 @@ module=import_module(sys.argv[1])
 origin=Path(module.__file__).resolve()
 assert origin.is_relative_to(root) and '.venv' not in origin.parts, 'Entry module must belong to snapshot'
 cls=getattr(module,sys.argv[2])
-assert isinstance(cls,type) and cls is not SignalStrategy and issubclass(cls,SignalStrategy), 'Expected SignalStrategy subclass'
+assert isinstance(cls,type) and cls is not StrategyBase and issubclass(cls,StrategyBase), 'Expected selected engine Strategy subclass'
 assert cls.__module__==module.__name__, 'Declare the selected class in the entry module'
-print('PASS: Python syntax and SDK entry point',sys.argv[1],sys.argv[2])
+print('PASS: Python syntax and engine entry point',sys.argv[1],sys.argv[2])
 """
 TEST = BOOT + """
 import os,runpy
@@ -129,7 +134,7 @@ def build_image(snap, digest, dev, project_base):
     tag="zergs-project-"+("test" if dev else "runtime")+":"+digest[:16]+"-"+uuid4().hex[:8]
     with TemporaryDirectory(prefix="zergs-project-") as directory:
         root=Path(directory)
-        (root/"Dockerfile").write_text(dockerfile(base_tag,dev))
+        (root/"Dockerfile").write_text(dockerfile(base_tag,dev)+f"\nLABEL zergs.project.snapshot={digest} zergs.project.engine={snap.engine}\n")
         project=root/"project";project.mkdir()
         for filename,text in snap.files.items():
             dest=project/filename
@@ -196,13 +201,13 @@ def check(directory,digest):
     base,runtime_base=build_base(snap.python)
     tag,image=build_image(snap,digest,False,runtime_base)
     try:
-        run_sandbox(image,CHECK,[snap.module,snap.class_name])
+        run_sandbox(image,CHECK,[snap.module,snap.class_name,snap.engine])
     except BaseException:
         try: _docker(["docker","image","rm",tag],timeout=20)
         except Exception: pass
         raise
     record={"name":snap.name,"snapshot":digest,"image_id":image,"base_image_id":base,"runtime_base":runtime_base,
-            "python":snap.python,"module":snap.module,"class_name":snap.class_name,
+            "python":snap.python,"engine":snap.engine,"module":snap.module,"class_name":snap.class_name,
             "checked":True,"tested":False,"created_at":datetime.now(UTC).isoformat()}
     save_record(directory,record)
     return record
@@ -235,7 +240,7 @@ def approve_project(directory,digest):
     profile=PythonEnvironment(name=record["name"],image_id=record["image_id"],
         base_image_id=record["base_image_id"],requirements=[],imports=[],packages={},
         created_at=record["created_at"],project_sha=digest,python_version=record["python"],
-        project_module=record["module"],project_class=record["class_name"])
+        project_module=record["module"],project_class=record["class_name"],engine=record.get("engine","sdk"))
     publish(directory,profile)
     return record
 
