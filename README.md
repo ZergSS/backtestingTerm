@@ -2,7 +2,7 @@
 
 Терминал для тестирования торговых стратегий и воспроизведения исторических рыночных данных с интерфейсом, ориентированным на опыт работы с TradingView.
 
-> Статус: v0.10.0 — кандидат релиза: оптимизация визуальных и Python-стратегий, In-Sample / Out-of-Sample, Walk-Forward, тепловые карты и сохранение параметров новой ревизией. Последний закреплённый релиз — v0.9.0. [Протокол приёмки v0.10.0](docs/release-v0.10.0.md).
+> Статус: v0.10.0 — оптимизация визуальных и Python-стратегий, In-Sample / Out-of-Sample, Walk-Forward, тепловые карты и сохранение параметров новой ревизией. Локальная API/Docker-приёмка MOEX и Bybit и ручная проверка интерфейса пройдены. [Протокол приёмки v0.10.0](docs/release-v0.10.0.md).
 
 Контрольная версия и ограничения: [v0.5.4](docs/release-v0.5.4.md), [v0.6.0](docs/release-v0.6.0.md), [архитектура Core](docs/architecture/backtesting-core-v0.6.0.md), [индикаторы v0.7.0](docs/architecture/technical-indicators-v0.7.0.md), [v0.8.0](docs/release-v0.8.0.md), [архитектура Workbench](docs/architecture/strategy-workbench-v0.8.0.md).
 
