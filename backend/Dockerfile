@@ -1,8 +1,8 @@
 FROM python:3.12-slim
-COPY --from=ghcr.io/astral-sh/uv:0.6.17 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /usr/local/bin/uv
 WORKDIR /app
-COPY pyproject.toml .
-RUN uv sync --no-dev
+COPY pyproject.toml uv.lock .
+RUN uv sync --locked --no-dev
 COPY app ./app
 COPY alembic.ini .
 COPY alembic ./alembic
