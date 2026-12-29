@@ -1,0 +1,159 @@
+import {useEffect,useRef,useState,type Dispatch,type SetStateAction} from 'react';
+import {api,errorText} from './strategy-api';
+import {metricLabels} from './metric-labels';
+import {availableTargets,axisLabel,isActive,makeOptimizationRequest,MAX_AXES,MAX_BAR_EVALUATIONS,newAxis,newForm,objectives,rankedTrials,targetKey,type AxisInput,type Method,type Objective,type OptimizationForm,type OptimizationJob,type OptimizationReport,type Trial} from './optimization-model';
+import type {Definition,Draft,Scenario} from './strategy-model';
+
+const stateLabels:Record<string,string>={queued:'В очереди',preparing:'Загрузка истории',running:'Расчёт',reporting:'Отчёт',completed:'Готово',failed:'Ошибка',cancelled:'Отменён'};
+const trialLabels:Record<Trial['status'],string>={completed:'Готово',invalid:'Недопустимый',unranked:'Вне рейтинга'};
+const methodLabels={grid:'Полный перебор (Grid Search)',random:'Случайный поиск (Random Search)'};
+const metricColumns=['return_pct','net_profit','max_drawdown_pct','profit_factor','sharpe_ratio','trade_count','final_equity'] as const;
+const format=(v:string|number|null|undefined)=>v==null?'—':Number.isFinite(Number(v))?Number(v).toLocaleString('ru-RU',{maximumFractionDigits:8}):String(v);
+const when=(value:string)=>value.slice(0,16).replace('T',' ');
+function Reason({trial}:{trial:Trial}){
+  const reason=trial.reason;
+  if(!reason)return null;
+  const translated:Record<string,string>={'Minimum closed trade count not reached':'Не достигнут минимум закрытых сделок','Objective undefined':'Целевая метрика не определена'};
+  return <small className="sw-note">{translated[reason]??reason}</small>;
+}
+type Props={draft:Draft;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;busy:boolean;selectedId:string;setSelectedId:Dispatch<SetStateAction<string>>;revisions:{revision:number}[];onRevision:(v:number)=>void;strategyNames:Record<string,string>;onBacktest:(id:string)=>void};
+type Plan=ReturnType<typeof makeOptimizationRequest>;
+function Builder({definition,scenario,strategyId,version,dirty,archived,locked,onLaunch}:{
+  definition:Definition;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;locked:boolean;onLaunch:(plan:Plan)=>void;
+}){
+  const [form,setForm]=useState<OptimizationForm>(()=>newForm(definition));
+  const targets=availableTargets(definition);
+  const unused=targets.filter(t=>!form.axes.some(a=>a.target===targetKey(t)));
+  const patch=(part:Partial<OptimizationForm>)=>setForm(f=>({...f,...part}));
+  const changeAxis=(index:number,change:Partial<AxisInput>)=>setForm(f=>({...f,axes:f.axes.map((a,i)=>i===index?{...a,...change}:a)}));
+  let plan:Plan|null=null,problem='';
+  if(!strategyId||!version||dirty)problem='Сохраните стратегию перед запуском оптимизации.';
+  else if(archived)problem='Восстановите стратегию из архива перед запуском.';
+  else try{plan=makeOptimizationRequest(strategyId,version,scenario,definition,form);}catch(e){problem=errorText(e);}
+  return <form className="sw-opt-builder" onSubmit={e=>{e.preventDefault();if(!locked&&plan)onLaunch(plan);}}>
+    <fieldset disabled={locked||archived} className="sw-opt-fieldset">
+      <div className="sw-fields">
+        <label>Метод<select value={form.method} onChange={e=>patch({method:e.target.value as Method})}>{Object.entries(methodLabels).map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label>
+        <label>Целевая метрика<select value={form.objective} onChange={e=>patch({objective:e.target.value as Objective})}>{objectives.map(key=><option key={key} value={key}>{metricLabels[key]}</option>)}</select></label>
+        <label>Лимит испытаний<input type="number" min={1} max={128} step={1} value={form.maxTrials} onChange={e=>patch({maxTrials:e.target.value})}/></label>
+        <label>Мин. закрытых сделок<input type="number" min={0} max={1_000_000} step={1} value={form.minTrades} onChange={e=>patch({minTrades:e.target.value})}/></label>
+        {form.method==='random'&&<label>Случайное зерно (Seed)<input type="number" min={0} max={2**32-1} step={1} value={form.seed} onChange={e=>patch({seed:e.target.value})}/></label>}
+      </div>
+      <div className="sw-row"><h3>Оптимизируемые параметры</h3><button type="button" className="secondary" disabled={!unused.length||form.axes.length>=MAX_AXES} onClick={()=>unused[0]&&patch({axes:[...form.axes,newAxis(unused[0])]})}>+ Параметр</button></div>
+      {form.axes.map((axis,i)=><div className="sw-opt-axis" key={i}>
+        <div className="sw-opt-axis-head">
+          <label>Параметр<select aria-label={'Параметр '+(i+1)} value={axis.target} onChange={e=>{const target=targets.find(t=>targetKey(t)===e.target.value);if(target)changeAxis(i,newAxis(target));}}>{targets.filter(t=>targetKey(t)===axis.target||!form.axes.some(a=>a.target===targetKey(t))).map(t=><option key={targetKey(t)} value={targetKey(t)}>{t.label}</option>)}</select></label>
+          <label>Способ задания<select aria-label={'Способ задания '+(i+1)} value={axis.mode} onChange={e=>changeAxis(i,{mode:e.target.value as AxisInput['mode']})}><option value="list">Список</option><option value="range">Диапазон</option></select></label>
+          <button type="button" className="secondary" aria-label={'Удалить параметр '+(i+1)} disabled={form.axes.length<=1} onClick={()=>patch({axes:form.axes.filter((_,j)=>i!==j)})}>×</button>
+        </div>
+        {axis.mode==='range'?<div className="sw-fields">{([['from','От'],['to','До'],['step','Шаг']] as const).map(([key,title])=><label key={key}>{title}<input aria-label={title+' '+(i+1)} inputMode="decimal" value={axis[key]} onChange={e=>changeAxis(i,{[key]:e.target.value})}/></label>)}</div>:<label>Значения<input aria-label={'Значения '+(i+1)} value={axis.values} onChange={e=>changeAxis(i,{values:e.target.value})} placeholder="5; 9; 12"/></label>}
+        <small className="sw-note">Текущее значение: {targets.find(t=>targetKey(t)===axis.target)?.current??'не задано'}</small>
+      </div>)}
+      <p className="sw-note">До 8 параметров, 64 значений на параметр. Для дробных чисел используйте точку; список разделяйте пробелом, запятой или точкой с запятой. Диапазон включает конечное значение, если оно попадает на шаг.</p>
+    </fieldset>
+    {problem&&<p className="sw-error" role="alert">{problem}</p>}
+    {plan&&<div className="sw-opt-plan"><div><span>Всего комбинаций</span><strong>{format(plan.cardinality)}</strong></div><div><span>Будет проверено</span><strong>{format(plan.trialCount)}</strong></div><div><span>Свечей × испытаний (макс.)</span><strong>{format(plan.maximumBars)}</strong></div></div>}
+    {plan&&plan.maximumBars>MAX_BAR_EVALUATIONS&&<p className="sw-note">Оценка превышает лимит 20 млн свечей. Сервер проверит фактическое количество с учётом торговых сессий; расчёт может быть отклонён.</p>}
+    <div className="sw-row"><p className="sw-note">Период, инструмент и счёт — в правой панели. Подбор выполняется на выбранной истории (in-sample).</p><button disabled={locked||!plan} type="submit">Запустить оптимизацию</button></div>
+  </form>;
+}
+function TrialTable({report,locked,onCandidate}:{report:OptimizationReport;locked:boolean;onCandidate:(index:number)=>void}){
+  const [column,setColumn]=useState<'rank'|typeof metricColumns[number]>('rank');
+  const [ascending,setAscending]=useState(true);
+  const [filter,setFilter]=useState<'all'|'ranked'|'other'>('all');
+  const rank=new Map(report.ranking.map((index,i)=>[index,i+1]));
+  const rows=rankedTrials(report).filter(t=>filter==='all'||(filter==='ranked'?rank.has(t.index):!rank.has(t.index)));
+  if(column!=='rank')rows.sort((a,b)=>{
+    const av=a[column],bv=b[column];
+    if(av==null||bv==null)return av==null&&bv==null?a.index-b.index:av==null?1:-1;
+    return (Number(av)-Number(bv))*(ascending?1:-1)||a.index-b.index;
+  });else if(!ascending)rows.sort((a,b)=>(rank.has(a.index)&&rank.has(b.index)?rank.get(b.index)!-rank.get(a.index)!:rank.has(a.index)?-1:rank.has(b.index)?1:a.index-b.index));
+  function sort(next:typeof column){if(next===column)setAscending(a=>!a);else{setColumn(next);setAscending(next==='rank'||next==='max_drawdown_pct');}}
+  const head=(key:typeof column,label:string)=><th key={key} aria-sort={column===key?(ascending?'ascending':'descending'):'none'}><button type="button" className="sw-opt-sort" onClick={()=>sort(key)}>{label}{column===key?(ascending?' ↑':' ↓'):''}</button></th>;
+  return <><div className="sw-row"><h3>Комбинации параметров</h3><label>Показать<select value={filter} onChange={e=>setFilter(e.target.value as typeof filter)}><option value="all">Все ({report.trials.length})</option><option value="ranked">В рейтинге ({report.ranking.length})</option><option value="other">Вне рейтинга / недопустимые</option></select></label></div>
+    <div className="sw-table-wrap sw-opt-table"><table><thead><tr>{head('rank','Место')}{report.spec.axes.map(a=><th key={targetKey(a)}>{axisLabel(report.template,a)}</th>)}{metricColumns.map(k=>head(k,metricLabels[k]))}<th>Статус</th><th>Действие</th></tr></thead>
+      <tbody>{rows.map(t=><tr key={t.index} className={rank.get(t.index)===1?'sw-opt-best':''}><td>{rank.get(t.index)??'—'}</td>{t.values.map((v,i)=><td key={i}>{v}</td>)}{metricColumns.map(k=><td key={k} className={k==='return_pct'||k==='net_profit'?t[k]==null?'':Number(t[k])<0?'sw-negative':'sw-positive':''}>{format(t[k])}</td>)}<td className="sw-opt-trial-status"><span className={'sw-status '+(t.status==='invalid'?'failed':t.status)}>{trialLabels[t.status]}</span><Reason trial={t}/></td><td><button type="button" className="secondary" disabled={locked||!t.run_id} onClick={()=>onCandidate(t.index)}>Backtest</button></td></tr>)}</tbody></table>
+      {!rows.length&&<p className="sw-note">Нет комбинаций по этому фильтру.</p>}
+    </div></>;
+}
+export function OptimizationView(props:Props){
+  const {draft,scenario,strategyId,version,dirty,archived,busy,selectedId,setSelectedId,revisions,onRevision,strategyNames,onBacktest}=props;
+  const [jobs,setJobs]=useState<OptimizationJob[]>([]);
+  const [offset,setOffset]=useState(0);
+  const [onlySelected,setOnlySelected]=useState(false);
+  const [job,setJob]=useState<OptimizationJob|null>(null);
+  const [loaded,setLoaded]=useState<{id:string;report:OptimizationReport}|null>(null);
+  const [listError,setListError]=useState('');
+  const [jobError,setJobError]=useState('');
+  const [actionError,setActionError]=useState<{area:'builder'|'result';message:string}|null>(null);
+  const [pending,setPending]=useState(false);
+  const [refresh,setRefresh]=useState(0);
+  const mounted=useRef(false),lock=useRef(false),scrollToResult=useRef(false);
+  const resultRef=useRef<HTMLElement>(null);
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  const filter=onlySelected?strategyId:'';
+  useEffect(()=>{setOffset(0);},[filter]);
+  useEffect(()=>{
+    let stopped=false;let timer:number|undefined;const c=new AbortController();
+    const poll=async()=>{try{
+      const data=await api<OptimizationJob[]>('/optimizations?limit=30&offset='+offset+(filter?'&strategy_id='+encodeURIComponent(filter):''),'GET',undefined,c.signal);
+      if(!stopped){setJobs(data);setListError('');if(data.length)setSelectedId(prev=>prev||data[0].id);}
+    }catch(e){if(!stopped)setListError(errorText(e));}
+    finally{if(!stopped)timer=window.setTimeout(poll,2500);}};
+    void poll();return()=>{stopped=true;c.abort();window.clearTimeout(timer);};
+  },[filter,offset,refresh,setSelectedId]);
+  useEffect(()=>{
+    setJob(null);setLoaded(null);setJobError('');
+    if(!selectedId)return;
+    let stopped=false;let timer:number|undefined;const c=new AbortController();
+    const poll=async()=>{try{
+      const data=await api<OptimizationJob>('/optimizations/'+selectedId,'GET',undefined,c.signal);
+      if(stopped)return;setJob(data);setJobError('');
+      if(data.status==='completed'){
+        const report=await api<OptimizationReport>('/optimizations/'+selectedId+'/report','GET',undefined,c.signal);
+        if(!stopped)setLoaded({id:selectedId,report});
+      }else if(isActive(data))timer=window.setTimeout(poll,800);
+    }catch(e){if(!stopped){setJobError(errorText(e));timer=window.setTimeout(poll,4000);}}};
+    void poll();return()=>{stopped=true;c.abort();window.clearTimeout(timer);};
+  },[selectedId,refresh]);
+  async function action(fn:()=>Promise<void>,area:'builder'|'result'='result'){if(lock.current)return;lock.current=true;setPending(true);setActionError(null);try{await fn();}catch(e){if(mounted.current)setActionError({area,message:errorText(e)});}finally{lock.current=false;if(mounted.current)setPending(false);}}
+  const current=job?.id===selectedId?job:null,report=loaded?.id===selectedId?loaded.report:null;
+  useEffect(()=>{if(current&&scrollToResult.current){scrollToResult.current=false;resultRef.current?.scrollIntoView({block:'start',behavior:'smooth'});}},[current?.id]);
+  const locked=pending||busy;
+  return <section className="sw-opt">
+    <div className="sw-row"><div><h3>Оптимизация стратегии</h3><strong>{draft.kind==='visual'?draft.definition.name:draft.name}{version?' · v'+version:''}</strong></div>{strategyId&&<label>Версия<select value={version} disabled={locked} onChange={e=>{onRevision(Number(e.target.value));}}>{revisions.map(v=><option key={v.revision} value={v.revision}>v{v.revision}</option>)}</select></label>}</div>
+    {draft.kind==='visual'?<Builder key={strategyId+':'+version+':'+JSON.stringify(draft.definition.indicators.map(i=>[i.id,i.kind]))} definition={draft.definition} scenario={scenario} strategyId={strategyId} version={version} dirty={dirty} archived={archived} locked={locked} onLaunch={plan=>void action(async()=>{
+      const next=await api<OptimizationJob>('/optimizations','POST',plan.body);
+      if(mounted.current){scrollToResult.current=true;setSelectedId(next.id);setOffset(0);setRefresh(r=>r+1);}
+    },'builder')}/>:<p className="sw-note">Оптимизация Python-стратегий будет подключена следующим этапом. Сейчас доступен подбор параметров визуальных стратегий; история предыдущих исследований доступна ниже.</p>}
+    {actionError?.area==='builder'&&<p className="sw-error" role="alert">{actionError.message}</p>}
+    <section className="sw-opt-history">
+      <div className="sw-row"><h3>История оптимизаций</h3><div className="sw-row"><label className="sw-check"><input type="checkbox" checked={onlySelected} disabled={!strategyId} onChange={e=>setOnlySelected(e.target.checked)}/>Только выбранная стратегия</label><button className="secondary" onClick={()=>setRefresh(r=>r+1)}>↻</button></div></div>
+      {listError&&<p className="sw-error" role="alert">{listError}</p>}
+      <div className="sw-table-wrap sw-opt-history-table"><table><thead><tr><th>Стратегия</th><th>Инструмент</th><th>Дата запуска (UTC)</th><th>Испытания</th><th>Статус</th></tr></thead><tbody>
+        {jobs.map(j=><tr key={j.id} className={selectedId===j.id?'sw-opt-selected':''}><td><button type="button" className="secondary" onClick={()=>{setActionError(null);if(j.id===selectedId)resultRef.current?.scrollIntoView({block:'start',behavior:'smooth'});else scrollToResult.current=true;setSelectedId(j.id);}}>{strategyNames[j.strategy_id]??j.strategy_id.slice(0,8)} · v{j.revision}</button></td><td>{j.request.instrument.symbol}</td><td>{when(j.created_at)}</td><td>{j.processed_trials}/{j.total_trials??'…'}</td><td className={'sw-status '+j.status}>{stateLabels[j.status]??j.status}</td></tr>)}
+      </tbody></table>{!jobs.length&&!listError&&<p className="sw-note">Нет сохранённых оптимизаций.</p>}</div>
+      <div className="sw-row"><button className="secondary" disabled={!offset} onClick={()=>setOffset(x=>Math.max(0,x-30))}>←</button><span>{jobs.length?offset+1:0}–{jobs.length?offset+jobs.length:0}</span><button className="secondary" disabled={jobs.length<30} onClick={()=>setOffset(x=>x+30)}>→</button></div>
+    </section>
+    {jobError&&<p className="sw-error" role="alert">{jobError}</p>}
+    {current&&<section ref={resultRef} className="sw-opt-result">
+      <div className="sw-row"><h3>{report?.template.name??strategyNames[current.strategy_id]??current.strategy_id.slice(0,8)} · v{current.revision} · {current.request.instrument.symbol}</h3><span className={'sw-status '+current.status}>{stateLabels[current.status]??current.status}</span></div>
+      <p className="sw-note">{current.request.instrument.exchange.toUpperCase()} / {current.request.instrument.market} · {when(current.request.start)} — {when(current.request.end)} UTC · {methodLabels[current.optimization_spec.method]} · {metricLabels[current.optimization_spec.objective]}</p>
+      <div className="sw-row"><span>{current.processed_trials} / {current.total_trials??'…'} испытаний{current.cancel_requested?' · отмена запрошена':''}</span>{isActive(current)&&<button className="secondary" disabled={locked||current.cancel_requested} onClick={()=>void action(async()=>{
+        const next=await api<OptimizationJob>('/optimizations/'+current.id+'/cancel','POST');
+        if(mounted.current){setJob(next);setRefresh(r=>r+1);}
+      })}>Отменить оптимизацию</button>}</div>
+      {isActive(current)&&<progress max={current.total_trials??1} value={current.total_trials?current.processed_trials:undefined}/>}
+      {current.error&&<p className="sw-error" role="alert">{current.error}</p>}{actionError?.area==='result'&&<p className="sw-error" role="alert">{actionError.message}</p>}
+      {current.status==='completed'&&<><div className="sw-exports">{['report','input'].map(k=><a key={k} href={'/api/optimizations/'+current.id+'/export/'+k} download>{k}.json</a>)}</div>
+        {!report&&!jobError&&<p>Загрузка результатов…</p>}
+        {report&&<><div className="sw-opt-plan"><div><span>В рейтинге</span><strong>{report.ranking.length} / {report.trials.length}</strong></div><div><span>{metricLabels[report.spec.objective]} · лучший вариант</span><strong>{format(current.summary?.best?.score)}</strong></div><div><span>Недопустимых</span><strong>{report.trials.filter(t=>t.status==='invalid').length}</strong></div></div>
+          <TrialTable key={current.id} report={report} locked={locked} onCandidate={index=>void action(async()=>{
+            const run=await api<{id:string}>('/optimizations/'+current.id+'/trials/'+index+'/backtest','POST');
+            if(mounted.current)onBacktest(run.id);
+          })}/>
+          <p className="sw-note">Backtest кандидата выполняется на сохранённой истории и не меняет исходную стратегию. Рейтинг на этой истории не гарантирует будущую доходность.</p></>}
+      </>}
+    </section>}
+  </section>;
+}

@@ -2,6 +2,8 @@ import {useEffect,useRef,useState} from 'react';
 import {createChart,ColorType,LineSeries,type UTCTimestamp} from 'lightweight-charts';
 import {DateTimeField} from './date-time-field';
 import {StrategyEditor} from './strategy-editor';
+import {OptimizationView} from './optimization-view';
+import {api,errorText} from './strategy-api';
 import {PythonEnvironments} from './python-environments';
 import {PythonProjects} from './python-projects';
 import {blankPython,endAfterDays,makeRun,marketOptions,normalizeUtcMinute,preset,template,validatePeriod,maxBacktestEnd,MAX_BACKTEST_WARMUP_DAYS,type Draft,type Scenario,type PythonEnvironment} from './strategy-model';
@@ -18,13 +20,6 @@ type CurvePoint={time:string;equity:Scalar;balance:Scalar};
 type Report=Summary&{statistics:Summary['statistics']&{curve:CurvePoint[];overall:Record<string,Scalar>;long:Record<string,Scalar>;short:Record<string,Scalar>};trades:Record<string,Scalar>[]};
 const statusNames:Record<string,string>={queued:'В очереди',preparing:'Загрузка истории',running:'Расчёт',reporting:'Отчёт',completed:'Готово',failed:'Ошибка',cancelled:'Отменён'};
 const active=(r:Run)=>['queued','preparing','running','reporting'].includes(r.status);
-function errorText(e:unknown){return e instanceof Error?e.message:String(e);}
-async function api<T>(path:string,method='GET',body?:unknown,signal?:AbortSignal):Promise<T>{
-  const response=await fetch('/api'+path,{method,signal,headers:body===undefined?undefined:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
-  if(!response.ok){const e=await response.json().catch(()=>null);const d=e?.detail;throw Error(typeof d==='string'?d:Array.isArray(d)?d.map((x:{loc?:unknown[];msg?:string})=>[x.loc?.join('.'),x.msg].filter(Boolean).join(': ')).join('\n'):'HTTP '+response.status);}
-  if(response.status===204)return undefined as T;
-  return response.json();
-}
 const fmt=(v:unknown,digits=2)=>v===null||v===undefined||v===''?'—':Number.isFinite(Number(v))?Number(v).toLocaleString('ru-RU',{maximumFractionDigits:digits}):String(v);
 const when=(v:unknown)=>typeof v==='string'?v.slice(0,16).replace('T',' '):'—';
 const labels:Record<string,string>={balance:'Начальный баланс',fee_rate:'Комиссия (доля)',max_leverage:'Макс. плечо',quantity_step:'Шаг количества',min_quantity:'Мин. количество',price_step:'Шаг цены',slippage_bps:'Проскальзывание, bps',min_notional:'Мин. номинал',contract_margin:'ГО на контракт',tick_value:'Стоимость шага'};
@@ -103,7 +98,8 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   const [pythonEnabled,setPythonEnabled]=useState(false);
   const [environments,setEnvironments]=useState<PythonEnvironment[]>([]);
   const [loadingReport,setLoadingReport]=useState(false);
-  const [tab,setTab]=useState<'editor'|'results'|'environments'|'projects'>('editor');
+  const [tab,setTab]=useState<'editor'|'results'|'optimization'|'environments'|'projects'>('editor');
+  const [optimizationId,setOptimizationId]=useState('');
   const lock=useRef(false);
   const dialogRef=useRef<HTMLElement>(null);
   useEffect(()=>{const previous=document.activeElement;dialogRef.current?.focus();return()=>{if(previous instanceof HTMLElement&&previous.isConnected)previous.focus();};},[]);
@@ -149,14 +145,14 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   },[run?.id,run?.status]);
   async function action(fn:()=>Promise<void>){if(lock.current)return;lock.current=true;setBusy(true);setError('');setNotice('');try{await fn();}catch(e){setError(errorText(e));}finally{lock.current=false;setBusy(false);}}
   function adopt(row:Saved){setSaved(row);setDraft(row.draft);setBaseline(JSON.stringify(row.draft));}
-  async function load(id:string,revision?:number){if(!allowDiscard())return;await action(async()=>{const row=await api<Saved>('/strategies/'+id+(revision?'/revisions/'+revision:''));const versions=await api<Revision[]>('/strategies/'+id+'/revisions');adopt(row);setRevisions(versions);setTab('editor');});}
+  async function load(id:string,revision?:number){if(!allowDiscard())return;await action(async()=>{const row=await api<Saved>('/strategies/'+id+(revision?'/revisions/'+revision:''));const versions=await api<Revision[]>('/strategies/'+id+'/revisions');adopt(row);setRevisions(versions);setTab(previous=>previous==='optimization'?'optimization':'editor');});}
   function create(kind:Draft['kind']){if(!allowDiscard())return;setShowArchived(false);const next=kind==='visual'?template(scenario.exchange):blankPython();setSaved(null);setBaseline(JSON.stringify(next));setRevisions([]);setDraft(next);setTab('editor');setError('');setNotice('');}
   async function save(){if(archived)return;await action(async()=>{const row=await api<Saved>(saved?'/strategies/'+saved.id:'/strategies',saved?'PUT':'POST',saved?{expected_revision:saved.revision,draft}:draft);adopt(row);setNotice('Сохранена версия '+row.revision);setRevisions(await api<Revision[]>('/strategies/'+row.id+'/revisions'));await refreshStrategies();});}
   function clearSelection(){const next=template(scenario.exchange);setSaved(null);setDraft(next);setBaseline(JSON.stringify(next));setRevisions([]);}
   function switchArchive(value:boolean){if(value===showArchived||!allowDiscard())return;clearSelection();setStrategies([]);setShowArchived(value);setTab('editor');setError('');setNotice('');}
   async function archive(){if(!saved||!window.confirm('Переместить стратегию в архив? Несохранённые правки будут потеряны. История запусков сохранится.'))return;await action(async()=>{await api('/strategies/'+saved.id,'DELETE');clearSelection();await refreshStrategies();setNotice('Стратегия перемещена в архив.');});}
   async function restore(){if(!saved||!archived)return;await action(async()=>{await api('/strategies/'+saved.id+'/restore','POST');clearSelection();await refreshStrategies();setNotice('Стратегия восстановлена.');});}
-  async function purge(){if(!saved||!archived||!window.confirm('Удалить навсегда «'+saved.name+'»? Будут удалены все её версии, результаты Backtest и файлы отчётов в базе. Это действие нельзя отменить.'))return;await action(async()=>{await api('/strategies/'+saved.id+'/permanent','DELETE');setRunId('');setRun(null);setReport(null);clearSelection();await refreshStrategies();setOffset(0);await refreshRuns(0);setNotice('Стратегия и её история удалены.');});}
+  async function purge(){if(!saved||!archived||!window.confirm('Удалить навсегда «'+saved.name+'»? Будут удалены все её версии, результаты Backtest и оптимизаций, файлы отчётов в базе. Это действие нельзя отменить.'))return;await action(async()=>{await api('/strategies/'+saved.id+'/permanent','DELETE');setRunId('');setOptimizationId('');setRun(null);setReport(null);clearSelection();await refreshStrategies();setOffset(0);await refreshRuns(0);setNotice('Стратегия и её история удалены.');});}
   async function launch(){if(!saved||archived||dirty||!version||environmentMissing||nativeInvalid||(draft.kind==='python'&&!pythonEnabled))return;await action(async()=>{const body=makeRun(saved.id,version,scenario,draft.kind==='visual'?draft.definition:undefined);const r=await api<Run>('/backtests','POST',body);setRunId(r.id);setTab('results');setOffset(0);setNotice('Запуск поставлен в очередь.');await refreshRuns(0);});}
   async function cancel(){if(!run)return;await action(async()=>{const r=await api<Run>('/backtests/'+run.id+'/cancel','POST');setRun(r);await refreshRuns();});}
   function switchMarket(e:string,m:string){setError('');setScenario(prev=>({...preset(e,m),start:prev.start,end:prev.end,warmupDays:prev.warmupDays}));}
@@ -170,23 +166,28 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
       else if(!e.shiftKey&&document.activeElement===items.at(-1)){e.preventDefault();items[0].focus();}
     }
   }}>
-    <div className="sw-top"><h2>Стратегии и Backtest</h2><div className="sw-row"><button className={tab==='editor'?'active':'secondary'} onClick={()=>switchTab('editor')}>Конструктор</button><button className={tab==='results'?'active':'secondary'} onClick={()=>switchTab('results')}>Результаты</button><button className={tab==='projects'?'active':'secondary'} onClick={()=>switchTab('projects')}>Python-проекты</button><button className={tab==='environments'?'active':'secondary'} onClick={()=>switchTab('environments')}>Python-окружения</button><button className="secondary" disabled={busy} onClick={close}>Закрыть ×</button></div></div>
+    <div className="sw-top"><h2>Стратегии и Backtest</h2><div className="sw-row"><button className={tab==='editor'?'active':'secondary'} onClick={()=>switchTab('editor')}>Конструктор</button><button className={tab==='optimization'?'active':'secondary'} onClick={()=>switchTab('optimization')}>Оптимизация</button><button className={tab==='results'?'active':'secondary'} onClick={()=>switchTab('results')}>Результаты</button><button className={tab==='projects'?'active':'secondary'} onClick={()=>switchTab('projects')}>Python-проекты</button><button className={tab==='environments'?'active':'secondary'} onClick={()=>switchTab('environments')}>Python-окружения</button><button className="secondary" disabled={busy} onClick={close}>Закрыть ×</button></div></div>
     {error&&<div className="sw-error sw-message" role="alert">{error}</div>}{notice&&<div className="sw-message" role="status">{notice}</div>}
     <div className={'sw-layout'+((tab==='environments'||tab==='projects')?' sw-environments-layout':'')}>
       <aside className="sw-side"><div className="sw-row"><h3>Стратегии</h3><button className="secondary" disabled={busy} onClick={()=>void action(refreshStrategies)}>↻</button></div>
         <div className="sw-row sw-archive-tabs"><button className={!showArchived?'active':'secondary'} disabled={busy} onClick={()=>switchArchive(false)}>Активные</button><button className={showArchived?'active':'secondary'} disabled={busy} onClick={()=>switchArchive(true)}>Архив</button></div><div className="sw-create"><button disabled={busy} onClick={()=>create('visual')}>+ Визуальная</button><button className="secondary" disabled={busy} onClick={()=>switchTab('projects')}>+ Python</button><button className="secondary" disabled={busy} onClick={()=>create('python')}>+ SDK</button></div>
         <div className="sw-list">{strategies.map(s=><button key={s.id} disabled={busy} className={saved?.id===s.id?'active':'secondary'} onClick={()=>void load(s.id)}><b>{s.name}</b><small>{s.kind} · v{s.revision}</small></button>)}{!strategies.length&&<p className="sw-note">{showArchived?'Архив пуст.':'Нет сохранённых стратегий.'}</p>}</div>
-        <h3>История запусков</h3><div className="sw-list">{runs.map(r=><button key={r.id} className={runId===r.id?'active':'secondary'} onClick={()=>{setRunId(r.id);setTab('results');}}><b>{r.request.instrument.symbol} · v{r.revision}</b><small>{strategies.find(s=>s.id===r.strategy_id)?.name??r.strategy_id.slice(0,8)}</small><small>{when(r.created_at)} UTC</small><span className={'sw-status '+r.status}>{statusNames[r.status]??r.status}</span></button>)}</div>
+        <h3>История запусков</h3><div className="sw-list">{runs.map(r=><button key={r.id} className={runId===r.id?'active':'secondary'} onClick={()=>{setRunId(r.id);switchTab('results');}}><b>{r.request.instrument.symbol} · v{r.revision}</b><small>{strategies.find(s=>s.id===r.strategy_id)?.name??r.strategy_id.slice(0,8)}</small><small>{when(r.created_at)} UTC</small><span className={'sw-status '+r.status}>{statusNames[r.status]??r.status}</span></button>)}</div>
         <div className="sw-row"><button className="secondary" disabled={!offset} onClick={()=>setOffset(x=>Math.max(0,x-50))}>←</button><span>{runs.length?offset+1:0}–{runs.length?offset+runs.length:0}</span><button className="secondary" disabled={runs.length<50} onClick={()=>setOffset(x=>x+50)}>→</button></div>
       </aside>
-      <div className="sw-center">{tab==='projects'?<PythonProjects onDirty={setProjectsDirty} onConnect={id=>{setShowArchived(false);void refreshStrategies();void load(id);}}/>:tab==='environments'?<PythonEnvironments profiles={environments}/>:tab==='editor'?<><div className="sw-row sw-editor-heading"><strong>{strategyKind==='visual'?'Визуальный редактор':'Python редактор'}{dirty?' · не сохранено':''}</strong>
+      <div className="sw-center">{tab==='projects'?<PythonProjects onDirty={setProjectsDirty} onConnect={id=>{setShowArchived(false);void refreshStrategies();void load(id);}}/>:tab==='environments'?<PythonEnvironments profiles={environments}/>:tab==='optimization'?<OptimizationView draft={draft} scenario={scenario} strategyId={saved?.id??''} version={version}
+        dirty={dirty} archived={archived} busy={busy} selectedId={optimizationId} setSelectedId={setOptimizationId}
+        revisions={revisions} onRevision={v=>saved&&void load(saved.id,v)}
+        strategyNames={Object.fromEntries(strategies.map(s=>[s.id,s.name]))}
+        onBacktest={id=>{setRunId(id);setOffset(0);setTab('results');}}
+        />:tab==='editor'?<><div className="sw-row sw-editor-heading"><strong>{strategyKind==='visual'?'Визуальный редактор':'Python редактор'}{dirty?' · не сохранено':''}</strong>
         {saved&&<select aria-label="Версия стратегии" disabled={busy} value={version} onChange={e=>void load(saved.id,Number(e.target.value))}>{revisions.map(v=><option key={v.revision} value={v.revision}>v{v.revision}</option>)}</select>}
         <button disabled={busy||older||archived||!dirty} onClick={()=>void save()}>{saved?'Сохранить версию':'Сохранить'}</button>{saved&&(archived?<><button className="secondary" disabled={busy} onClick={()=>void restore()}>Восстановить</button><button className="secondary sw-delete" disabled={busy} onClick={()=>void purge()}>Удалить навсегда</button></>:<button className="secondary" disabled={busy} onClick={()=>void archive()}>В архив</button>)}</div>
         {archived&&<p className="sw-note">Стратегия в архиве. Восстановите её для редактирования и запуска.</p>}
         {older&&!archived&&<p className="sw-note">Историческая версия доступна для просмотра и запуска. Для редактирования выберите текущую.</p>}
         <StrategyEditor draft={draft} setDraft={setDraft} disabled={older||archived||busy} environments={environments} documentKey={(saved?.id??'new')+':'+(version??0)} onSave={()=>{if(dirty&&!older&&!archived&&!busy)void save();}}/></>:<><ResultView run={run} report={report} error={reportError} loading={loadingReport}/>{run&&active(run)&&<button disabled={busy||run.cancel_requested} className="secondary" onClick={()=>void cancel()}>Отменить запуск</button>}</>}</div>
-      <aside className="sw-config"><ScenarioEditor native={native} scenario={scenario} switchMarket={switchMarket} setScenario={next=>{setScenario(next);setError('');}}/><button className="sw-launch" disabled={busy||!saved||archived||dirty||environmentMissing||nativeInvalid||(strategyKind==='python'&&!pythonEnabled)||!period.ok} onClick={()=>void launch()}>Запустить Backtest</button>
-        {nativeInvalid?<p className="sw-error">Backtesting.py: выберите MOEX shares или Bybit linear, плечо 1 и нулевое проскальзывание.</p>:strategyKind==='python'&&!pythonEnabled?<p className="sw-note">Для запуска Python подключите локальный брокер исполнителя. Визуальные стратегии остаются доступны.</p>:environmentMissing?<p className="sw-note">Выбранное окружение недоступно. Установите его на хосте или выберите другое и сохраните версию.</p>:dirty?<p className="sw-note">Сохраните стратегию перед запуском.</p>:saved&&<p className="sw-note">Будет выполнена версия v{version}.</p>}</aside>
+      <aside className="sw-config"><ScenarioEditor native={native&&tab!=='optimization'} scenario={scenario} switchMarket={switchMarket} setScenario={next=>{setScenario(next);setError('');}}/>{tab!=='optimization'&&<><button className="sw-launch" disabled={busy||!saved||archived||dirty||environmentMissing||nativeInvalid||(strategyKind==='python'&&!pythonEnabled)||!period.ok} onClick={()=>void launch()}>Запустить Backtest</button>
+        {nativeInvalid?<p className="sw-error">Backtesting.py: выберите MOEX shares или Bybit linear, плечо 1 и нулевое проскальзывание.</p>:strategyKind==='python'&&!pythonEnabled?<p className="sw-note">Для запуска Python подключите локальный брокер исполнителя. Визуальные стратегии остаются доступны.</p>:environmentMissing?<p className="sw-note">Выбранное окружение недоступно. Установите его на хосте или выберите другое и сохраните версию.</p>:dirty?<p className="sw-note">Сохраните стратегию перед запуском.</p>:saved&&<p className="sw-note">Будет выполнена версия v{version}.</p>}</>}</aside>
     </div>
   </section></div>;
 }

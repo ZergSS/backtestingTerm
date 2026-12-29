@@ -1,0 +1,116 @@
+import {indicatorKinds,makeRun,type Definition,type Scenario} from './strategy-model.ts';
+
+export const MAX_AXES=8, MAX_AXIS_VALUES=64, MAX_TRIALS=128, MAX_BAR_EVALUATIONS=20_000_000;
+export const objectives=['return_pct','net_profit','profit_factor','sharpe_ratio','max_drawdown_pct'] as const;
+export type Objective=typeof objectives[number];
+export type Method='grid'|'random';
+export type Target={indicator_id:string|null;field:string;label:string;current:string|null;integer:boolean;min:number;max:number;exclusiveMin?:boolean;exclusiveMax?:boolean};
+export type AxisInput={target:string;mode:'list'|'range';values:string;from:string;to:string;step:string};
+export type Axis={indicator_id:string|null;field:string;values:string[]};
+export type OptimizationSpec={method:Method;objective:Objective;axes:Axis[];max_trials:number;seed:number;min_trades:number};
+export type OptimizationForm={method:Method;objective:Objective;axes:AxisInput[];maxTrials:string;seed:string;minTrades:string};
+export type Trial={index:number;values:string[];status:'completed'|'invalid'|'unranked';score:string|null;run_id:string|null;trade_count:number|null;final_equity:string|null;return_pct:string|null;net_profit:string|null;profit_factor:string|null;sharpe_ratio:string|null;max_drawdown_pct:string|null;reason:string|null};
+export type OptimizationReport={format_version:'1';input_id:string;template:Definition;spec:OptimizationSpec;trials:Trial[];ranking:number[]};
+export type OptimizationJob={id:string;strategy_id:string;revision:number;status:string;processed_trials:number;total_trials:number|null;error:string|null;cancel_requested:boolean;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string};optimization_spec:OptimizationSpec;summary?:{input_id:string;objective:Objective;trial_count:number;ranked_count:number;invalid_count:number;best:Trial|null}|null};
+
+const names:Record<string,string>={period:'Период',fast:'Быстрый период',slow:'Медленный период',signal:'Сигнал',adx_period:'ADX',multiplier:'Множитель',tenkan:'Tenkan',kijun:'Kijun',span_b:'Span B',displacement:'Сдвиг',margin:'Маржа',leverage:'Плечо',stop_loss_pct:'SL, % цены',take_profit_pct:'TP, % цены'};
+export const targetKey=(target:Pick<Target,'indicator_id'|'field'>)=>JSON.stringify([target.indicator_id,target.field]);
+export function availableTargets(definition:Definition):Target[]{
+  const targets:Target[]=definition.indicators.flatMap(indicator=>Object.entries(indicatorKinds[indicator.kind]?.params??{}).map(([field,base])=>({
+    indicator_id:indicator.id,field,label:indicator.id+' · '+indicator.kind.toUpperCase()+' · '+(names[field]??field),
+    current:String(indicator[field]??base),integer:field!=='multiplier',min:field==='multiplier'?0:1,max:field==='multiplier'?20:500,
+  })));
+  const risk=definition.risk;
+  targets.push(
+    {indicator_id:null,field:'margin',label:'Риск · Маржа',current:risk.margin,integer:false,min:0,max:1_000_000_000,exclusiveMin:true},
+    {indicator_id:null,field:'leverage',label:'Риск · Плечо',current:String(risk.leverage),integer:true,min:1,max:100},
+    {indicator_id:null,field:'stop_loss_pct',label:'Риск · SL, % цены',current:risk.stop_loss_pct,integer:false,min:0,max:100,exclusiveMin:true,exclusiveMax:true},
+    {indicator_id:null,field:'take_profit_pct',label:'Риск · TP, % цены',current:risk.take_profit_pct,integer:false,min:0,max:definition.short_entry?100:1000,exclusiveMin:true,exclusiveMax:!!definition.short_entry},
+  );
+  return targets;
+}
+export function newAxis(target:Target):AxisInput{
+  const current=target.current??(target.field==='take_profit_pct'?'2':'1');
+  const initial=/e/i.test(current)?Number(current).toFixed(12).replace(/0+$/,'').replace(/\.$/,''):current;
+  return {target:targetKey(target),mode:'list',values:initial,from:initial,to:initial,step:target.integer?'1':'0.1'};
+}
+export function newForm(definition:Definition|null):OptimizationForm{
+  const target=definition?availableTargets(definition)[0]:null;
+  return {method:'grid',objective:'return_pct',axes:target?[newAxis(target)]:[],maxTrials:'32',seed:'42',minTrades:'1'};
+}
+// Store fixed-point decimals exactly (12 fractional digits); no binary rounding in a range.
+const SCALE=1_000_000_000_000n;
+function scaled(raw:string):bigint{
+  const match=/^([+-]?)(\d{1,18})(?:\.(\d{1,12}))?$/.exec(raw.trim());
+  if(!match)throw Error('Введите число с точкой, максимум 12 знаков после точки (без экспоненты).');
+  return (match[1]==='-'?-1n:1n)*(BigInt(match[2])*SCALE+BigInt((match[3]??'').padEnd(12,'0')));
+}
+function decimal(n:bigint):string{
+  const negative=n<0n;const abs=negative?-n:n;
+  const fraction=(abs%SCALE).toString().padStart(12,'0').replace(/0+$/,'');
+  return (negative?'-':'')+(abs/SCALE).toString()+(fraction?'.'+fraction:'');
+}
+function axisValues(axis:AxisInput,target:Target):string[]{
+  let numbers:bigint[];
+  if(axis.mode==='range'){
+    const from=scaled(axis.from),to=scaled(axis.to),step=scaled(axis.step);
+    if(step<=0n||from>to)throw Error('Для диапазона нужны начало ≤ конец и шаг > 0.');
+    const count=(to-from)/step+1n;
+    if(count>BigInt(MAX_AXIS_VALUES))throw Error('Не более 64 значений на параметр.');
+    numbers=Array.from({length:Number(count)},(_,i)=>from+BigInt(i)*step);
+  }else{
+    const tokens=axis.values.trim().split(/[\s,;]+/).filter(Boolean);
+    if(!tokens.length||tokens.length>MAX_AXIS_VALUES)throw Error('Укажите от 1 до 64 значений.');
+    numbers=tokens.map(scaled);
+  }
+  if(new Set(numbers).size!==numbers.length)throw Error('Значения не должны повторяться.');
+  const min=scaled(String(target.min)),max=scaled(String(target.max));
+  for(const n of numbers){
+    if(target.integer&&n%SCALE!==0n)throw Error('Требуются целые значения.');
+    if(n<min||n>max||(target.exclusiveMin&&n===min)||(target.exclusiveMax&&n===max))
+      throw Error('Значения вне допустимых границ '+(target.exclusiveMin?'(':'[')+target.min+'; '+target.max+(target.exclusiveMax?')':']')+'.');
+  }
+  return numbers.map(decimal);
+}
+function integer(raw:string,label:string,min:number,max:number):number{
+  if(!/^\d+$/.test(raw.trim()))throw Error(label+': требуется целое число.');
+  const n=Number(raw);
+  if(!Number.isSafeInteger(n)||n<min||n>max)throw Error(label+': от '+min+' до '+max+'.');
+  return n;
+}
+export function compileOptimization(definition:Definition,form:OptimizationForm){
+  const max_trials=integer(form.maxTrials,'Лимит испытаний',1,MAX_TRIALS);
+  const seed=integer(form.seed,'Seed',0,2**32-1);
+  const min_trades=integer(form.minTrades,'Минимум сделок',0,1_000_000);
+  if(form.axes.length<1||form.axes.length>MAX_AXES)throw Error('Выберите от 1 до 8 параметров.');
+  if(new Set(form.axes.map(a=>a.target)).size!==form.axes.length)throw Error('Один параметр нельзя выбирать дважды.');
+  const targets=availableTargets(definition);
+  const axes=form.axes.map(axis=>{
+    const target=targets.find(t=>targetKey(t)===axis.target);
+    if(!target)throw Error('Параметр отсутствует в выбранной версии.');
+    try{return {indicator_id:target.indicator_id,field:target.field,values:axisValues(axis,target)};}
+    catch(e){throw Error(target.label+': '+(e instanceof Error?e.message:String(e)));}
+  });
+  const cardinality=axes.reduce((count,axis)=>count*axis.values.length,1);
+  if(form.method==='grid'&&cardinality>max_trials)throw Error('Полный перебор: '+cardinality.toLocaleString('ru-RU')+' комбинаций, лимит '+max_trials+'. Увеличьте лимит, сократите диапазоны или выберите случайный поиск.');
+  const trialCount=Math.min(cardinality,max_trials);
+  return {spec:{method:form.method,objective:form.objective,axes,max_trials,seed,min_trades} satisfies OptimizationSpec,cardinality,trialCount};
+}
+export function makeOptimizationRequest(id:string,revision:number,scenario:Scenario,definition:Definition,form:OptimizationForm){
+  if(definition.signal_timeframe==='30s')throw Error('30s требует базовую историю 30s.');
+  if(scenario.market==='spot'&&definition.short_entry)throw Error('Спот: только Long.');
+  // Leverage is a candidate parameter, so the template risk itself must not
+  // block an otherwise valid sweep. Backend validates each candidate.
+  const run=makeRun(id,revision,scenario);
+  const {spec,cardinality,trialCount}=compileOptimization(definition,form);
+  const maximumBars= Math.round((Date.parse(run.end)-Date.parse(run.warmup_start))/60000)*trialCount;
+  return {body:{run,spec},cardinality,trialCount,maximumBars};
+}
+export const isActive=(job:OptimizationJob)=>['queued','preparing','running','reporting'].includes(job.status);
+export function rankedTrials(report:OptimizationReport):Trial[]{
+  const rank=new Map(report.ranking.map((index,i)=>[index,i]));
+  return [...report.trials].sort((a,b)=>(rank.get(a.index)??Infinity)-(rank.get(b.index)??Infinity)||a.index-b.index);
+}
+export function axisLabel(definition:Definition,axis:Axis):string{
+  return availableTargets(definition).find(t=>targetKey(t)===targetKey(axis))?.label??[axis.indicator_id,axis.field].filter(Boolean).join(' · ');
+}

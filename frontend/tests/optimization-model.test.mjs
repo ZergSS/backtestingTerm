@@ -1,0 +1,68 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {template,preset} from '../src/strategy-model.ts';
+import {availableTargets,newAxis,newForm,compileOptimization,makeOptimizationRequest,rankedTrials,targetKey} from '../src/optimization-model.ts';
+
+const definition=template('moex').definition;
+const target=(field,id=null)=>availableTargets(definition).find(t=>t.field===field&&t.indicator_id===id);
+const axis=(field,id,values)=>({...newAxis(target(field,id)),values});
+const form=(axes,extra={})=>({...newForm(definition),axes,...extra});
+
+test('indicator fields and risk axes refer to exact ids, not ambiguous dotted paths',()=>{
+  const d={...definition,indicators:[{id:'a.b',kind:'macd',fast:5,slow:10,signal:3},{id:'a',kind:'volume'}]};
+  const targets=availableTargets(d);
+  assert.equal(targets.filter(t=>t.indicator_id==='a.b').length,3);
+  assert.equal(targets.filter(t=>t.indicator_id==='a').length,0);
+  assert.equal(targetKey(targets[0]),JSON.stringify(['a.b','fast']));
+  assert.equal(target('stop_loss_pct').current,null);
+});
+
+test('grid enumerates lists and exact decimal ranges with inclusive aligned end',()=>{
+  const result=compileOptimization(definition,form([
+    axis('period','fast','5, 9; 12'),
+    {...newAxis(target('stop_loss_pct')),mode:'range',from:'0.1',to:'0.4',step:'0.1'}
+  ]));
+  assert.deepEqual(result.spec.axes[0],{indicator_id:'fast',field:'period',values:['5','9','12']});
+  assert.deepEqual(result.spec.axes[1].values,['0.1','0.2','0.3','0.4']);
+  assert.equal(result.cardinality,12);
+  assert.equal(result.trialCount,12);
+});
+
+test('rejects duplicate values or targets, fractional periods and oversize or reversed ranges',()=>{
+  for(const [a,pattern] of [
+    [axis('period','fast','1, 01.0'),/повторяться/],
+    [axis('period','fast','2.1'),/целые/],
+    [axis('period','fast','501'),/границ/],
+    [{...newAxis(target('period','fast')),mode:'range',from:'1',to:'65',step:'1'},/64/],
+    [{...newAxis(target('period','fast')),mode:'range',from:'10',to:'1',step:'1'},/начало/],
+    [axis('stop_loss_pct',null,'0'),/границ/],
+  ])assert.throws(()=>compileOptimization(definition,form([a])),pattern);
+  assert.throws(()=>compileOptimization(definition,form([axis('period','fast','1,2'),axis('period','fast','3')])),/дважды/);
+});
+
+test('random search respects trial cap and grid rejects it',()=>{
+  const axes=[axis('period','fast','5,6,7,8'),axis('period','slow','18,19,20,21')];
+  assert.throws(()=>compileOptimization(definition,form(axes,{maxTrials:'4'})),/16 комбинаций/);
+  const plan=compileOptimization(definition,form(axes,{method:'random',maxTrials:'4',seed:'12'}));
+  assert.equal(plan.trialCount,4);
+  assert.equal(plan.cardinality,16);
+  assert.equal(plan.spec.seed,12);
+});
+
+test('submission uses immutable revision, UTC, decimals, and fixed scenario; base leverage does not reject sweep',()=>{
+  const scenario={...preset('moex','shares','SBER'),start:'2025-12-01',end:'2025-12-02',warmupDays:1};
+  const d={...definition,risk:{...definition.risk,leverage:2}};
+  const plan=makeOptimizationRequest('a'.repeat(32),3,scenario,d,form([axis('leverage',null,'1,2')]));
+  assert.equal(plan.body.run.revision,3);
+  assert.equal(plan.body.run.warmup_start,'2025-11-30T00:00:00.000Z');
+  assert.equal(plan.body.run.config.quantity_step,'10');
+  assert.deepEqual(plan.body.spec.axes[0].values,['1','2']);
+  assert.equal(plan.maximumBars,5760);
+  assert.throws(()=>makeOptimizationRequest('x',1,{...scenario,market:'spot'}, {...d,short_entry:d.long_entry},form([axis('leverage',null,'1')])),/Спот/);
+});
+
+test('server ranking is authoritative, invalid and unranked follow in index order',()=>{
+  const report={ranking:[3,0],trials:[{index:2,status:'invalid'},{index:0,status:'completed'},{index:1,status:'unranked'},{index:3,status:'completed'}]};
+  assert.deepEqual(rankedTrials(report).map(t=>t.index),[3,0,1,2]);
+  assert.deepEqual(report.trials.map(t=>t.index),[2,0,1,3]);
+});

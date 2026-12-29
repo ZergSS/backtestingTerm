@@ -130,3 +130,31 @@
 .sw-inspector-table{max-height:380px;margin:10px 0}
 .sw-inspector-table td{white-space:normal;overflow-wrap:anywhere}
 .sw-lock-hash{display:block;overflow-wrap:anywhere;padding:8px 0}
+
+/* Optimization uses the same workspace palette and keeps wide tables inside the center pane. */
+.sw-opt{display:grid;gap:12px;min-width:0}
+.sw-opt h3{margin:0 0 5px}
+.sw-opt-builder,.sw-opt-history,.sw-opt-result{background:#151f2f;border:1px solid #293548;border-radius:6px;padding:12px;min-width:0;display:grid;gap:10px}
+.sw-opt-fieldset{border:0;min-width:0;margin:0;padding:0;display:grid;gap:10px}
+.sw-opt-fieldset .sw-fields{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.sw-opt-axis{border:1px solid #37465b;background:#111827;border-radius:5px;padding:9px;display:grid;gap:8px;min-width:0}
+.sw-opt-axis-head{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(100px,1fr) auto;align-items:end;gap:8px}
+.sw-opt-axis input,.sw-opt-axis select{width:100%;min-width:0}
+.sw-opt-plan{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:7px}
+.sw-opt-plan>div{background:#111827;border:1px solid #37465b;border-radius:5px;padding:9px;display:grid;gap:5px;min-width:0}
+.sw-opt-plan span{font-size:11px;color:#aab8ca;line-height:1.35}
+.sw-opt-plan strong{font-size:16px;overflow-wrap:anywhere}
+.sw-opt p{margin:0}
+.sw-opt-result progress{width:100%;accent-color:#26a69a}
+.sw-opt-history-table{max-height:240px}
+.sw-opt-table{max-height:440px}
+.sw-opt-table table th,.sw-opt-history-table table th{position:sticky;top:0;background:#1c2738;z-index:1}
+.sw-opt-table th{vertical-align:bottom;max-width:170px;white-space:normal}
+.sw-opt-table th button.sw-opt-sort{font-size:11px;font-weight:600;background:transparent;border:0;text-align:left;white-space:normal;padding:0;min-height:0;color:#dbe4f0}
+.sw-opt-table td{vertical-align:top}
+.sw-opt-table .sw-opt-trial-status{min-width:120px;max-width:220px;white-space:normal;overflow-wrap:anywhere}
+.sw-opt-trial-status small{display:block}
+.sw-opt-best{background:#163334}
+.sw-opt-selected{background:#173439}
+.sw-opt-history-table td:first-child button{max-width:230px;white-space:normal;overflow-wrap:anywhere;text-align:left}
+@media(max-width:1100px){.sw-opt-axis-head{grid-template-columns:minmax(0,1fr) auto}.sw-opt-axis-head label:first-child{grid-column:1/-1}}
