@@ -35,6 +35,10 @@ def test_python_spec_bounds_and_exact_types():
         PythonOptimizationSpec(kind="python",axes=(parameter(),),max_trials=33)
     with pytest.raises(ValidationError):
         PythonOptimizationSpec(kind="python",axes=(parameter(),parameter()))
+    with pytest.raises(ValidationError,match="full grid"):
+        PythonOptimizationSpec(kind="python",optimizer="native",method="random",axes=(parameter(),))
+    with pytest.raises(ValidationError,match="conflicts"):
+        PythonOptimizationSpec(kind="python",optimizer="native",axes=(parameter(field="maximize"),))
 
 
 def test_python_sweep_fresh_runs_rank_and_cancel():
@@ -100,6 +104,7 @@ def test_native_parameters_are_forwarded_in_sandbox_and_change_identity(monkeypa
             if kind=="native_init": self.native=NativeSession(data);reply={}
             elif kind=="native_bars": reply=self.native.bars(data)
             elif kind=="native_run": reply=self.native.run(data.get("parameters"))
+            elif kind=="native_optimize": reply=self.native.optimize(data)
             else: reply=self.native.page(data)
             return encode({"version":VERSION,"seq":msg["seq"],"ok":True,"result":reply},MAX_REPLY)
 
@@ -117,6 +122,25 @@ def test_native_parameters_are_forwarded_in_sandbox_and_change_identity(monkeypa
             assert run.input_id==result.input_id
             assert trial.return_pct==run.native_report.statistics["return_pct"]
             assert run.native_report.trades[0]["quantity"]==Decimal(trial.values[0])
+        direct=spec.model_copy(update={"optimizer":"native"})
+        original=bt.Backtest.optimize
+        called=[]
+        def actual(self, **kwargs):
+            called.append(kwargs)
+            return original(self, **kwargs)
+        with patch.object(bt.Backtest,"optimize",actual):
+            native=optimize_python(frozen,definition(),direct,broker_socket="/unused")
+            assert native==optimize_python(frozen,definition(),direct,broker_socket="/unused")
+        assert len(called)==2 and called[0]["method"]=="grid"
+        assert native.native_result.version=="0.6.6"
+        assert native.native_result.best_index in (0,1)
+        assert all(v is not None for v in native.native_result.scores)
+        assert native.trials==result.trials and native.ranking==result.ranking
+        assert RESULT_ADAPTER.validate_json(native.model_dump_json())==native
+        no_trades=optimize_python(frozen,definition(),direct.model_copy(update={"min_trades":99}),broker_socket="/unused")
+        assert no_trades.native_result.best_index is None
+        assert no_trades.native_result.scores==(None,None)
+        assert not no_trades.ranking
         with pytest.raises(ValueError,match="Unknown numeric"):
             run_native(frozen,definition(),broker_socket="/unused",parameters={"unknown":1})
         with pytest.raises(ValueError,match="Integer"):

@@ -108,6 +108,18 @@ class PythonOptimizationSpec(OptimizationSpec):
     axes: tuple[PythonParameterAxis, ...] = Field(min_length=1, max_length=8)
     max_trials: int = Field(default=16, ge=1, le=MAX_PYTHON_TRIALS, strict=True)
 
+    optimizer: Literal["platform", "native"] = "platform"
+
+    @model_validator(mode="after")
+    def check_native_mode(self):
+        if self.optimizer == "native" and (self.method != "grid" or self.cardinality > MAX_PYTHON_TRIALS):
+            raise ValueError("Backtest.optimize requires a full grid of at most 32 candidates")
+        if self.optimizer == "native" and any(axis.field in {
+            "method", "maximize", "return_heatmap", "random_state", "constraint", "max_tries", "return_optimization"
+        } for axis in self.axes):
+            raise ValueError("Parameter conflicts with Backtest.optimize arguments")
+        return self
+
     def parameters_at(self, index: int) -> dict[str, int | float]:
         return {axis.field: int(value) if axis.value_type == "int" else float(value)
                 for axis, value in zip(self.axes, self.values_at(index), strict=True)}

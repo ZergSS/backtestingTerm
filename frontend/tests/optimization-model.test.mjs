@@ -87,3 +87,15 @@ test('Python optimizer preserves parameter names and int/float types, not visual
   assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,axes:[{...newPythonAxis(),target:'environment',values:'1'}]}),/имя/);
   assert.throws(()=>makePythonOptimizationRequest('x',1,{...scenario,market:'spot'},{...draft,engine:'backtesting'},form),/Backtesting.py/);
 });
+
+test('native optimize uses a bounded full grid and includes verification cost',async()=>{
+  const {makePythonOptimizationRequest,newPythonForm,newPythonAxis}=await import('../src/optimization-model.ts');
+  const draft={kind:'python',name:'Native',source:'pass',signal_timeframe:'5m',engine:'backtesting'};
+  const scenario={...preset('moex','shares','SBER'),start:'2025-12-01',end:'2025-12-02',warmupDays:1};
+  const form={...newPythonForm(),optimizer:'native',axes:[{...newPythonAxis(),target:'units',values:'1;2'}]};
+  const plan=makePythonOptimizationRequest('x',1,scenario,draft,form);
+  assert.equal(plan.body.spec.optimizer,'native');
+  assert.equal(plan.maximumBars,2880*5);
+  assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,method:'random'}),/полный перебор/);
+  assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,{...draft,engine:'sdk'},form),/Backtesting.py/);
+});

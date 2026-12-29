@@ -195,10 +195,12 @@ def run_backtest(client, payload, engine, snapshot, image, timeout):
     return report
 
 
-def run_optimization(client,payload,engine,timeout,repeat=False):
+def run_optimization(client,payload,engine,timeout,repeat=False, native=False):
     axis=dict(field="margin" if engine=="sdk" else "units",indicator_id=None,value_type="int",
               values=[10000,20000] if engine=="sdk" else [1,2])
     body={"run":payload,"spec":{"kind":"python","method":"grid","objective":"return_pct","axes":[axis]}}
+    if native:
+        body["spec"]["optimizer"]="native"
     def sweep():
         job=call(client,"POST","/api/optimizations",status=202,json=body).json()
         path="/api/optimizations/"+job["id"]
@@ -208,13 +210,18 @@ def run_optimization(client,payload,engine,timeout,repeat=False):
         require(report["kind"]=="python" and report["template"]["engine"]==engine,"Wrong optimization engine")
         require(len(report["ranking"])==2 and len({t["run_id"] for t in report["trials"]})==2,
                 "Expected two rankable independent Python candidates")
+        if native:
+            result=report.get("native_result")
+            require(result and result["version"]=="0.6.6" and len(result["scores"])==2 and result["best_index"] in (0,1),
+                    "Missing native Backtest.optimize result")
         return path,report
 
     path,report=sweep()
     if repeat:
         _,again=sweep()
         require(report==again,"Repeated Python optimization differs")
-    best=next(t for t in report["trials"] if t["index"]==report["ranking"][0])
+    index=report["native_result"]["best_index"] if native else report["ranking"][0]
+    best=next(t for t in report["trials"] if t["index"]==index)
     selected=call(client,"POST",path+f"/trials/{best['index']}/backtest",status=202).json()
     backtest="/api/backtests/"+selected["id"]
     wait(client,backtest,timeout,done={"completed"},failures={"failed","cancelled"})
@@ -224,10 +231,10 @@ def run_optimization(client,payload,engine,timeout,repeat=False):
     require(Decimal(full["statistics"]["return_pct"])==Decimal(best["return_pct"]),"Candidate return mismatch")
     require(call(client,"GET",path+"/export/input").json()==call(client,"GET",backtest+"/export/input").json(),
             "Candidate input differs")
-    print(f"PASS: {engine} Python optimization, 2/2; exact candidate Backtest; {best['values']}; input={report['input_id']}",flush=True)
+    print(f"PASS: {engine} {'Backtest.optimize()' if native else 'Python optimization'}, 2/2; exact candidate Backtest; {best['values']}; input={report['input_id']}",flush=True)
 
 
-def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False):
+def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False):
     name = name or PREFIX + uuid4().hex[:8]
     root = PROJECTS + "/" + name
     wait_for_services(client,min(timeout,60))
@@ -235,7 +242,7 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
     print(f"Acceptance project (retained): {name}", flush=True)
 
     call(client,"POST",PROJECTS,status=202,json={"name":name,"python":"3.12",
-                                               "dependencies":["backtesting>=0.6.5,<0.7"]})
+                                               "dependencies":["backtesting==0.6.6" if native_optimize else "backtesting>=0.6.5,<0.7"]})
     wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
     call(client,"POST",root+"/packages",status=202,json={"action":"add","package":"pytest>=8,<10","group":"dev"})
     project=wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
@@ -278,6 +285,8 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
             print(f"PASS: {engine} identical repeated report",flush=True)
         if optimize:
             run_optimization(client,payload,engine,timeout,repeat)
+        if native_optimize and engine=="backtesting":
+            run_optimization(client,payload,engine,timeout,repeat,native=True)
     rule={"conditions":[{"left":{"kind":"price","field":"close"},"operator":"gt",
                          "right":{"kind":"constant","value":0}}]}
     visual=call(client,"POST","/api/strategies",status=201,json={"kind":"visual","definition":{
@@ -297,11 +306,12 @@ def main():
     parser.add_argument("--timeout",type=float,default=1800,help="Maximum seconds per operation")
     parser.add_argument("--repeat",action="store_true",help="Repeat each backtest and compare complete reports")
     parser.add_argument("--optimize",action="store_true",help="Also sweep numeric SDK and native project parameters")
+    parser.add_argument("--native-optimize",action="store_true",help="Also call native Backtest.optimize() and verify its selected candidate")
     args=parser.parse_args()
     if not 1<=args.port<=65535 or not 1<=args.timeout<=3600 or args.date>=datetime.now(UTC).date():
         parser.error("Choose valid port, timeout and a completed UTC day")
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}",timeout=45,trust_env=False) as client:
-        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize)
+        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize)
 
 
 if __name__=="__main__":

@@ -175,6 +175,8 @@ class StrategyStore:
                 draft=PythonDraft.model_validate(row["payload"])
                 if draft.environment_image and draft.environment_image not in approved_images:
                     raise Conflict("Python environment not approved or unavailable")
+                if isinstance(optimization, PythonOptimizationSpec) and optimization.optimizer == "native" and draft.engine != "backtesting":
+                    raise Conflict("Backtest.optimize requires a Backtesting.py project")
                 if draft.engine=="backtesting":
                     from app.strategies.isolated.native_host import validate_native_scenario
                     try:

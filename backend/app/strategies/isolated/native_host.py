@@ -115,6 +115,55 @@ class NativeRun:
         return self.native_report.metadata["run_id"]
 
 
+def load_native_channel(sandbox, definition, config, rows, warmup):
+    channel=NativeChannel(sandbox)
+    if channel.call("native_init",{"module":definition.project_module,"class_name":definition.project_class,
+        "cash":float(config.balance),"commission":float(config.fee_rate),"warmup_bars":warmup},15)!={}:
+        raise SandboxError("Invalid native initialization response")
+    for i in range(0,len(rows),BAR_BATCH):
+        batch=[[int(c.open_time.timestamp()),*(float(x) for x in (c.open,c.high,c.low,c.close,c.volume))]
+               for c in rows[i:i+BAR_BATCH]]
+        expected=i+len(batch)
+        if channel.call("native_bars",{"rows":batch})!={"received":expected}:
+            raise SandboxError("Native candle count mismatch")
+    return channel
+
+
+def optimize_native(inputs, definition, spec, *, broker_socket, cancelled=None, total_seconds=900):
+    config=inputs.account_config()
+    validate_native_scenario(inputs.dataset.instrument,config)
+    if not definition.project_snapshot or not definition.environment_image:
+        raise SandboxError("Native engine requires an approved project")
+    if spec.optimizer!="native" or spec.method!="grid" or not 1<=spec.cardinality<=32:
+        raise ValueError("Invalid native optimization grid")
+    rows,warmup=signal_bars(inputs,definition.signal_timeframe,definition.require_full_coverage,cancelled)
+    axes={axis.field: [int(v) if axis.value_type=="int" else float(v) for v in axis.values]
+          for axis in spec.axes}
+    with BrokerSandbox(broker_socket,cancelled=cancelled,profile_image=definition.environment_image,total_seconds=total_seconds) as sandbox:
+        channel=load_native_channel(sandbox,definition,config,rows,warmup)
+        try:
+            result=channel.call("native_optimize",{"axes":axes,"objective":spec.objective,"min_trades":spec.min_trades},122)
+        except SandboxError as exc:
+            if "Unknown native request" in str(exc):
+                raise SandboxError("Project image predates Backtest.optimize; re-check, test and connect project using the new runner") from exc
+            raise
+        if set(result)!={"version","scores","best_index"} or result["version"]!="0.6.6":
+            raise SandboxError("Invalid native optimization response")
+        raw=result["scores"]
+        if not isinstance(raw,list) or len(raw)!=spec.cardinality:
+            raise SandboxError("Invalid native score count")
+        scores=tuple(None if value is None else number(value) for value in raw)
+        ranked=[v for v in scores if v is not None]
+        best=result["best_index"]
+        if ranked:
+            integer(best,0,len(scores)-1)
+            if scores[best]!=max(ranked):
+                raise SandboxError("Invalid native winner")
+        elif best is not None:
+            raise SandboxError("Unexpected native winner")
+        return {"version":result["version"],"scores":scores,"best_index":best}
+
+
 def run_native(inputs, definition, *, broker_socket, cancelled=None, progress=None,
                parameters=None,total_seconds=900):
     dataset=inputs.dataset
@@ -127,16 +176,7 @@ def run_native(inputs, definition, *, broker_socket, cancelled=None, progress=No
         raise SandboxError("Native parameters must be an object")
     rows,warmup=signal_bars(inputs,definition.signal_timeframe,definition.require_full_coverage,cancelled)
     with BrokerSandbox(broker_socket,cancelled=cancelled,profile_image=definition.environment_image,total_seconds=total_seconds) as sandbox:
-        channel=NativeChannel(sandbox)
-        if channel.call("native_init",{"module":definition.project_module,"class_name":definition.project_class,
-            "cash":float(config.balance),"commission":float(config.fee_rate),"warmup_bars":warmup},15)!={}:
-            raise SandboxError("Invalid native initialization response")
-        for i in range(0,len(rows),BAR_BATCH):
-            batch=[[int(c.open_time.timestamp()),*(float(x) for x in (c.open,c.high,c.low,c.close,c.volume))]
-                   for c in rows[i:i+BAR_BATCH]]
-            expected=i+len(batch)
-            if channel.call("native_bars",{"rows":batch})!={"received":expected}:
-                raise SandboxError("Native candle count mismatch")
+        channel=load_native_channel(sandbox,definition,config,rows,warmup)
         try:
             result=channel.call("native_run",{"parameters":parameters} if parameters else {},122)
         except SandboxError as exc:

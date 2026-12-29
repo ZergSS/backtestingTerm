@@ -21,7 +21,8 @@ export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dir
     <p className="sw-note">{draft.engine==="backtesting"?"Backtesting.py: имя числового параметра класса Strategy (например, period = 20).":"Python SDK: имя аргумента конструктора __init__(self, environment, period=20)."} Каждая комбинация выполняется в новом изолированном контейнере; исходный проект не изменяется.</p>
     <fieldset className="sw-opt-fieldset" disabled={locked||archived}>
       <div className="sw-fields">
-        <label>Метод<select value={form.method} onChange={e=>patch({method:e.target.value as Method})}><option value="grid">Полный перебор (Grid Search)</option><option value="random">Случайный поиск (Random Search)</option></select></label>
+        {draft.engine==="backtesting"&&<label>Оптимизатор<select value={form.optimizer} onChange={e=>patch({optimizer:e.target.value as PythonOptimizationForm["optimizer"],method:"grid"})}><option value="platform">ZergsTraidingView</option><option value="native">Backtest.optimize() · 0.6.6</option></select></label>}
+        <label>Метод<select value={form.method} onChange={e=>patch({method:e.target.value as Method})}><option value="grid">Полный перебор (Grid Search)</option>{form.optimizer!=="native"&&<option value="random">Случайный поиск (Random Search)</option>}</select></label>
         <label>Целевая метрика<select value={form.objective} onChange={e=>patch({objective:e.target.value as Objective})}>{objectives.map(k=><option key={k} value={k}>{metricLabels[k]}</option>)}</select></label>
         <label>Лимит испытаний<input type="number" min={1} max={32} step={1} value={form.maxTrials} onChange={e=>patch({maxTrials:e.target.value})}/></label>
         <label>Мин. закрытых сделок<input type="number" min={0} max={1_000_000} step={1} value={form.minTrades} onChange={e=>patch({minTrades:e.target.value})}/></label>
@@ -35,6 +36,7 @@ export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dir
           <button type="button" className="secondary" disabled={form.axes.length<=1} onClick={()=>patch({axes:form.axes.filter((_,j)=>i!==j)})} aria-label={"Удалить параметр "+(i+1)}>×</button></div>
         {axis.mode==="range"?<div className="sw-fields">{([["from","От"],["to","До"],["step","Шаг"]] as const).map(([k,label])=><label key={k}>{label}<input inputMode="decimal" value={axis[k]} onChange={e=>change(i,{[k]:e.target.value})}/></label>)}</div>:<label>Значения<input value={axis.values} placeholder="5; 10; 20" onChange={e=>change(i,{values:e.target.value})}/></label>}
       </div>)}
+      {form.optimizer==="native"&&<p className="sw-note">Нативный Grid Search без multiprocessing, затем независимая проверка всех кандидатов. Метрики библиотеки (с прогревом) и рейтинг платформы могут отличаться. Требуется backtesting==0.6.6 и заново подключённый проект.</p>}
       <p className="sw-note">До 32 испытаний, 2 млн базовых свечей × испытаний, до 15 минут на исследование. Имена и типы должны соответствовать коду стратегии. Ошибки исполнения останавливают исследование; используйте точку для дробных значений.</p>
     </fieldset>
     {problem&&<p className="sw-error" role="alert">{problem}</p>}

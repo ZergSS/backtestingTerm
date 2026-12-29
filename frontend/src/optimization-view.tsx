@@ -151,6 +151,11 @@ export function OptimizationView(props:Props){
       {current.status==='completed'&&<><div className="sw-exports">{['report','input'].map(k=><a key={k} href={'/api/optimizations/'+current.id+'/export/'+k} download>{k}.json</a>)}</div>
         {!report&&!jobError&&<p>Загрузка результатов…</p>}
         {report&&<><div className="sw-opt-plan"><div><span>В рейтинге</span><strong>{report.ranking.length} / {report.trials.length}</strong></div><div><span>{metricLabels[report.spec.objective]} · лучший вариант</span><strong>{format(current.summary?.best?.score)}</strong></div><div><span>Недопустимых</span><strong>{report.trials.filter(t=>t.status==='invalid').length}</strong></div></div>
+          {report.native_result&&<section><h3>Backtest.optimize() · {report.native_result.version}</h3>
+            <p className="sw-note">Нативная оценка библиотеки включает прогрев; для чистой прибыли используется изменение equity, для просадки — отрицательная величина. Рейтинг ниже рассчитан независимыми Backtest платформы.</p>
+            <div className="sw-table-wrap"><table><thead><tr><th>Комбинация</th><th>Оценка библиотеки</th><th>Выбор библиотеки</th><th>Backtest</th></tr></thead><tbody>
+              {report.trials.map(t=><tr key={t.index}><td>{report.spec.axes.map((a,i)=>a.field+"="+t.values[i]).join("; ")}</td><td>{format(report.native_result!.scores[t.index])}</td><td>{report.native_result!.best_index===t.index?"Лучший":"—"}</td><td><button className="secondary" disabled={locked||!t.run_id} onClick={()=>void action(async()=>{const run=await api<{id:string}>('/optimizations/'+current.id+'/trials/'+t.index+'/backtest','POST');if(mounted.current)onBacktest(run.id);})}>Backtest</button></td></tr>)}
+            </tbody></table></div></section>}
           <TrialTable key={current.id} report={report} locked={locked} onCandidate={index=>void action(async()=>{
             const run=await api<{id:string}>('/optimizations/'+current.id+'/trials/'+index+'/backtest','POST');
             if(mounted.current)onBacktest(run.id);

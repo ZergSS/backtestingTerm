@@ -123,11 +123,11 @@ def handle_connection(sock, image_id, *, stopping, sandbox_factory=DockerSandbox
                 if msg == CLOSE:
                     break
                 validate_message(msg, ("version", "seq", "kind", "data"), seq)
-                kinds = (("native_init",) if seq==0 else ("native_bars","native_run","native_page")) if engine=="backtesting" else (("init",) if seq==0 else ("warmup","signal"))
+                kinds = (("native_init",) if seq==0 else ("native_bars","native_run","native_optimize","native_page")) if engine=="backtesting" else (("init",) if seq==0 else ("warmup","signal"))
                 if (msg["kind"] not in kinds
                         or not isinstance(msg["data"], dict)):
                     raise SandboxError("Invalid broker SDK request")
-                reply = sandbox.exchange(raw, timeout=120 if msg["kind"]=="native_run" else 15 if seq == 0 else 2)
+                reply = sandbox.exchange(raw, timeout=120 if msg["kind"] in ("native_run","native_optimize") else 15 if seq == 0 else 2)
                 lines.write(reply, remaining(5))
                 seq += 1
         # A completed run is acknowledged only after successful container removal.

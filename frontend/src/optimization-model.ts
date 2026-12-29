@@ -11,9 +11,9 @@ export type OptimizationSpec={method:Method;objective:Objective;axes:Axis[];max_
 export type OptimizationForm={method:Method;objective:Objective;axes:AxisInput[];maxTrials:string;seed:string;minTrades:string};
 export type Trial={index:number;values:string[];status:'completed'|'invalid'|'unranked';score:string|null;run_id:string|null;trade_count:number|null;final_equity:string|null;return_pct:string|null;net_profit:string|null;profit_factor:string|null;sharpe_ratio:string|null;max_drawdown_pct:string|null;reason:string|null};
 export type PythonAxis=Axis&{indicator_id:null;value_type:"int"|"float"};
-export type PythonOptimizationSpec=OptimizationSpec&{kind:"python";axes:PythonAxis[]};
+export type PythonOptimizationSpec=OptimizationSpec&{kind:"python";axes:PythonAxis[];optimizer?:"platform"|"native"};
 export type PythonTemplate=Extract<Draft,{kind:"python"}>;
-export type OptimizationReport={kind?:"python";format_version:'1';input_id:string;template:Definition|PythonTemplate;spec:OptimizationSpec|PythonOptimizationSpec;trials:Trial[];ranking:number[]};
+export type OptimizationReport={kind?:"python";format_version:'1';input_id:string;template:Definition|PythonTemplate;spec:OptimizationSpec|PythonOptimizationSpec;trials:Trial[];ranking:number[];native_result?:{version:string;scores:(string|null)[];best_index:number|null}|null};
 export type OptimizationJob={id:string;strategy_id:string;revision:number;status:string;processed_trials:number;total_trials:number|null;error:string|null;cancel_requested:boolean;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string};optimization_spec:OptimizationSpec|PythonOptimizationSpec;summary?:{input_id:string;objective:Objective;trial_count:number;ranked_count:number;invalid_count:number;best:Trial|null}|null};
 
 const names:Record<string,string>={period:'Период',fast:'Быстрый период',slow:'Медленный период',signal:'Сигнал',adx_period:'ADX',multiplier:'Множитель',tenkan:'Tenkan',kijun:'Kijun',span_b:'Span B',displacement:'Сдвиг',margin:'Маржа',leverage:'Плечо',stop_loss_pct:'SL, % цены',take_profit_pct:'TP, % цены'};
@@ -121,7 +121,7 @@ export function axisLabel(definition:Definition|PythonTemplate,axis:Axis):string
 
 
 export type PythonAxisInput=AxisInput&{valueType:"int"|"float"};
-export type PythonOptimizationForm=Omit<OptimizationForm,"axes">&{axes:PythonAxisInput[]};
+export type PythonOptimizationForm=Omit<OptimizationForm,"axes">&{axes:PythonAxisInput[];optimizer:"platform"|"native"};
 export const MAX_PYTHON_TRIALS=32;
 export const MAX_PYTHON_BAR_EVALUATIONS=2_000_000;
 const RESERVED=new Set(["environment","self","init","next","data","orders","trades","position",
@@ -130,7 +130,7 @@ export function newPythonAxis():PythonAxisInput{
   return {target:"",valueType:"int",mode:"list",values:"",from:"",to:"",step:"1"};
 }
 export function newPythonForm():PythonOptimizationForm{
-  return {method:"grid",objective:"return_pct",maxTrials:"16",seed:"42",minTrades:"1",axes:[newPythonAxis()]};
+  return {optimizer:"platform",method:"grid",objective:"return_pct",maxTrials:"16",seed:"42",minTrades:"1",axes:[newPythonAxis()]};
 }
 export function makePythonOptimizationRequest(id:string,revision:number,scenario:Scenario,draft:PythonTemplate,form:PythonOptimizationForm){
   if(draft.signal_timeframe==="30s")throw Error("30s требует базовую историю 30s.");
@@ -150,7 +150,13 @@ export function makePythonOptimizationRequest(id:string,revision:number,scenario
   });
   const cardinality=axes.reduce((n,a)=>n*a.values.length,1);
   if(form.method==="grid"&&cardinality>max_trials)throw Error("Полный перебор превышает лимит испытаний.");
-  const trialCount=Math.min(cardinality,max_trials),maximumBars=Math.round((Date.parse(run.end)-Date.parse(run.warmup_start))/60000)*trialCount;
-  const spec:PythonOptimizationSpec={kind:"python",method:form.method,objective:form.objective,axes,max_trials,seed,min_trades};
+  if(form.optimizer==="native"){
+    if(draft.engine!=="backtesting")throw Error("Backtest.optimize доступен только для Backtesting.py.");
+    if(form.method!=="grid"||cardinality>32)throw Error("Backtest.optimize: только полный перебор до 32 комбинаций.");
+    if(axes.some(a=>["method","maximize","return_heatmap","random_state","constraint","max_tries","return_optimization"].includes(a.field)))throw Error("Имя параметра конфликтует с Backtest.optimize.");
+  }
+  const trialCount=Math.min(cardinality,max_trials);
+  const maximumBars=Math.round((Date.parse(run.end)-Date.parse(run.warmup_start))/60000)*(form.optimizer==="native"?2*trialCount+1:trialCount);
+  const spec:PythonOptimizationSpec={kind:"python",optimizer:form.optimizer,method:form.method,objective:form.objective,axes,max_trials,seed,min_trades};
   return {body:{run,spec},cardinality,trialCount,maximumBars};
 }

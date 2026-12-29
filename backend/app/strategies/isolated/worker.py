@@ -92,6 +92,8 @@ def serve(reader, writer, *, guard):
                     result = native.bars(data)
                 elif kind == "native_run" and set(data) in (set(), {"parameters"}):
                     result = native.run(data.get("parameters"))
+                elif kind == "native_optimize":
+                    result = native.optimize(data)
                 elif kind == "native_page":
                     result = native.page(data)
                 else:
