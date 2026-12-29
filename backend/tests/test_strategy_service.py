@@ -20,7 +20,8 @@ from app.backtest.data import BacktestInput,HistoricalDataset
 from app.backtest.runner import BacktestCancelled
 from app.models.market import Candle
 from app.strategies.http import router
-from app.strategies.models import PythonDraft,RunRequest,VisualDraft
+from app.strategies.models import OptimizationRequest,PythonDraft,RunRequest,VisualDraft
+from app.strategies.optimization import OptimizationSpec,ParameterAxis
 from app.strategies.service import StrategyService
 from app.strategies.store import StrategyStore,metadata,Conflict,QueueFull
 from app.strategies.visual import VisualStrategyDefinition,run_visual
@@ -56,9 +57,9 @@ async def prepare(body):
     return BacktestInput.from_config(data,body.config)
 
 
-async def await_status(store,key,states=("completed","failed","cancelled")):
+async def await_status(store,key,states=("completed","failed","cancelled"),*,kind="backtest"):
     for _ in range(250):
-        row=await store.get_run(key)
+        row=await store.get_run(key,kind=kind)
         if row["status"] in states: return row
         await asyncio.sleep(.02)
     raise AssertionError(f"Run did not reach {states}: {row}")
@@ -417,6 +418,123 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
             payload["end"]="2099-01-01T00:00:00Z"
             self.assertEqual((await client.post("/api/backtests",json=payload)).status_code,422)
 
+    async def test_optimization_http_frozen_candidate_and_revision(self):
+        calls=[]
+        async def counted(body):
+            calls.append(body)
+            return await prepare(body)
+        self.service.prepare=counted
+        row=await self.store.create(visual("Original"))
+        key=row["id"]
+        body=OptimizationRequest(run=request(key),spec=OptimizationSpec(axes=(
+            ParameterAxis(field="margin",values=(5,10,0)),)))
+        app=FastAPI();app.state.strategy_service=self.service;app.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+            response=await client.post("/api/optimizations",json=body.model_dump(mode="json"))
+            self.assertEqual(response.status_code,202,response.text)
+            job=response.json()["id"]
+            self.assertEqual(response.json()["processed_trials"],0)
+            self.assertEqual((await client.get(f"/api/optimizations/{job}/report")).status_code,409)
+            self.assertEqual((await client.get(f"/api/backtests/{job}")).status_code,404)
+            self.assertEqual((await client.post(f"/api/backtests/{job}/cancel")).status_code,404)
+            self.assertEqual((await client.get("/api/backtests")).json(),[])
+            await self.store.revise(key,1,visual("Changed"))
+            self.service.start()
+            done=await await_status(self.store,job,kind="optimization")
+            self.assertEqual(done["status"],"completed",done)
+            self.assertEqual(done["total_bars"],3)
+            self.assertEqual(done["processed_bars"],3)
+            self.assertEqual(done["summary"]["invalid_count"],1)
+            result=(await client.get(f"/api/optimizations/{job}/report")).json()
+            self.assertEqual(result["template"]["name"],"Original")
+            self.assertEqual(len(result["ranking"]),2)
+            self.assertEqual(result["trials"][2]["status"],"invalid")
+            self.assertEqual((await client.get(f"/api/optimizations/{job}")).json()["processed_trials"],3)
+            self.assertEqual((await client.get(f"/api/optimizations?strategy_id={key}")).json()[0]["id"],job)
+            self.assertEqual((await client.get(f"/api/backtests/{job}/report")).status_code,404)
+            self.assertEqual((await client.post(f"/api/optimizations/{job}/trials/2/backtest")).status_code,409)
+            self.assertEqual((await client.post(f"/api/optimizations/{job}/trials/99/backtest")).status_code,404)
+            # Use a non-default risk value; the old revision remains unchanged.
+            candidate=result["trials"][0]
+            picked=await client.post(f"/api/optimizations/{job}/trials/0/backtest")
+            self.assertEqual(picked.status_code,202,picked.text)
+            run_id=picked.json()["id"]
+            full=await await_status(self.store,run_id)
+            self.assertEqual(full["status"],"completed",full)
+            self.assertEqual(full["revision"],1)
+            self.assertEqual(full["selection"]["optimization_id"],job)
+            report=(await client.get(f"/api/backtests/{run_id}/report")).json()
+            self.assertEqual(report["metadata"]["run_id"],candidate["run_id"])
+            self.assertEqual(report["metadata"]["input_id"],result["input_id"])
+            self.assertEqual(D(report["metadata"]["strategy_parameters"]["risk"]["margin"]),D(5))
+            self.assertEqual(D(report["statistics"]["return_pct"]),D(candidate["return_pct"]))
+            self.assertEqual(len(calls),1)
+            self.assertEqual((await client.get(f"/api/optimizations/{run_id}")).status_code,404)
+            self.assertEqual((await client.get("/api/backtests")).json()[0]["id"],run_id)
+            self.assertEqual((await client.get(f"/api/optimizations/{job}/export/input")).content,
+                             (await client.get(f"/api/backtests/{run_id}/export/input")).content)
+            self.assertEqual((await client.get(f"/api/optimizations/{job}/export/report")).json(),result)
+            # After restart, durable result remains readable.
+            await self.service.stop()
+            self.assertEqual((await client.get(f"/api/optimizations/{job}/report")).json(),result)
+            await self.store.archive(key)
+            self.assertEqual((await client.post(f"/api/optimizations/{job}/trials/0/backtest")).status_code,409)
+            await self.store.purge(key)
+            self.assertEqual((await client.get(f"/api/optimizations/{job}")).status_code,404)
+
+    async def test_optimization_shared_capacity_validation_and_queued_cancel(self):
+        row=await self.store.create(visual())
+        req=request(row["id"])
+        spec=OptimizationSpec(axes=(ParameterAxis(field="margin",values=(5,10)),))
+        body=OptimizationRequest(run=req,spec=spec)
+        self.service.capacity=1
+        job=await self.service.enqueue_optimization(body)
+        with self.assertRaises(QueueFull):
+            await self.service.enqueue(req)
+        await self.store.archive(row["id"])
+        with self.assertRaises(Conflict):
+            await self.store.purge(row["id"])
+        cancelled=await self.service.cancel(job["id"],kind="optimization")
+        self.assertEqual(cancelled["status"],"cancelled")
+        await self.store.restore(row["id"])
+        with self.assertRaisesRegex(Conflict,"Unknown optimization target"):
+            await self.service.enqueue_optimization(OptimizationRequest(run=req,spec=OptimizationSpec(
+                axes=(ParameterAxis(indicator_id="missing",field="period",values=(5,)),))))
+        py=await self.store.create(PythonDraft(kind="python",name="Python",source="pass"))
+        with self.assertRaisesRegex(Conflict,"Only visual"):
+            await self.service.enqueue_optimization(OptimizationRequest(run=request(py["id"]),spec=spec))
+        self.assertEqual(len(await self.store.list_runs(kind="optimization")),1)
+
+    async def test_running_optimization_cancel_and_recover(self):
+        from unittest.mock import patch
+        started=asyncio.Event()
+        loop=asyncio.get_running_loop()
+        row=await self.store.create(visual())
+        body=OptimizationRequest(run=request(row["id"]),spec=OptimizationSpec(
+            axes=(ParameterAxis(field="margin",values=(5,10)),)))
+        def slow(*args,cancelled,progress,**kwargs):
+            from time import sleep
+            progress(1,2)
+            loop.call_soon_threadsafe(started.set)
+            while not cancelled(): sleep(.01)
+            raise BacktestCancelled()
+        with patch("app.strategies.service.optimize_visual",side_effect=slow):
+            job=await self.service.enqueue_optimization(body)
+            self.service.start()
+            await asyncio.wait_for(started.wait(),3)
+            await self.service.cancel(job["id"],kind="optimization")
+            done=await await_status(self.store,job["id"],kind="optimization")
+            self.assertEqual(done["status"],"cancelled")
+            with self.assertRaises(Conflict):
+                await self.service.optimization_result(job["id"])
+        normal=await self.service.enqueue(body.run)
+        self.assertEqual((await await_status(self.store,normal["id"]))["status"],"completed")
+        await self.service.stop()
+        queued=await self.store.enqueue(body.run,optimization=body.spec)
+        self.assertEqual((await self.store.claim())["id"],queued["id"])
+        await self.store.recover()
+        self.assertEqual((await self.store.get_run(queued["id"],kind="optimization"))["status"],"failed")
+
     async def test_cooperative_cancel_never_returns_partial_run(self):
         data=await prepare(request("0"*32))
         with self.assertRaises(BacktestCancelled):
@@ -439,6 +557,16 @@ class PostgreSQLMigrationTests(IsolatedAsyncioTestCase):
             report=json.loads(gzip.decompress(await store.artifact(job["id"],"report")))
             self.assertEqual(report["metadata"]["processed_bars"],6)
             self.assertTrue(await store.artifact(job["id"],"csv:trades"))
+            optimization=await service.enqueue_optimization(OptimizationRequest(
+                run=request(row["id"]),spec=OptimizationSpec(
+                    axes=(ParameterAxis(field="margin",values=(5,10)),))))
+            optimized=await await_status(store,optimization["id"],kind="optimization")
+            self.assertEqual(optimized["status"],"completed",optimized)
+            result=await service.optimization_result(optimization["id"])
+            candidate=await service.enqueue_candidate(optimization["id"],result.ranking[0])
+            finished=await await_status(store,candidate["id"])
+            self.assertEqual(finished["status"],"completed",finished)
+            self.assertEqual(finished["summary"]["metadata"]["input_id"],result.input_id)
             await store.archive(row["id"])
             self.assertEqual((await store.get(row["id"],1))["draft"]["definition"]["name"],"CI migration")
         finally:

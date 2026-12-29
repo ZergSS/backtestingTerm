@@ -101,7 +101,7 @@ class OptimizationResult(FrozenModel):
     ranking: tuple[int, ...]  # Candidate indices, best first; no invalid/unranked trials.
 
 
-def _targets(template, spec):
+def validate_targets(template, spec):
     indicators = {indicator.id: indicator for indicator in template.indicators}
     for axis in spec.axes:
         if axis.indicator_id is not None:
@@ -113,7 +113,7 @@ def _targets(template, spec):
 def candidate_definition(template: VisualStrategyDefinition, spec: OptimizationSpec,
                          index: int) -> VisualStrategyDefinition:
     """Reconstruct any candidate for a subsequent independent backtest."""
-    _targets(template, spec)
+    validate_targets(template, spec)
     payload = deepcopy(template.model_dump(mode="python"))
     indicators = {indicator["id"]: indicator for indicator in payload["indicators"]}
     for axis, value in zip(spec.axes, spec.values_at(index), strict=True):
@@ -175,7 +175,7 @@ def optimize_visual(inputs: BacktestInput, template: VisualStrategyDefinition,
                     progress: Callable[[int, int], None] | None = None) -> OptimizationResult:
     """Run sequential independent trials; cancellation raises, with no partial result."""
     template = VisualStrategyDefinition.model_validate_json(template.model_dump_json())
-    _targets(template, spec)
+    validate_targets(template, spec)
     indices = spec.indices()
     if len(inputs.dataset.candles) * len(indices) > MAX_BAR_EVALUATIONS:
         raise ValueError("Optimization exceeds candle-evaluation budget")

@@ -10,6 +10,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.strategies.models import RunRequest, StrategyDraft
+from app.strategies.optimization import OptimizationSpec, validate_targets
 
 metadata=sa.MetaData()
 json_type=sa.JSON().with_variant(JSONB(),"postgresql")
@@ -31,6 +32,9 @@ runs=sa.Table("strategy_runs",metadata,
     sa.Column("strategy_id",sa.String(32),nullable=False),
     sa.Column("revision",sa.Integer,nullable=False),
     sa.Column("status",sa.String(16),nullable=False),
+    sa.Column("job_kind",sa.String(16),nullable=False,server_default="backtest"),
+    sa.Column("optimization_spec",json_type),
+    sa.Column("selection",json_type),
     sa.Column("request",json_type,nullable=False),
     sa.Column("created_at",sa.DateTime(timezone=True),nullable=False),
     sa.Column("updated_at",sa.DateTime(timezone=True),nullable=False),
@@ -43,7 +47,8 @@ runs=sa.Table("strategy_runs",metadata,
     sa.Column("report_gzip",sa.LargeBinary,nullable=True),
     sa.ForeignKeyConstraint(["strategy_id","revision"],["strategy_revisions.strategy_id","strategy_revisions.revision"]),
     sa.CheckConstraint("status IN ('queued','preparing','running','reporting','completed','failed','cancelled')",
-                       name="ck_strategy_run_status"))
+                       name="ck_strategy_run_status"),
+    sa.CheckConstraint("job_kind IN ('backtest','optimization')",name="ck_strategy_run_kind"))
 exports=sa.Table("strategy_run_exports",metadata,
     sa.Column("run_id",sa.String(32),sa.ForeignKey("strategy_runs.id"),primary_key=True),
     sa.Column("kind",sa.String(20),primary_key=True),
@@ -142,14 +147,15 @@ class StrategyStore:
             if not row[0]: raise Conflict("Archive the strategy before permanent deletion")
             active=(await conn.execute(sa.select(sa.func.count()).select_from(runs)
                 .where(runs.c.strategy_id==key,runs.c.status.in_(ACTIVE)))).scalar_one()
-            if active: raise Conflict("Cancel or finish active backtests before deletion")
+            if active: raise Conflict("Cancel or finish active backtests or optimizations before deletion")
             await conn.execute(exports.delete().where(exports.c.run_id.in_(
                 sa.select(runs.c.id).where(runs.c.strategy_id==key))))
             await conn.execute(runs.delete().where(runs.c.strategy_id==key))
             await conn.execute(revisions.delete().where(revisions.c.strategy_id==key))
             await conn.execute(strategies.delete().where(strategies.c.id==key))
 
-    async def enqueue(self,request:RunRequest,capacity=4,*,allow_python=False,approved_images=()):
+    async def enqueue(self,request:RunRequest,capacity=4,*,allow_python=False,approved_images=(),
+                      optimization:OptimizationSpec|None=None,selection=None):
         async with self.engine.begin() as conn:
             # Serialize queue-capacity checks in PostgreSQL, even with concurrent requests.
             if conn.dialect.name=="postgresql":
@@ -161,6 +167,8 @@ class StrategyStore:
             if row is None: raise NotFound("Strategy revision not found")
             if row["archived"]: raise Conflict("Strategy is archived")
             if row["payload"]["kind"]=="python":
+                if optimization is not None or selection is not None:
+                    raise Conflict("Only visual strategies support optimization at this stage")
                 if not allow_python:
                     raise Conflict("Python execution requires the isolated runner broker (not available)")
                 from app.strategies.models import PythonDraft
@@ -180,31 +188,45 @@ class StrategyStore:
                 definition=VisualStrategyDefinition.model_validate(row["payload"]["definition"])
                 if definition.signal_timeframe.value=="30s":
                     raise Conflict("30s signals require 30s base history")
-                if request.instrument.market=="spot" and (definition.short_entry or definition.risk.leverage!=1):
+                if optimization is not None:
+                    try:
+                        validate_targets(definition,optimization)
+                    except ValueError as exc:
+                        raise Conflict(str(exc)) from exc
+                    if request.instrument.market=="spot" and definition.short_entry:
+                        raise Conflict("Spot strategies must be long-only")
+                # Candidate-specific risk is validated by the optimization engine.
+                elif selection is None and request.instrument.market=="spot" and (definition.short_entry or definition.risk.leverage!=1):
                     raise Conflict("Spot strategies must be long-only with leverage 1")
-                if request.instrument.market=="futures" and definition.risk.leverage!=1:
+                if optimization is None and selection is None and request.instrument.market=="futures" and definition.risk.leverage!=1:
                     raise Conflict("MOEX futures use contract guarantee margin, not leverage")
-                if definition.risk.leverage>request.config.max_leverage:
+                if optimization is None and selection is None and definition.risk.leverage>request.config.max_leverage:
                     raise Conflict("Strategy leverage exceeds account limit")
             count=(await conn.execute(sa.select(sa.func.count()).select_from(runs)
                 .where(runs.c.status.in_(ACTIVE)))).scalar_one()
-            if count>=capacity: raise QueueFull("Backtest queue is full")
+            if count>=capacity: raise QueueFull("Backtest/optimization queue is full")
             key=uuid4().hex; stamp=now()
             await conn.execute(runs.insert().values(id=key,strategy_id=request.strategy_id,
                 revision=request.revision,status="queued",request=request.model_dump(mode="json"),
-                created_at=stamp,updated_at=stamp,cancel_requested=False,processed_bars=0))
-        return await self.get_run(key)
+                job_kind="optimization" if optimization is not None else "backtest",
+                optimization_spec=optimization.model_dump(mode="json") if optimization is not None else None,
+                selection=selection,
+                created_at=stamp,updated_at=stamp,cancel_requested=False,processed_bars=0,
+                total_bars=len(optimization.indices()) if optimization is not None else None))
+        return await self.get_run(key,kind="optimization" if optimization is not None else "backtest")
 
-    async def list_runs(self,strategy_id=None,limit=50,offset=0):
-        query=sa.select(*RUN_FIELDS)
+    async def list_runs(self,strategy_id=None,limit=50,offset=0,*,kind="backtest"):
+        query=sa.select(*RUN_FIELDS).where(runs.c.job_kind==kind)
         if strategy_id: query=query.where(runs.c.strategy_id==strategy_id)
         async with self.engine.connect() as conn:
             return [dict(row) for row in (await conn.execute(query.order_by(
                 runs.c.created_at.desc(),runs.c.id).limit(limit).offset(offset))).mappings()]
 
-    async def get_run(self,key):
+    async def get_run(self,key,*,kind="backtest"):
+        query=sa.select(*RUN_FIELDS).where(runs.c.id==key)
+        if kind is not None: query=query.where(runs.c.job_kind==kind)
         async with self.engine.connect() as conn:
-            row=(await conn.execute(sa.select(*RUN_FIELDS).where(runs.c.id==key))).mappings().one_or_none()
+            row=(await conn.execute(query)).mappings().one_or_none()
             if row is None: raise NotFound("Run not found")
             return dict(row)
 
@@ -242,8 +264,9 @@ class StrategyStore:
                 status="completed",summary=summary,report_gzip=report_gzip,
                 processed_bars=processed,updated_at=now()))
             if result.rowcount!=1: return False
-            await conn.execute(exports.insert(),[
-                dict(run_id=key,kind=kind,payload_gzip=payload) for kind,payload in csv_gzip.items()])
+            if csv_gzip:
+                await conn.execute(exports.insert(),[
+                    dict(run_id=key,kind=kind,payload_gzip=payload) for kind,payload in csv_gzip.items()])
             return True
 
     async def progress(self,key,processed):
@@ -261,31 +284,31 @@ class StrategyStore:
                 status="cancelled" if cancelled else "failed",error=None if cancelled else error[:2000],
                 updated_at=now()))
 
-    async def request_cancel(self,key):
+    async def request_cancel(self,key,*,kind="backtest"):
         async with self.engine.begin() as conn:
-            row=(await conn.execute(sa.select(runs.c.status).where(runs.c.id==key)
+            row=(await conn.execute(sa.select(runs.c.status).where(runs.c.id==key,runs.c.job_kind==kind)
                                     .with_for_update())).scalar_one_or_none()
             if row is None: raise NotFound("Run not found")
             if row not in ACTIVE: raise Conflict("Run already finished")
             values=dict(cancel_requested=True,updated_at=now())
             if row=="queued": values["status"]="cancelled"
             await conn.execute(runs.update().where(runs.c.id==key).values(**values))
-        return await self.get_run(key)
+        return await self.get_run(key,kind=kind)
 
-    async def artifact(self,key,kind):
+    async def artifact(self,key,kind,*,job_kind="backtest"):
         if kind.startswith("csv:") or kind=="preview":
             export_kind=kind[4:] if kind.startswith("csv:") else kind
             async with self.engine.connect() as conn:
                 row=(await conn.execute(sa.select(runs.c.status,exports.c.payload_gzip)
                     .outerjoin(exports,sa.and_(exports.c.run_id==runs.c.id,exports.c.kind==export_kind))
-                    .where(runs.c.id==key))).one_or_none()
+                    .where(runs.c.id==key,runs.c.job_kind==job_kind))).one_or_none()
                 if row is None: raise NotFound("Run not found")
                 if row[0]!="completed" or row[1] is None: raise Conflict("Artifact not available")
                 return row[1]
         col={"input":runs.c.input_gzip,"report":runs.c.report_gzip}.get(kind)
         if col is None: raise ValueError("Unknown artifact")
         async with self.engine.connect() as conn:
-            row=(await conn.execute(sa.select(runs.c.status,col).where(runs.c.id==key))).one_or_none()
+            row=(await conn.execute(sa.select(runs.c.status,col).where(runs.c.id==key,runs.c.job_kind==job_kind))).one_or_none()
             if row is None: raise NotFound("Run not found")
             if row[1] is None or (kind=="report" and row[0]!="completed"):
                 raise Conflict("Artifact not available")

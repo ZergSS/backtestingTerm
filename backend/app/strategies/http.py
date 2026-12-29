@@ -9,7 +9,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.backtest.reporting import CSV_KINDS, json_chunks, report_preview
-from app.strategies.models import (PythonSyntaxRequest, ReviseStrategy, RunRequest, StrategyDraft,
+from app.strategies.models import (OptimizationRequest, PythonSyntaxRequest, ReviseStrategy, RunRequest, StrategyDraft,
                                   python_syntax_diagnostic)
 from app.strategies.store import Conflict, NotFound, QueueFull
 from app.strategies.isolated.manager_protocol import EnvironmentBuildRequest
@@ -182,3 +182,55 @@ async def export_backtest(request:Request,key:str,kind:str):
         media_type="application/json" if extension=="json" else "text/csv; charset=utf-8",
         headers={"Content-Disposition":f'attachment; filename="backtest-{kind}.{extension}"',
                  "Cache-Control":"no-store"})
+
+
+def optimization_job(row):
+    # The shared persistence counter represents trials for optimization jobs.
+    row=dict(row)
+    row["processed_trials"]=row.pop("processed_bars")
+    row["total_trials"]=row.pop("total_bars")
+    return row
+
+
+@router.post("/optimizations",status_code=202)
+async def start_optimization(request:Request,body:OptimizationRequest):
+    return optimization_job(await call(service(request).enqueue_optimization(body)))
+
+
+@router.get("/optimizations")
+async def list_optimizations(request:Request,strategy_id:str|None=None,
+                             limit:int=Query(50,ge=1,le=100),offset:int=Query(0,ge=0)):
+    rows=await call(service(request).store.list_runs(strategy_id,limit,offset,kind="optimization"))
+    return [optimization_job(row) for row in rows]
+
+
+@router.get("/optimizations/{key}")
+async def get_optimization(request:Request,key:str):
+    return optimization_job(await call(service(request).store.get_run(key,kind="optimization")))
+
+
+@router.post("/optimizations/{key}/cancel")
+async def cancel_optimization(request:Request,key:str):
+    return optimization_job(await call(service(request).cancel(key,kind="optimization")))
+
+
+@router.get("/optimizations/{key}/report")
+async def get_optimization_report(request:Request,key:str):
+    packed=await call(service(request).store.artifact(key,"report",job_kind="optimization"))
+    return StreamingResponse(unpack_stream(packed),media_type="application/json",
+                             headers={"Cache-Control":"no-store"})
+
+
+@router.get("/optimizations/{key}/export/{kind}")
+async def export_optimization(request:Request,key:str,kind:str):
+    if kind not in ("report","input"):
+        raise HTTPException(422,"Unsupported optimization export kind")
+    packed=await call(service(request).store.artifact(key,kind,job_kind="optimization"))
+    return StreamingResponse(unpack_stream(packed),media_type="application/json",
+                             headers={"Content-Disposition":f'attachment; filename="optimization-{kind}.json"',
+                                      "Cache-Control":"no-store"})
+
+
+@router.post("/optimizations/{key}/trials/{index}/backtest",status_code=202)
+async def backtest_candidate(request:Request,key:str,index:int):
+    return await call(service(request).enqueue_candidate(key,index))

@@ -7,6 +7,7 @@ from pydantic import AwareDatetime, Field, model_validator
 from app.backtest.data import FrozenModel, InstrumentKey, normalize_period, validate_account_settings
 from app.models.market import Timeframe
 from app.history_period import validate_online_period
+from app.strategies.optimization import OptimizationSpec
 from app.strategies.visual import VisualStrategyDefinition
 from app.trading import AccountConfig
 from app.project_snapshot import SHA,MODULE,CLASS,Engine,strategy_wrapper
@@ -96,3 +97,8 @@ class RunRequest(FrozenModel):
         validate_online_period(warmup,start,end)
         validate_account_settings(self.instrument,self.config)
         return self
+
+
+class OptimizationRequest(FrozenModel):
+    run: RunRequest
+    spec: OptimizationSpec

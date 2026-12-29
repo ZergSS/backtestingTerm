@@ -1,6 +1,7 @@
 """One bounded local background worker; persistent queue and immutable artifacts."""
 import asyncio
 from collections.abc import Awaitable, Callable
+import gzip
 import json
 import logging
 from pathlib import Path
@@ -17,7 +18,9 @@ from app.strategies.isolated.host import run_isolated
 from app.strategies.isolated.native_host import run_native, NativeRun, validate_native_scenario
 from app.strategies.isolated.protocol import SandboxError
 from app.strategies.isolated.environment_registry import read_registry, registry_path
-from app.strategies.store import StrategyStore
+from app.strategies.store import Conflict, NotFound, StrategyStore
+from app.strategies.optimization import (OptimizationSpec, OptimizationResult,
+                                         candidate_definition, optimize_visual)
 from app.strategies.visual import VisualStrategyDefinition, run_visual
 
 log=logging.getLogger(__name__)
@@ -91,8 +94,30 @@ class StrategyService:
         self.wake.set()
         return row
 
-    async def cancel(self,key):
-        row=await self.store.request_cancel(key)
+    async def enqueue_optimization(self,request):
+        row=await self.store.enqueue(request.run,self.capacity,optimization=request.spec)
+        self.wake.set()
+        return row
+
+    async def optimization_result(self,key):
+        packed=await self.store.artifact(key,"report",job_kind="optimization")
+        return await asyncio.to_thread(lambda: OptimizationResult.model_validate_json(gzip.decompress(packed)))
+
+    async def enqueue_candidate(self,key,index):
+        source=await self.store.get_run(key,kind="optimization")
+        result=await self.optimization_result(key)
+        trial=next((trial for trial in result.trials if trial.index==index),None)
+        if trial is None: raise NotFound("Candidate not found")
+        if trial.run_id is None: raise Conflict("Invalid candidate cannot be backtested")
+        selection={"optimization_id":key,"candidate_index":index,
+                   "expected_run_id":trial.run_id,"input_id":result.input_id}
+        row=await self.store.enqueue(RunRequest.model_validate(source["request"]),self.capacity,
+                                     selection=selection)
+        self.wake.set()
+        return row
+
+    async def cancel(self,key,*,kind="backtest"):
+        row=await self.store.request_cancel(key,kind=kind)
         if key==self.current_id and self.cancel_event:
             self.cancel_event.set()
             if self.preparation: self.preparation.cancel()
@@ -127,7 +152,7 @@ class StrategyService:
 
     async def _require_transition(self,key,ok,event):
         if ok: return
-        if event.is_set() or (await self.store.get_run(key))["cancel_requested"]:
+        if event.is_set() or (await self.store.get_run(key,kind=None))["cancel_requested"]:
             raise BacktestCancelled()
         raise RuntimeError("Unexpected backtest job state")
 
@@ -139,9 +164,12 @@ class StrategyService:
         try:
             if self.stopping: raise BacktestCancelled()
             # A cancellation may have landed between claim and setting current_id.
-            if (await self.store.get_run(key))["cancel_requested"]: raise BacktestCancelled()
+            if (await self.store.get_run(key,kind=None))["cancel_requested"]: raise BacktestCancelled()
             request=RunRequest.model_validate(row["request"])
+            optimization=row["job_kind"]=="optimization"
+            selection=row["selection"]
             python=row["draft"]["kind"]=="python"
+            spec=OptimizationSpec.model_validate(row["optimization_spec"]) if optimization else None
             if python:
                 if not self.python_available():
                     raise SandboxError("Python isolated runner broker unavailable")
@@ -156,22 +184,38 @@ class StrategyService:
                     raise ValueError("30s signals require 30s base history")
             else:
                 definition=VisualStrategyDefinition.model_validate(row["draft"]["definition"])
-            self.preparation=asyncio.create_task(self.prepare(request))
-            try:
-                inputs=await self.preparation
-            except asyncio.CancelledError:
-                if event.is_set() or self.stopping: raise BacktestCancelled() from None
-                raise
-            finally:
-                self.preparation=None
+            if selection:
+                # Replay the exact frozen dataset and candidate from the completed
+                # optimization; never fetch market history again.
+                source_key=selection["optimization_id"]
+                source=await self.optimization_result(source_key)
+                if source.template!=definition or source.input_id!=selection["input_id"]:
+                    raise ValueError("Optimization snapshot mismatch")
+                definition=candidate_definition(source.template,source.spec,selection["candidate_index"])
+                snapshot=await self.store.artifact(source_key,"input",job_kind="optimization")
+                inputs=await asyncio.to_thread(
+                    lambda: BacktestInput.model_validate_json(gzip.decompress(snapshot)))
+            else:
+                self.preparation=asyncio.create_task(self.prepare(request))
+                try:
+                    inputs=await self.preparation
+                except asyncio.CancelledError:
+                    if event.is_set() or self.stopping: raise BacktestCancelled() from None
+                    raise
+                finally:
+                    self.preparation=None
+                if event.is_set(): raise BacktestCancelled()
+                snapshot=await asyncio.to_thread(pack_input,inputs,event)
             if event.is_set(): raise BacktestCancelled()
-            snapshot=await asyncio.to_thread(pack_input,inputs,event)
-            total=sum(1 for _ in inputs.dataset.trading_candles())
+            total=len(spec.indices()) if optimization else sum(1 for _ in inputs.dataset.trading_candles())
             await self._require_transition(key,await self.store.transition(
                 key,"preparing","running",input_gzip=snapshot,total_bars=total),event)
             del snapshot
             def progress(n): self.processed=n
-            if python:
+            if optimization:
+                work=asyncio.to_thread(optimize_visual,inputs,definition,spec,
+                                       cancelled=event.is_set,progress=lambda n,_:progress(n))
+            elif python:
                 # The only Python execution path from HTTP is the configured Unix broker.
                 # Never call the local Docker CLI or trust a client-supplied path.
                 if self.broker_socket is None:
@@ -197,6 +241,9 @@ class StrategyService:
                     if self.processed!=saved:
                         await self.store.progress(key,self.processed)
                         saved=self.processed
+                    # Also honor cancellation persisted by another API process.
+                    if (await self.store.get_run(key,kind=None))["cancel_requested"]:
+                        event.set()
                 result=task.result()
                 del inputs
             except BaseException:
@@ -204,12 +251,26 @@ class StrategyService:
                 await asyncio.gather(task,return_exceptions=True)
                 raise
             if event.is_set(): raise BacktestCancelled()
+            if selection and (result.input_id!=selection["input_id"] or
+                              result.run_id!=selection["expected_run_id"]):
+                raise ValueError("Candidate run identity changed; repeat optimization")
+            processed=len(result.trials) if optimization else result.processed_bars
             await self._require_transition(key,await self.store.transition(
-                key,"running","reporting",processed_bars=result.processed_bars),event)
-            summary,report,exports=await asyncio.to_thread(make_artifacts,result,event)
+                key,"running","reporting",processed_bars=processed),event)
+            if optimization:
+                best=next((t for t in result.trials if result.ranking and t.index==result.ranking[0]),None)
+                summary={"input_id":result.input_id,"objective":result.spec.objective,
+                         "trial_count":processed,"ranked_count":len(result.ranking),
+                         "invalid_count":sum(t.status=="invalid" for t in result.trials),
+                         "best":best.model_dump(mode="json") if best else None}
+                report=await asyncio.to_thread(
+                    lambda: pack_chunks((result.model_dump_json().encode(),),event))
+                exports={}
+            else:
+                summary,report,exports=await asyncio.to_thread(make_artifacts,result,event)
             if event.is_set(): raise BacktestCancelled()
             await self._require_transition(key,await self.store.complete(
-                key,summary,report,exports,result.processed_bars),event)
+                key,summary,report,exports,processed),event)
         except BacktestCancelled:
             await self.store.finish_error(key,"Cancelled",cancelled=True)
         except (SQLAlchemyError,OSError):
