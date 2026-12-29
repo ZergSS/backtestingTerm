@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, develop/v0.9.0]
   pull_request:
 permissions:
   contents: read
@@ -36,7 +36,7 @@ jobs:
         working-directory: backend
       - run: uv run alembic upgrade head
         working-directory: backend
-      - run: uv run pytest -q
+      - run: uv run --with "backtesting>=0.6.5,<0.7" pytest -q
         working-directory: backend
   frontend:
     runs-on: ubuntu-latest

@@ -1,0 +1,232 @@
+"""v0.9.0 local acceptance via the deployed API; only synthetic strategies, no real orders."""
+import argparse
+from datetime import UTC, date, datetime, time, timedelta
+from hashlib import sha256
+from time import monotonic, sleep
+from uuid import uuid4
+
+import httpx
+
+from app.project_archive import unpack
+
+PREFIX = "acceptance-v090-"
+PROJECTS = "/api/python-projects"
+SDK = '''from decimal import Decimal
+from app.strategies.sdk import SignalStrategy, OrderRequest, Submit, Close
+from signals import direction
+
+class MyStrategy(SignalStrategy):
+    def __init__(self, environment):
+        super().__init__(environment)
+        self.submitted = False
+
+    def on_signal(self, context):
+        if context.account.positions:
+            return [Close(position_id=p.id) for p in context.account.positions if not p.close_pending]
+        if not self.submitted and direction(2, 1) == 1:
+            self.submitted = True
+            return [Submit(request=OrderRequest(side="long", margin=Decimal("10000")))]
+'''
+NATIVE = '''from backtesting import Strategy
+from signals import direction
+
+class MyStrategy(Strategy):
+    def init(self):
+        self.submitted = False
+
+    def next(self):
+        if self.position:
+            self.position.close()
+        elif not self.submitted and direction(2, 1) == 1:
+            self.submitted = True
+            self.buy(size=1)
+'''
+FILES = {
+    "src/sdk_strategy.py": SDK,
+    "src/native_strategy.py": NATIVE,
+    "src/signals.py": "def direction(current, previous):\n    return (current > previous) - (current < previous)\n",
+    "tests/test_strategy.py": """from signals import direction
+from sdk_strategy import MyStrategy as SDK
+from native_strategy import MyStrategy as Native
+from app.strategies.sdk import SignalStrategy
+from backtesting import Strategy
+
+def test_direction():
+    assert direction(2, 1) == 1
+    assert direction(1, 2) == -1
+    assert direction(1, 1) == 0
+
+def test_engines():
+    assert issubclass(SDK, SignalStrategy)
+    assert issubclass(Native, Strategy)
+""",
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def call(client, method, path, *, status=None, **kwargs):
+    response = client.request(method, path, **kwargs)
+    if response.is_error or (status is not None and response.status_code != status):
+        raise RuntimeError(f"{method} {path}: HTTP {response.status_code}: {response.text[:1500]}")
+    return response
+
+
+def wait(client, path, timeout, *, state_key="status", done, failures, job_id=None):
+    deadline = monotonic() + timeout
+    last = None
+    while monotonic() < deadline:
+        job = call(client, "GET", path).json()
+        if job is None or (job_id and job.get("id") != job_id):
+            sleep(1)
+            continue
+        state = job[state_key]
+        if state != last:
+            print(f"  {path}: {state}", flush=True)
+            last = state
+        if state in done:
+            return job
+        if state in failures:
+            raise RuntimeError(f"{path}: {job.get('error') or state}\n{job.get('log', '')[-3000:]}")
+        sleep(1)
+    raise TimeoutError(f"{path}: still in progress (not PASS); inspect service logs")
+
+
+def project_file(client, root, filename, content):
+    call(client, "POST", root + "/files", json={"action": "create", "path": filename})
+    row = call(client, "GET", root + "/file", params={"path": filename}).json()
+    call(client, "PUT", root + "/file", json={"path": filename, "revision": row["revision"], "content": content})
+    saved = call(client, "GET", root + "/file", params={"path": filename}).json()
+    require(saved["content"] == content, "Saved file differs: " + filename)
+
+
+def scenario(exchange, day, strategy):
+    start = datetime.combine(day, time.min, tzinfo=UTC)
+    moex = exchange == "moex"
+    return {
+        "strategy_id": strategy["id"], "revision": strategy["revision"],
+        "instrument": {"exchange": exchange, "market": "shares" if moex else "linear",
+                       "symbol": "SBER" if moex else "BTCUSDT"},
+        "warmup_start": (start-timedelta(days=1)).isoformat(),
+        "start": start.isoformat(), "end": (start+timedelta(days=1)).isoformat(),
+        "config": {"balance": "1000000", "fee_rate": "0.0005", "max_leverage": "1",
+                   "quantity_step": "10" if moex else "0.001",
+                   "min_quantity": "10" if moex else "0.001",
+                   "price_step": "0.01" if moex else "0.1"},
+    }
+
+
+def run_backtest(client, payload, engine, snapshot, image, timeout):
+    key = call(client, "POST", "/api/backtests", status=202, json=payload).json()["id"]
+    print(f"  Backtest {engine}: {key}", flush=True)
+    job = wait(client, "/api/backtests/"+key, timeout, done={"completed"}, failures={"failed","cancelled"})
+    report = call(client, "GET", f"/api/backtests/{key}/report").json()
+    preview = call(client, "GET", f"/api/backtests/{key}/preview").json()
+    meta = report["metadata"]
+    require(job["processed_bars"] > 0 and job["processed_bars"] == job["total_bars"], "Processed base rows mismatch")
+    require(len(report["trades"]) >= 1 if engine == "visual" else len(report["trades"]) == 1,
+            "Expected virtual round-trip(s)")
+    require(meta["input_id"] == job["summary"]["metadata"]["input_id"] == preview["metadata"]["input_id"], "Report identity mismatch")
+    require(len(report["statistics"]["curve"]) > 1, "Missing equity curve")
+    if engine == "backtesting":
+        require(meta.get("engine") == engine and meta.get("strategy_version") == snapshot
+                and meta.get("image_id") == image, "Wrong native image or snapshot")
+        kinds = ("trades","equity","statistics")
+    elif engine == "visual":
+        require(meta.get("strategy_name") == "visual-rules", "Wrong visual engine")
+        kinds = ("trades","equity","statistics","orders","commands")
+    else:
+        require(meta.get("strategy_name") == "isolated-python"
+                and meta.get("strategy_parameters",{}).get("image_id") == image, "Wrong SDK image")
+        kinds = ("trades","equity","statistics","orders","commands")
+    frozen = call(client, "GET", f"/api/backtests/{key}/export/input").json()
+    require(bool(frozen["dataset"]["candles"]), "Empty persisted input")
+    for kind in kinds:
+        response = call(client, "GET", f"/api/backtests/{key}/export/{kind}")
+        require(bool(response.content) and "text/csv" in response.headers.get("content-type",""), "Missing CSV "+kind)
+    print(f"PASS: {engine}, {len(report['trades'])} virtual trade(s), equity={report['account']['final_equity']}, input={meta['input_id']}", flush=True)
+    return report
+
+
+def acceptance(client, *, exchange, day, timeout, repeat=False, name=None):
+    name = name or PREFIX + uuid4().hex[:8]
+    root = PROJECTS + "/" + name
+    print(f"Acceptance project (retained): {name}", flush=True)
+    require(call(client,"GET","/api/health").json()["status"] == "ok", "Backend unavailable")
+    require(call(client,"GET","/api/ready").json()["status"] == "ready", "Database unavailable")
+    require(call(client,"GET","/api/strategies/capabilities").json().get("python_enabled"), "Broker unavailable")
+    call(client,"GET",PROJECTS)
+    print("PASS: backend, PostgreSQL, project service and broker availability", flush=True)
+
+    call(client,"POST",PROJECTS,status=202,json={"name":name,"python":"3.12",
+                                               "dependencies":["backtesting>=0.6.5,<0.7"]})
+    wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
+    call(client,"POST",root+"/packages",status=202,json={"action":"add","package":"pytest>=8,<10","group":"dev"})
+    project=wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
+    inventory=call(client,"GET",root+"/environment").json()
+    installed={p["name"]:p for p in inventory["packages"]}
+    require(all(installed.get(p,{}).get("status")=="installed" for p in ("backtesting","pytest")), "Runtime or Dev dependency not installed")
+    print("PASS: uv lock, runtime and Dev installation", flush=True)
+    for filename,content in FILES.items():
+        project_file(client,root,filename,content)
+    print("PASS: project file API with revision checks", flush=True)
+
+    binary=call(client,"GET",root+"/archive").content
+    contents=unpack(binary)
+    require(sha256(contents["uv.lock"]).hexdigest()==project["lock_sha"], "ZIP lock hash differs")
+    for filename,content in FILES.items():
+        require(contents[filename]==content.encode(), "ZIP file differs: "+filename)
+    duplicate=client.post(PROJECTS+"/import",content=binary,headers={"Content-Type":"application/zip"})
+    require(duplicate.status_code==409, "ZIP must not overwrite existing project")
+    require(call(client,"GET",root).json()["lock_sha"]==project["lock_sha"], "Existing project changed on duplicate import")
+    print("PASS: ZIP download, exact lock and duplicate-import protection", flush=True)
+
+    for engine,module in (("sdk","sdk_strategy"),("backtesting","native_strategy")):
+        print(f"Checking {engine}...",flush=True)
+        started=call(client,"POST",root+"/check",status=202,json={"module":module,"class_name":"MyStrategy","engine":engine}).json()
+        checked=wait(client,root+"/checks",timeout,done={"completed"},failures={"failed"},job_id=started["id"])
+        require(checked["phase"]=="check" and checked.get("engine","sdk")==engine, "Wrong engine check")
+        snapshot=checked["snapshot"]
+        started=call(client,"POST",root+"/test",status=202,json={"snapshot":snapshot}).json()
+        tested=wait(client,root+"/checks",timeout,done={"completed"},failures={"failed"},job_id=started["id"])
+        require(tested["phase"]=="test" and tested["snapshot"]==snapshot, "Wrong tested snapshot")
+        strategy=call(client,"POST",root+"/connect",status=201,json={"snapshot":snapshot,"signal_timeframe":"5m"}).json()
+        draft=call(client,"GET","/api/strategies/"+strategy["id"]).json()["draft"]
+        require(draft["project_snapshot"]==snapshot and draft.get("engine","sdk")==engine and draft["environment_image"]==tested["image_id"], "Connected revision differs")
+        print(f"PASS: {engine} check, pytest and immutable connection",flush=True)
+        payload=scenario(exchange,day,strategy)
+        report=run_backtest(client,payload,engine,snapshot,tested["image_id"],timeout)
+        if repeat:
+            again=run_backtest(client,payload,engine,snapshot,tested["image_id"],timeout)
+            require(report==again, "Repeated report differs for "+engine)
+            print(f"PASS: {engine} identical repeated report",flush=True)
+    rule={"conditions":[{"left":{"kind":"price","field":"close"},"operator":"gt",
+                         "right":{"kind":"constant","value":0}}]}
+    visual=call(client,"POST","/api/strategies",status=201,json={"kind":"visual","definition":{
+        "name":name+" · visual","signal_timeframe":"5m","long_entry":rule,"long_exit":rule,
+        "risk":{"margin":"10000","leverage":1}}}).json()
+    run_backtest(client,scenario(exchange,day,visual),"visual",None,None,timeout)
+    print(f"PASS: API/Docker acceptance {name}, {exchange}, {day}; no real orders",flush=True)
+    print("Keep the project name for the separate ZIP restore check.",flush=True)
+    return name
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exchange",choices=("moex","bybit"),default="moex")
+    parser.add_argument("--date",type=date.fromisoformat,default=date(2025,12,1))
+    parser.add_argument("--port",type=int,default=8000,help="Local backend port (inside Docker: 8000)")
+    parser.add_argument("--timeout",type=float,default=1800,help="Maximum seconds per operation")
+    parser.add_argument("--repeat",action="store_true",help="Repeat each backtest and compare complete reports")
+    args=parser.parse_args()
+    if not 1<=args.port<=65535 or not 1<=args.timeout<=3600 or args.date>=datetime.now(UTC).date():
+        parser.error("Choose valid port, timeout and a completed UTC day")
+    with httpx.Client(base_url=f"http://127.0.0.1:{args.port}",timeout=45,trust_env=False) as client:
+        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat)
+
+
+if __name__=="__main__":
+    main()

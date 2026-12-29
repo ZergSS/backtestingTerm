@@ -5,6 +5,7 @@
 !app/python_project_files.py
 !app/project_snapshot.py
 !app/project_archive.py
+!app/project_archive_acceptance.py
 !app/__init__.py
 !app/trading.py
 !app/statistics.py
