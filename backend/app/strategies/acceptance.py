@@ -17,15 +17,18 @@ from app.strategies.sdk import SignalStrategy, OrderRequest, Submit, Close
 from signals import direction
 
 class MyStrategy(SignalStrategy):
-    def __init__(self, environment, margin=10000):
+    def __init__(self, environment, margin=10000, entry_after=1):
         super().__init__(environment)
         self.margin = Decimal(str(margin))
+        self.entry_after = entry_after
+        self.ticks = 0
         self.submitted = False
 
     def on_signal(self, context):
+        self.ticks += 1
         if context.account.positions:
             return [Close(position_id=p.id) for p in context.account.positions if not p.close_pending]
-        if not self.submitted and direction(2, 1) == 1:
+        if not self.submitted and self.ticks >= self.entry_after and direction(2, 1) == 1:
             self.submitted = True
             return [Submit(request=OrderRequest(side="long", margin=self.margin))]
 '''
@@ -34,14 +37,17 @@ from signals import direction
 
 class MyStrategy(Strategy):
     units = 1
+    entry_after = 1
 
     def init(self):
+        self.ticks = 0
         self.submitted = False
 
     def next(self):
+        self.ticks += 1
         if self.position:
             self.position.close()
-        elif not self.submitted and direction(2, 1) == 1:
+        elif not self.submitted and self.ticks >= self.entry_after and direction(2, 1) == 1:
             self.submitted = True
             self.buy(size=self.units)
 '''
@@ -361,7 +367,45 @@ def run_walk_forward(client,payload,engine,timeout,repeat=False):
     print(f"PASS: {engine} Walk-Forward 2/2; exact IS/OOS Backtests for both windows; input={full.input_id}",flush=True)
 
 
-def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False, walk_forward=False):
+def run_saved_candidate(client,payload,engine,timeout):
+    strategy_path="/api/strategies/"+payload["strategy_id"]
+    original=call(client,"GET",strategy_path+f"/revisions/{payload['revision']}").json()["draft"]
+    axes=[{"field":"units" if engine=="backtesting" else "margin","indicator_id":None,
+           "values":[1,2] if engine=="backtesting" else [10000,20000]},
+          {"field":"stop_loss_pct" if engine=="visual" else "entry_after","indicator_id":None,"values":[1,2]}]
+    spec={"method":"grid","objective":"return_pct","min_trades":0,"axes":axes}
+    if engine!="visual":
+        for axis in axes: axis["value_type"]="int"
+        spec.update(kind="python",optimizer="native" if engine=="backtesting" else "platform")
+    job=call(client,"POST","/api/optimizations",status=202,json={"run":payload,"spec":spec}).json()
+    path="/api/optimizations/"+job["id"]
+    done=wait(client,path,timeout,done={"completed"},failures={"failed","cancelled"})
+    require(done["processed_trials"]==done["total_trials"]==4,"Expected a 2×2 grid")
+    report=call(client,"GET",path+"/report").json()
+    candidate=next(t for t in reversed(report["trials"]) if t["run_id"])
+    saved_path=path+f"/trials/{candidate['index']}/save"
+    saved=call(client,"POST",saved_path,status=201,json={"expected_revision":payload["revision"]}).json()
+    require(saved["revision"]==payload["revision"]+1,"Expected new strategy revision")
+    require(call(client,"GET",strategy_path+f"/revisions/{payload['revision']}").json()["draft"]==original,
+            "Original revision was modified")
+    if engine!="visual":
+        require(saved["draft"]["source"]==original["source"] and
+                saved["draft"]["project_snapshot"]==original["project_snapshot"] and
+                saved["draft"]["environment_image"]==original["environment_image"],"Python project snapshot changed")
+        for axis,value in zip(axes,candidate["values"],strict=True):
+            require(Decimal(saved["draft"]["parameters"][axis["field"]]["value"])==Decimal(value),"Saved Python value differs")
+    require(client.post(saved_path,json={"expected_revision":payload["revision"]}).status_code==409,"Stale revision must be rejected")
+    run=call(client,"POST","/api/backtests",status=202,json={**payload,"revision":saved["revision"]}).json()
+    backtest="/api/backtests/"+run["id"]
+    wait(client,backtest,timeout,done={"completed"},failures={"failed","cancelled"})
+    full=call(client,"GET",backtest+"/report").json()
+    require(full["metadata"]["run_id"]==candidate["run_id"] and full["metadata"]["input_id"]==report["input_id"],
+            "Saved revision Backtest identity mismatch")
+    require(Decimal(full["statistics"]["return_pct"])==Decimal(candidate["return_pct"]),"Saved revision return differs")
+    print(f"PASS: {engine} 2x2 heatmap data; saved v{saved['revision']}; original unchanged; ordinary Backtest identical",flush=True)
+
+
+def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False, walk_forward=False, save_candidate=False):
     name = name or PREFIX + uuid4().hex[:8]
     root = PROJECTS + "/" + name
     wait_for_services(client,min(timeout,60))
@@ -369,7 +413,7 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
     print(f"Acceptance project (retained): {name}", flush=True)
 
     call(client,"POST",PROJECTS,status=202,json={"name":name,"python":"3.12",
-                                               "dependencies":["backtesting==0.6.6" if native_optimize or holdout or walk_forward else "backtesting>=0.6.5,<0.7"]})
+                                               "dependencies":["backtesting==0.6.6" if native_optimize or holdout or walk_forward or save_candidate else "backtesting>=0.6.5,<0.7"]})
     wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
     call(client,"POST",root+"/packages",status=202,json={"action":"add","package":"pytest>=8,<10","group":"dev"})
     project=wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
@@ -418,6 +462,8 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
             run_holdout(client,payload,engine,timeout,repeat)
         if walk_forward:
             run_walk_forward(client,payload,engine,timeout,repeat)
+        if save_candidate:
+            run_saved_candidate(client,payload,engine,timeout)
     rule={"conditions":[{"left":{"kind":"price","field":"close"},"operator":"gt",
                          "right":{"kind":"constant","value":0}}]}
     visual=call(client,"POST","/api/strategies",status=201,json={"kind":"visual","definition":{
@@ -428,6 +474,8 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
         run_holdout(client,scenario(exchange,day,visual),"visual",timeout,repeat)
     if walk_forward:
         run_walk_forward(client,scenario(exchange,day,visual),"visual",timeout,repeat)
+    if save_candidate:
+        run_saved_candidate(client,scenario(exchange,day,visual),"visual",timeout)
     print(f"PASS: API/Docker acceptance {name}, {exchange}, {day}; no real orders",flush=True)
     print("Keep the project name for the separate ZIP restore check.",flush=True)
     return name
@@ -444,11 +492,12 @@ def main():
     parser.add_argument("--native-optimize",action="store_true",help="Also call native Backtest.optimize() and verify its selected candidate")
     parser.add_argument("--holdout",action="store_true",help="Verify independent In-Sample / Out-of-Sample segments for all engines")
     parser.add_argument("--walk-forward",action="store_true",help="Verify two Walk-Forward windows and exact segment replays for all engines")
+    parser.add_argument("--save-candidate",action="store_true",help="Verify two-axis grid, immutable candidate revision and ordinary Backtest for all engines")
     args=parser.parse_args()
     if not 1<=args.port<=65535 or not 1<=args.timeout<=3600 or args.date>=datetime.now(UTC).date():
         parser.error("Choose valid port, timeout and a completed UTC day")
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}",timeout=45,trust_env=False) as client:
-        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout,walk_forward=args.walk_forward)
+        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout,walk_forward=args.walk_forward,save_candidate=args.save_candidate)
 
 
 if __name__=="__main__":

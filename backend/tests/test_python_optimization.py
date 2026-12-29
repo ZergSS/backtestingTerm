@@ -87,6 +87,7 @@ def test_native_parameters_are_forwarded_in_sandbox_and_change_identity(monkeypa
 
     class TestStrategy(bt.Strategy):
         units=1
+        extra=1.0
         def init(self): pass
         def next(self):
             if not self.position:
@@ -137,6 +138,15 @@ def test_native_parameters_are_forwarded_in_sandbox_and_change_identity(monkeypa
         assert all(v is not None for v in native.native_result.scores)
         assert native.trials==result.trials and native.ranking==result.ranking
         assert RESULT_ADAPTER.validate_json(native.model_dump_json())==native
+        saved=PythonDraft.model_validate({**definition().model_dump(),"parameters":{"extra":{"value_type":"float","value":"1.0"}}})
+        assert type(saved.python_parameters()["extra"]) is float
+        with patch.object(bt.Backtest,"optimize",actual):
+            with_fixed=optimize_python(frozen,saved,direct,broker_socket="/unused")
+        assert called[-1]["extra"]==[1.0]
+        assert len(with_fixed.trials)==2
+        for trial in with_fixed.trials:
+            frozen_parameters=saved.candidate_parameters(direct,trial.index)
+            assert run_native(frozen,saved,broker_socket="/unused",parameters=frozen_parameters).run_id==trial.run_id
         no_trades=optimize_python(frozen,definition(),direct.model_copy(update={"min_trades":99}),broker_socket="/unused")
         assert no_trades.native_result.best_index is None
         assert no_trades.native_result.scores==(None,None)
@@ -175,3 +185,19 @@ def test_native_parameters_are_forwarded_in_sandbox_and_change_identity(monkeypa
             run_native(frozen,definition(),broker_socket="/unused",parameters={"unknown":1})
         with pytest.raises(ValueError,match="Integer"):
             run_native(frozen,definition(),broker_socket="/unused",parameters={"units":1.5})
+
+
+def test_saved_python_parameters_keep_types_and_merge():
+    spec=PythonOptimizationSpec(kind="python",axes=(parameter((5,9)),parameter(("1.0","2.0"),"factor","float")))
+    draft=PythonDraft(kind="python",name="SDK",source="pass",parameters={"fixed":{"value_type":"float","value":"0.25"}})
+    saved=PythonDraft.model_validate({**draft.model_dump(),"parameters":draft.candidate_saved_parameters(spec,0)})
+    parsed=PythonDraft.model_validate_json(saved.model_dump_json())
+    assert parsed.python_parameters()=={"period":5,"factor":1.0,"fixed":0.25}
+    assert type(parsed.python_parameters()["factor"]) is float
+    assert type(parsed.python_parameters()["period"]) is int
+    assert parsed.candidate_parameters(spec,3)=={"period":9,"factor":2.0,"fixed":0.25}
+    for params in ({"environment":{"value_type":"int","value":"1"}},
+                   {"period":{"value_type":"int","value":"1.5"}},
+                   {"factor":{"value_type":"float","value":"NaN"}}):
+        with pytest.raises(ValidationError):
+            PythonDraft(kind="python",name="SDK",source="pass",parameters=params)

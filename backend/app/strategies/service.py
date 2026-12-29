@@ -14,7 +14,7 @@ from app.backtest.data import BacktestInput
 from app.backtest.reporting import CSV_KINDS, _json_value, build_report, json_chunks, report_preview
 from app.strategies.artifacts import pack_chunks, pack_csv, pack_input
 from app.backtest.runner import BacktestCancelled
-from app.strategies.models import PythonDraft, RunRequest
+from app.strategies.models import PythonDraft, RunRequest, VisualDraft
 from app.strategies.isolated.host import run_isolated
 from app.strategies.isolated.native_host import run_native, NativeRun, validate_native_scenario
 from app.strategies.isolated.protocol import SandboxError
@@ -155,6 +155,31 @@ class StrategyService:
         self.wake.set()
         return row
 
+    async def save_candidate(self,key,index,expected_revision,window=None):
+        source=await self.store.get_run(key,kind="optimization")
+        if source["revision"]!=expected_revision:
+            raise Conflict("Select the original latest strategy revision before saving a candidate")
+        report=await self.optimization_result(key)
+        result=result_window(report,window)
+        trial=next((t for t in result.trials if t.index==index),None)
+        if trial is None:
+            raise NotFound("Candidate not found")
+        if trial.run_id is None or trial.status=="invalid":
+            raise Conflict("Invalid candidate cannot be saved")
+        original=await self.store.get(source["strategy_id"],expected_revision)
+        if isinstance(report.template,PythonDraft):
+            definition=PythonDraft.model_validate(original["draft"])
+            if report.template!=definition:
+                raise Conflict("Optimization snapshot mismatch")
+            draft=PythonDraft.model_validate({**definition.model_dump(),
+                "parameters":definition.candidate_saved_parameters(report.spec,index)})
+        else:
+            definition=VisualDraft.model_validate(original["draft"]).definition
+            if report.template!=definition:
+                raise Conflict("Optimization snapshot mismatch")
+            draft=VisualDraft(kind="visual",definition=candidate_definition(definition,report.spec,index))
+        return await self.store.revise(source["strategy_id"],expected_revision,draft)
+
     async def cancel(self,key,*,kind="backtest"):
         row=await self.store.request_cancel(key,kind=kind)
         if key==self.current_id and self.cancel_event:
@@ -214,6 +239,7 @@ class StrategyService:
                 if not self.python_available():
                     raise SandboxError("Python isolated runner broker unavailable")
                 definition=PythonDraft.model_validate(row["draft"])
+                parameters=definition.python_parameters() or None
                 if definition.environment_image:
                     profile=next((p for p in self.environments() if p.image_id==definition.environment_image),None)
                     if profile is None or profile.project_sha!=definition.project_snapshot or profile.project_module!=definition.project_module or profile.project_class!=definition.project_class or profile.engine!=definition.engine:
@@ -239,7 +265,7 @@ class StrategyService:
                     expected is None or expected.index!=selection["candidate_index"] or expected.run_id!=selection["expected_run_id"]):
                     raise ValueError("Optimization snapshot mismatch")
                 if python:
-                    parameters=source.spec.parameters_at(selection["candidate_index"])
+                    parameters=definition.candidate_parameters(source.spec,selection["candidate_index"])
                 else:
                     definition=candidate_definition(source.template,source.spec,selection["candidate_index"])
                 snapshot=await self.store.artifact(source_key,"input",job_kind="optimization")

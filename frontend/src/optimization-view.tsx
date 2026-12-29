@@ -1,3 +1,5 @@
+import {OptimizationHeatmap} from "./optimization-heatmap";
+import {OptimizationComparison} from "./optimization-comparison";
 import {WalkForwardAnalyticsView} from "./walk-forward-analytics";
 import {WalkForwardFields} from "./walk-forward-fields";
 import {useEffect,useRef,useState,type Dispatch,type SetStateAction} from 'react';
@@ -19,7 +21,7 @@ function Reason({trial}:{trial:Trial}){
   const translated:Record<string,string>={'Minimum closed trade count not reached':'Не достигнут минимум закрытых сделок','Objective undefined':'Целевая метрика не определена'};
   return <small className="sw-note">{translated[reason]??reason}</small>;
 }
-function WalkForwardTable({report,jobId,locked,onCandidate}:{report:OptimizationReport;jobId:string;locked:boolean;onCandidate:(window:number,index:number,segment:"training"|"holdout")=>void}){
+function WalkForwardTable({report,jobId,locked,onCandidate,onSave}:{report:OptimizationReport;jobId:string;locked:boolean;onSave?:(window:number,index:number)=>void;onCandidate:(window:number,index:number,segment:"training"|"holdout")=>void}){
   const wf=report.walk_forward_result!;
   const [selected,setSelected]=useState(0);
   const window=wf.windows[selected];
@@ -35,10 +37,10 @@ function WalkForwardTable({report,jobId,locked,onCandidate}:{report:Optimization
     {winner?<><div className="sw-table-wrap"><table><thead><tr><th>Метрика</th><th>In-Sample</th><th>Out-of-Sample</th></tr></thead><tbody>{metricColumns.map(k=><tr key={k}><td>{metricLabels[k]}</td><td>{format(win?.[k])}</td><td>{format(winner[k])}</td></tr>)}</tbody></table></div><Reason trial={winner}/>
     <button disabled={locked||!winner.run_id} onClick={()=>onCandidate(window.index,winner.index,"holdout")}>Backtest Out-of-Sample</button></>:<p className="sw-note">Нет подходящего кандидата In-Sample.</p>}
     {window.native_result&&<p className="sw-note">Нативный победитель: {window.native_result.best_index==null?"—":report.spec.axes.map((a,i)=>a.field+"="+window.trials.find(t=>t.index===window.native_result!.best_index)?.values[i]).join("; ")}. OOS проверяет победителя платформы.</p>}
-    <TrialTable key={window.index} report={{...report,input_id:window.input_id,trials:window.trials,ranking:window.ranking}} locked={locked} onCandidate={index=>onCandidate(window.index,index,"training")}/>
+    <TrialTable key={window.index} report={{...report,input_id:window.input_id,trials:window.trials,ranking:window.ranking}} locked={locked} onCandidate={index=>onCandidate(window.index,index,"training")} onSave={onSave?index=>onSave(window.index,index):undefined}/>
   </section>;
 }
-type Props={draft:Draft;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;busy:boolean;pythonAvailable:boolean;selectedId:string;setSelectedId:Dispatch<SetStateAction<string>>;revisions:{revision:number}[];onRevision:(v:number)=>void;strategyNames:Record<string,string>;onBacktest:(id:string)=>void};
+type Props={draft:Draft;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;busy:boolean;pythonAvailable:boolean;selectedId:string;setSelectedId:Dispatch<SetStateAction<string>>;revisions:{revision:number}[];onRevision:(v:number)=>void;strategyNames:Record<string,string>;onBacktest:(id:string)=>void;latestVersion?:number;onSaved:(id:string,revision:number)=>void};
 type Plan=ReturnType<typeof makeOptimizationRequest>|ReturnType<typeof makePythonOptimizationRequest>;
 function Builder({definition,scenario,strategyId,version,dirty,archived,locked,onLaunch}:{
   definition:Definition;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;locked:boolean;onLaunch:(plan:Plan)=>void;
@@ -88,7 +90,7 @@ function Builder({definition,scenario,strategyId,version,dirty,archived,locked,o
     <div className="sw-row"><p className="sw-note">Период, инструмент и счёт — в правой панели. Подбор выполняется на выбранной истории (in-sample).</p><button disabled={locked||!plan} type="submit">Запустить оптимизацию</button></div>
   </form>;
 }
-function TrialTable({report,locked,onCandidate}:{report:OptimizationReport;locked:boolean;onCandidate:(index:number)=>void}){
+function TrialTable({report,locked,onCandidate,onSave}:{report:OptimizationReport;locked:boolean;onCandidate:(index:number)=>void;onSave?:(index:number)=>void}){
   const [column,setColumn]=useState<'rank'|typeof metricColumns[number]>('rank');
   const [ascending,setAscending]=useState(true);
   const [filter,setFilter]=useState<'all'|'ranked'|'other'>('all');
@@ -101,16 +103,20 @@ function TrialTable({report,locked,onCandidate}:{report:OptimizationReport;locke
   });else if(!ascending)rows.sort((a,b)=>(rank.has(a.index)&&rank.has(b.index)?rank.get(b.index)!-rank.get(a.index)!:rank.has(a.index)?-1:rank.has(b.index)?1:a.index-b.index));
   function sort(next:typeof column){if(next===column)setAscending(a=>!a);else{setColumn(next);setAscending(next==='rank'||next==='max_drawdown_pct');}}
   const head=(key:typeof column,label:string)=><th key={key} aria-sort={column===key?(ascending?'ascending':'descending'):'none'}><button type="button" className="sw-opt-sort" onClick={()=>sort(key)}>{label}{column===key?(ascending?' ↑':' ↓'):''}</button></th>;
-  return <><div className="sw-row"><h3>Комбинации параметров</h3><label>Показать<select value={filter} onChange={e=>setFilter(e.target.value as typeof filter)}><option value="all">Все ({report.trials.length})</option><option value="ranked">В рейтинге ({report.ranking.length})</option><option value="other">Вне рейтинга / недопустимые</option></select></label></div>
+  return <><OptimizationHeatmap report={report} locked={locked} onCandidate={onCandidate} onSave={onSave}/><div className="sw-row"><h3>Комбинации параметров</h3><label>Показать<select value={filter} onChange={e=>setFilter(e.target.value as typeof filter)}><option value="all">Все ({report.trials.length})</option><option value="ranked">В рейтинге ({report.ranking.length})</option><option value="other">Вне рейтинга / недопустимые</option></select></label></div>
     <div className="sw-table-wrap sw-opt-table"><table><thead><tr>{head('rank','Место')}{report.spec.axes.map(a=><th key={targetKey(a)}>{axisLabel(report.template,a)}</th>)}{metricColumns.map(k=>head(k,metricLabels[k]))}<th>Статус</th><th>Действие</th></tr></thead>
-      <tbody>{rows.map(t=><tr key={t.index} className={rank.get(t.index)===1?'sw-opt-best':''}><td>{rank.get(t.index)??'—'}</td>{t.values.map((v,i)=><td key={i}>{v}</td>)}{metricColumns.map(k=><td key={k} className={k==='return_pct'||k==='net_profit'?t[k]==null?'':Number(t[k])<0?'sw-negative':'sw-positive':''}>{format(t[k])}</td>)}<td className="sw-opt-trial-status"><span className={'sw-status '+(t.status==='invalid'?'failed':t.status)}>{trialLabels[t.status]}</span><Reason trial={t}/></td><td><button type="button" className="secondary" disabled={locked||!t.run_id} onClick={()=>onCandidate(t.index)}>Backtest</button></td></tr>)}</tbody></table>
+      <tbody>{rows.map(t=><tr key={t.index} className={rank.get(t.index)===1?'sw-opt-best':''}><td>{rank.get(t.index)??'—'}</td>{t.values.map((v,i)=><td key={i}>{v}</td>)}{metricColumns.map(k=><td key={k} className={k==='return_pct'||k==='net_profit'?t[k]==null?'':Number(t[k])<0?'sw-negative':'sw-positive':''}>{format(t[k])}</td>)}<td className="sw-opt-trial-status"><span className={'sw-status '+(t.status==='invalid'?'failed':t.status)}>{trialLabels[t.status]}</span><Reason trial={t}/></td><td><button type="button" className="secondary" disabled={locked||!t.run_id} onClick={()=>onCandidate(t.index)}>Backtest</button> <button type="button" className="secondary" disabled={locked||!t.run_id||!onSave} onClick={()=>onSave?.(t.index)}>Сохранить новой версией</button></td></tr>)}</tbody></table>
       {!rows.length&&<p className="sw-note">Нет комбинаций по этому фильтру.</p>}
     </div></>;
 }
 export function OptimizationView(props:Props){
-  const {draft,scenario,strategyId,version,dirty,archived,busy,pythonAvailable,selectedId,setSelectedId,revisions,onRevision,strategyNames,onBacktest}=props;
+  const {draft,scenario,strategyId,version,dirty,archived,busy,pythonAvailable,selectedId,setSelectedId,revisions,onRevision,strategyNames,onBacktest,latestVersion,onSaved}=props;
+  const latestSelection=useRef({strategyId,version,dirty});
+  latestSelection.current={strategyId,version,dirty};
   const [jobs,setJobs]=useState<OptimizationJob[]>([]);
   const [offset,setOffset]=useState(0);
+  const [baseline,setBaseline]=useState<{job:OptimizationJob;report:OptimizationReport}|null>(null);
+  const [savedNotice,setSavedNotice]=useState('');
   const [onlySelected,setOnlySelected]=useState(false);
   const [job,setJob]=useState<OptimizationJob|null>(null);
   const [loaded,setLoaded]=useState<{id:string;report:OptimizationReport}|null>(null);
@@ -151,6 +157,14 @@ export function OptimizationView(props:Props){
   const current=job?.id===selectedId?job:null,report=loaded?.id===selectedId?loaded.report:null;
   useEffect(()=>{if(current&&scrollToResult.current){scrollToResult.current=false;resultRef.current?.scrollIntoView({block:'start',behavior:'smooth'});}},[current?.id]);
   const locked=pending||busy;
+  const canSave=!!current&&current.strategy_id===strategyId&&current.revision===version&&version===latestVersion&&!dirty&&!archived;
+  function saveCandidate(index:number,windowIndex?:number){
+    if(!current||!canSave||!window.confirm('Создать новую версию стратегии с выбранными параметрами? Исходная версия останется неизменной.'))return;
+    void action(async()=>{
+      const next=await api<{id:string;revision:number}>('/optimizations/'+current.id+'/trials/'+index+'/save'+(windowIndex==null?'':'?window='+windowIndex),'POST',{expected_revision:current.revision});
+      if(mounted.current){setSavedNotice('Сохранена версия v'+next.revision+'.');const active=latestSelection.current;if(active.strategyId===next.id&&active.version===current.revision&&!active.dirty)onSaved(next.id,next.revision);}
+    });
+  }
   function launch(plan:Plan){void action(async()=>{
     const next=await api<OptimizationJob>("/optimizations","POST",plan.body);
     if(mounted.current){scrollToResult.current=true;setSelectedId(next.id);setOffset(0);setRefresh(r=>r+1);}
@@ -163,11 +177,12 @@ export function OptimizationView(props:Props){
     <section className="sw-opt-history">
       <div className="sw-row"><h3>История оптимизаций</h3><div className="sw-row"><label className="sw-check"><input type="checkbox" checked={onlySelected} disabled={!strategyId} onChange={e=>setOnlySelected(e.target.checked)}/>Только выбранная стратегия</label><button className="secondary" onClick={()=>setRefresh(r=>r+1)}>↻</button></div></div>
       {listError&&<p className="sw-error" role="alert">{listError}</p>}
-      <div className="sw-table-wrap sw-opt-history-table"><table><thead><tr><th>Стратегия</th><th>Инструмент</th><th>Дата запуска (UTC)</th><th>Испытания</th><th>Статус</th></tr></thead><tbody>
-        {jobs.map(j=><tr key={j.id} className={selectedId===j.id?'sw-opt-selected':''}><td><button type="button" className="secondary" onClick={()=>{setActionError(null);if(j.id===selectedId)resultRef.current?.scrollIntoView({block:'start',behavior:'smooth'});else scrollToResult.current=true;setSelectedId(j.id);}}>{strategyNames[j.strategy_id]??j.strategy_id.slice(0,8)} · v{j.revision}</button></td><td>{j.request.instrument.symbol}</td><td>{when(j.created_at)}</td><td>{j.processed_trials}/{j.total_trials??'…'}</td><td className={'sw-status '+j.status}>{stateLabels[j.status]??j.status}</td></tr>)}
+      <div className="sw-table-wrap sw-opt-history-table"><table><thead><tr><th>Стратегия</th><th>Инструмент</th><th>Дата запуска (UTC)</th><th>Испытания</th><th>Статус</th><th>Сравнение</th></tr></thead><tbody>
+        {jobs.map(j=><tr key={j.id} className={selectedId===j.id?'sw-opt-selected':''}><td><button type="button" className="secondary" onClick={()=>{setActionError(null);if(j.id===selectedId)resultRef.current?.scrollIntoView({block:'start',behavior:'smooth'});else scrollToResult.current=true;setSelectedId(j.id);}}>{strategyNames[j.strategy_id]??j.strategy_id.slice(0,8)} · v{j.revision}</button></td><td>{j.request.instrument.symbol}</td><td>{when(j.created_at)}</td><td>{j.processed_trials}/{j.total_trials??'…'}</td><td className={'sw-status '+j.status}>{stateLabels[j.status]??j.status}</td><td><button className="secondary" disabled={locked||j.status!=="completed"} onClick={()=>void action(async()=>{const r=await api<OptimizationReport>("/optimizations/"+j.id+"/report");if(mounted.current)setBaseline({job:j,report:r});})}>{baseline?.job.id===j.id?"Выбрано":"Сравнить"}</button></td></tr>)}
       </tbody></table>{!jobs.length&&!listError&&<p className="sw-note">Нет сохранённых оптимизаций.</p>}</div>
       <div className="sw-row"><button className="secondary" disabled={!offset} onClick={()=>setOffset(x=>Math.max(0,x-30))}>←</button><span>{jobs.length?offset+1:0}–{jobs.length?offset+jobs.length:0}</span><button className="secondary" disabled={jobs.length<30} onClick={()=>setOffset(x=>x+30)}>→</button></div>
     </section>
+    {baseline&&<div className="sw-row"><span className="sw-note">Для сравнения выбрана оптимизация {baseline.job.id.slice(0,8)}. Откройте другой завершённый расчёт.</span><button className="secondary" onClick={()=>setBaseline(null)}>Сбросить</button></div>}
     {jobError&&<p className="sw-error" role="alert">{jobError}</p>}
     {current&&<section ref={resultRef} className="sw-opt-result">
       <div className="sw-row"><h3>{report?.template.name??strategyNames[current.strategy_id]??current.strategy_id.slice(0,8)} · v{current.revision} · {current.request.instrument.symbol}</h3><span className={'sw-status '+current.status}>{stateLabels[current.status]??current.status}</span></div>
@@ -180,7 +195,10 @@ export function OptimizationView(props:Props){
       {current.error&&<p className="sw-error" role="alert">{current.error}</p>}{actionError?.area==='result'&&<p className="sw-error" role="alert">{actionError.message}</p>}
       {current.status==='completed'&&<><div className="sw-exports">{['report','input'].map(k=><a key={k} href={'/api/optimizations/'+current.id+'/export/'+k} download>{k}.json</a>)}</div>
         {!report&&!jobError&&<p>Загрузка результатов…</p>}
-        {report&&(report.walk_forward_result?<WalkForwardTable key={current.id} report={report} jobId={current.id} locked={locked} onCandidate={(window,index,segment)=>void action(async()=>{
+        {savedNotice&&<p className="sw-note" role="status">{savedNotice}</p>}
+        {report&&baseline&&baseline.job.id!==current.id&&<OptimizationComparison current={{job:current,report}} baseline={baseline} onClear={()=>setBaseline(null)}/>}
+        {report&&!canSave&&<p className="sw-note">Для сохранения кандидата выберите исходную, последнюю сохранённую версию этой стратегии (без несохранённых изменений). Старые версии не перезаписываются.</p>}
+        {report&&(report.walk_forward_result?<WalkForwardTable key={current.id} report={report} jobId={current.id} locked={locked} onSave={canSave?(window,index)=>saveCandidate(index,window):undefined} onCandidate={(window,index,segment)=>void action(async()=>{
           const run=await api<{id:string}>('/optimizations/'+current.id+'/trials/'+index+'/backtest?window='+window+'&segment='+segment,'POST');
           if(mounted.current)onBacktest(run.id);
         })}/>:<><div className="sw-opt-plan"><div><span>В рейтинге</span><strong>{report.ranking.length} / {report.trials.length}</strong></div><div><span>{metricLabels[report.spec.objective]} · лучший вариант</span><strong>{format(current.summary?.best?.score)}</strong></div><div><span>Недопустимых</span><strong>{report.trials.filter(t=>t.status==='invalid').length}</strong></div></div>
@@ -201,7 +219,7 @@ export function OptimizationView(props:Props){
             })}>Backtest Out-of-Sample</button></div></>:<p className="sw-note">Проверка пропущена: нет подходящего кандидата In-Sample.</p>}
             <p className="sw-note">Рейтинг построен только на In-Sample; контрольный период не использовался при подборе.</p>
           </section>}
-          <TrialTable key={current.id} report={report} locked={locked} onCandidate={index=>void action(async()=>{
+          <TrialTable key={current.id} report={report} locked={locked} onSave={canSave?index=>saveCandidate(index):undefined} onCandidate={index=>void action(async()=>{
             const run=await api<{id:string}>('/optimizations/'+current.id+'/trials/'+index+'/backtest','POST');
             if(mounted.current)onBacktest(run.id);
           })}/>

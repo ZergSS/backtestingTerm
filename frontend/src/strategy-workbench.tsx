@@ -177,7 +177,8 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
       </aside>
       <div className="sw-center">{tab==='projects'?<PythonProjects onDirty={setProjectsDirty} onConnect={id=>{setShowArchived(false);void refreshStrategies();void load(id);}}/>:tab==='environments'?<PythonEnvironments profiles={environments}/>:tab==='optimization'?<OptimizationView draft={draft} scenario={scenario} strategyId={saved?.id??''} version={version}
         dirty={dirty} archived={archived} busy={busy} pythonAvailable={pythonEnabled&&!environmentMissing} selectedId={optimizationId} setSelectedId={setOptimizationId}
-        revisions={revisions} onRevision={v=>saved&&void load(saved.id,v)}
+        revisions={revisions} latestVersion={saved?.revision} onRevision={v=>saved&&void load(saved.id,v)}
+        onSaved={(id,revision)=>{void refreshStrategies();void load(id,revision);}}
         strategyNames={Object.fromEntries(strategies.map(s=>[s.id,s.name]))}
         onBacktest={id=>{setRunId(id);setOffset(0);setTab('results');}}
         />:tab==='editor'?<><div className="sw-row sw-editor-heading"><strong>{strategyKind==='visual'?'Визуальный редактор':'Python редактор'}{dirty?' · не сохранено':''}</strong>

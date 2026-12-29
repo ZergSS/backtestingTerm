@@ -40,6 +40,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
                     broker_socket, cancelled=None, progress=None, deadline=None, holdout_observer=None):
     if broker_socket is None:
         raise SandboxError("Python isolated runner broker unavailable")
+    definition.validate_sweep(spec)
     if spec.walk_forward is not None:
         from app.strategies.walk_forward import optimize_walk_forward
         return optimize_walk_forward(inputs,definition,spec,broker_socket=broker_socket,cancelled=cancelled,progress=progress)
@@ -65,7 +66,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
         return False
 
     def evaluate(inputs,index,observer=None):
-        params=spec.parameters_at(index)
+        params=definition.candidate_parameters(spec,index)
         remaining=max(.01,deadline-monotonic())
         # Fresh approved sandbox each time. Any unexpected user-code/transport
         # failure aborts the sweep; never disguise it as a valid zero-return trial.

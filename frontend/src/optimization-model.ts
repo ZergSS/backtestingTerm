@@ -216,12 +216,14 @@ export function makePythonOptimizationRequest(id:string,revision:number,scenario
     if(a.valueType==="float"&&new Set(values.map(Number)).size!==values.length)throw Error(name+": значения совпадают после преобразования в float.");
     return {indicator_id:null,field:name,value_type:a.valueType,values};
   });
+  const names=new Set([...Object.keys(draft.parameters??{}),...axes.map(a=>a.field)]);
+  if(names.size>8)throw Error("До 8 фиксированных и оптимизируемых Python-параметров суммарно.");
   const cardinality=axes.reduce((n,a)=>n*a.values.length,1);
   if(form.method==="grid"&&cardinality>max_trials)throw Error("Полный перебор превышает лимит испытаний.");
   if(form.optimizer==="native"){
     if(draft.engine!=="backtesting")throw Error("Backtest.optimize доступен только для Backtesting.py.");
     if(form.method!=="grid"||cardinality>32)throw Error("Backtest.optimize: только полный перебор до 32 комбинаций.");
-    if(axes.some(a=>["method","maximize","return_heatmap","random_state","constraint","max_tries","return_optimization"].includes(a.field)))throw Error("Имя параметра конфликтует с Backtest.optimize.");
+    if([...names].some(a=>["method","maximize","return_heatmap","random_state","constraint","max_tries","return_optimization"].includes(a)))throw Error("Имя параметра конфликтует с Backtest.optimize.");
   }
   const trialCount=Math.min(cardinality,max_trials);
   const holdout_start=holdoutBoundary(run.start,run.end,form.holdoutStart);

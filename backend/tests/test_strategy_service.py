@@ -454,6 +454,7 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
             self.assertEqual((await client.get(f"/api/backtests/{job}/report")).status_code,404)
             self.assertEqual((await client.post(f"/api/optimizations/{job}/trials/2/backtest")).status_code,409)
             self.assertEqual((await client.post(f"/api/optimizations/{job}/trials/99/backtest")).status_code,404)
+            self.assertEqual((await client.post(f"/api/optimizations/{job}/trials/0/save",json={"expected_revision":1})).status_code,409)
             # Use a non-default risk value; the old revision remains unchanged.
             candidate=result["trials"][0]
             picked=await client.post(f"/api/optimizations/{job}/trials/0/backtest")
@@ -481,6 +482,32 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
             self.assertEqual((await client.post(f"/api/optimizations/{job}/trials/0/backtest")).status_code,409)
             await self.store.purge(key)
             self.assertEqual((await client.get(f"/api/optimizations/{job}")).status_code,404)
+
+    async def test_save_visual_candidate_new_revision_and_normal_backtest(self):
+        row=await self.store.create(visual())
+        key=row["id"]
+        body=OptimizationRequest(run=request(key),spec=OptimizationSpec(
+            axes=(ParameterAxis(field="margin",values=(5,10,0)),),min_trades=0))
+        app=FastAPI();app.state.strategy_service=self.service;app.include_router(router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+            response=await client.post("/api/optimizations",json=body.model_dump(mode="json"))
+            path="/api/optimizations/"+response.json()["id"]
+            self.service.start()
+            finished=await await_status(self.store,response.json()["id"],kind="optimization")
+            self.assertEqual(finished["status"],"completed",finished)
+            report=(await client.get(path+"/report")).json()
+            for index,status in ((2,409),(99,404)):
+                self.assertEqual((await client.post(path+f"/trials/{index}/save",json={"expected_revision":1})).status_code,status)
+            saved=await client.post(path+"/trials/0/save",json={"expected_revision":1})
+            self.assertEqual(saved.status_code,201,saved.text)
+            self.assertEqual(saved.json()["revision"],2)
+            self.assertEqual(D(saved.json()["draft"]["definition"]["risk"]["margin"]),D(5))
+            self.assertEqual((await self.store.get(key,1))["draft"],row["draft"])
+            self.assertEqual((await client.post(path+"/trials/0/save",json={"expected_revision":1})).status_code,409)
+            new=await self.service.enqueue(request(key,2))
+            done=await await_status(self.store,new["id"])
+            self.assertEqual(done["status"],"completed",done)
+            self.assertEqual(done["summary"]["metadata"]["run_id"],report["trials"][0]["run_id"])
 
     async def test_holdout_http_replays_only_frozen_segment(self):
         calls=[]
@@ -578,6 +605,11 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
                     self.assertEqual(report["metadata"]["input_id"],expected_id)
                     self.assertEqual(report["metadata"]["run_id"],trial["run_id"])
             self.assertEqual(len(calls),1)
+            self.assertEqual((await client.post(path+"/trials/0/save",json={"expected_revision":1})).status_code,409)
+            self.assertEqual((await client.post(path+"/trials/0/save?window=9",json={"expected_revision":1})).status_code,404)
+            saved=await client.post(path+"/trials/0/save?window=1",json={"expected_revision":1})
+            self.assertEqual(saved.status_code,201,saved.text)
+            self.assertEqual(saved.json()["revision"],2)
 
     async def test_optimization_shared_capacity_validation_and_queued_cancel(self):
         row=await self.store.create(visual())
@@ -666,7 +698,14 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
                 report=(await client.get(f"/api/optimizations/{key}/report")).json()
                 self.assertEqual(report["kind"],"python")
                 self.assertEqual(report["ranking"],[0,1])
-                await self.store.revise(row["id"],1,PythonDraft(kind="python",name="Changed",source="pass"))
+                saved=await client.post(f"/api/optimizations/{key}/trials/1/save",json={"expected_revision":1})
+                self.assertEqual(saved.status_code,201,saved.text)
+                self.assertEqual(saved.json()["draft"]["parameters"],{"period":{"value_type":"int","value":"9"}})
+                self.assertEqual((await self.store.get(row["id"],1))["draft"],row["draft"])
+                ordinary=await self.service.enqueue(request(row["id"],2))
+                done=await await_status(self.store,ordinary["id"])
+                self.assertEqual(done["status"],"completed",done)
+                self.assertEqual(done["summary"]["metadata"]["run_id"],report["trials"][1]["run_id"])
                 selected=await client.post(f"/api/optimizations/{key}/trials/1/backtest")
                 self.assertEqual(selected.status_code,202,selected.text)
                 done=await await_status(self.store,selected.json()["id"])
@@ -674,7 +713,7 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
                 self.assertEqual(done["revision"],1)
                 self.assertEqual(done["summary"]["metadata"]["run_id"],report["trials"][1]["run_id"])
                 self.assertEqual(done["summary"]["metadata"]["input_id"],report["input_id"])
-                self.assertEqual(seen,[{"period":5},{"period":9},{"period":9}])
+                self.assertEqual(seen,[{"period":5},{"period":9},{"period":9},{"period":9}])
                 # The identity alone cannot detect nondeterministic economics.
                 from app.strategies.service import make_artifacts
                 def changed(result,event):

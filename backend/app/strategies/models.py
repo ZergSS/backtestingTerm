@@ -2,12 +2,12 @@
 import ast
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, Field, model_validator, field_validator
 
 from app.backtest.data import FrozenModel, InstrumentKey, normalize_period, validate_account_settings
 from app.models.market import Timeframe
 from app.history_period import validate_online_period
-from app.strategies.optimization import OptimizationSpec, PythonOptimizationSpec
+from app.strategies.optimization import OptimizationSpec, PythonOptimizationSpec, PythonParameterAxis, Number
 from app.strategies.visual import VisualStrategyDefinition
 from app.trading import AccountConfig
 from app.project_snapshot import SHA,MODULE,CLASS,Engine,strategy_wrapper
@@ -41,6 +41,14 @@ class PythonSyntaxRequest(FrozenModel):
     source: str = Field(max_length=65536)
 
 
+class SavedPythonParameter(FrozenModel):
+    value_type: Literal["int", "float"]
+    value: Number
+
+    def python_value(self):
+        return int(self.value) if self.value_type=="int" else float(self.value)
+
+
 class PythonDraft(FrozenModel):
     kind: Literal["python"]
     name: str = Field(min_length=1,max_length=100)
@@ -53,6 +61,35 @@ class PythonDraft(FrozenModel):
     project_snapshot: str | None = Field(default=None,pattern=SHA)
     project_module: str | None = Field(default=None,pattern=MODULE,max_length=128)
     project_class: str | None = Field(default=None,pattern=CLASS)
+
+    # Decimal strings + explicit types survive JSON/JavaScript round trips.
+    parameters: dict[str, SavedPythonParameter] = Field(default_factory=dict, max_length=8)
+
+    @field_validator("parameters")
+    @classmethod
+    def validate_parameters(cls, values):
+        for key, parameter in values.items():
+            PythonParameterAxis(field=key, value_type=parameter.value_type, values=(parameter.value,))
+        return values
+
+    def python_parameters(self):
+        return {key: parameter.python_value() for key, parameter in self.parameters.items()}
+
+    def candidate_parameters(self, spec, index):
+        return {**self.python_parameters(), **spec.parameters_at(index)}
+
+    def candidate_saved_parameters(self, spec, index):
+        return {**self.parameters, **{axis.field: SavedPythonParameter(value_type=axis.value_type,value=value)
+            for axis,value in zip(spec.axes,spec.values_at(index),strict=True)}}
+
+    def validate_sweep(self, spec):
+        names = set(self.parameters) | {a.field for a in spec.axes}
+        if len(names) > 8:
+            raise ValueError("At most 8 fixed and optimized Python parameters in total")
+        if spec.optimizer == "native" and names & {
+            "method", "maximize", "return_heatmap", "random_state", "constraint", "max_tries", "return_optimization"
+        }:
+            raise ValueError("Parameter conflicts with Backtest.optimize arguments")
 
     @property
     def title(self):
@@ -73,6 +110,10 @@ class PythonDraft(FrozenModel):
 
 
 StrategyDraft = Annotated[VisualDraft | PythonDraft,Field(discriminator="kind")]
+
+
+class SaveCandidate(FrozenModel):
+    expected_revision: int = Field(ge=1, strict=True)
 
 
 class ReviseStrategy(FrozenModel):

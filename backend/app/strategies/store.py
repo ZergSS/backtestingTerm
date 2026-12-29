@@ -175,6 +175,11 @@ class StrategyStore:
                 draft=PythonDraft.model_validate(row["payload"])
                 if draft.environment_image and draft.environment_image not in approved_images:
                     raise Conflict("Python environment not approved or unavailable")
+                if isinstance(optimization, PythonOptimizationSpec):
+                    try:
+                        draft.validate_sweep(optimization)
+                    except ValueError as exc:
+                        raise Conflict(str(exc)) from exc
                 if isinstance(optimization, PythonOptimizationSpec) and optimization.optimizer == "native" and draft.engine != "backtesting":
                     raise Conflict("Backtest.optimize requires a Backtesting.py project")
                 if draft.engine=="backtesting":

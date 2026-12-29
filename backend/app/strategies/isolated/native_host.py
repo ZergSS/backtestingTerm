@@ -139,6 +139,8 @@ def optimize_native(inputs, definition, spec, *, broker_socket, cancelled=None, 
     rows,warmup=signal_bars(inputs,definition.signal_timeframe,definition.require_full_coverage,cancelled)
     axes={axis.field: [int(v) if axis.value_type=="int" else float(v) for v in axis.values]
           for axis in spec.axes}
+    definition.validate_sweep(spec)
+    axes.update({key:[value] for key,value in definition.python_parameters().items() if key not in axes})
     with BrokerSandbox(broker_socket,cancelled=cancelled,profile_image=definition.environment_image,total_seconds=total_seconds) as sandbox:
         channel=load_native_channel(sandbox,definition,config,rows,warmup)
         try:

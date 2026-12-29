@@ -162,3 +162,10 @@
 .sw-wf-analytics{display:grid;gap:12px;min-width:0;margin:16px 0}
 .sw-wf-analytics h3,.sw-wf-analytics h4{margin:0 0 6px}
 .sw-wf-curve{height:220px}
+
+.sw-heatmap { margin: 16px 0; }
+.sw-heatmap-grid { width: max-content; min-width: 100%; }
+.sw-heatmap-grid th, .sw-heatmap-grid td { padding: 2px 4px; text-align:center; }
+.sw-heatmap-cell { min-width: 62px; width:100%; min-height:32px; border:1px solid #394655; background:#25303b; color:#f1f5f9; font-variant-numeric:tabular-nums; }
+.sw-heatmap-cell:disabled { opacity:.65; }
+.sw-heatmap-cell.selected { outline:2px solid #e6d38d; outline-offset:-2px; }

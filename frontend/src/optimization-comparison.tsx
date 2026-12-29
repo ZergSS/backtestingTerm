@@ -1,0 +1,35 @@
+import {comparisonMode,comparisonValues} from './optimization-results';
+import {axisLabel,type OptimizationJob,type OptimizationReport} from './optimization-model';
+import {metricLabels} from './metric-labels';
+type RecordPair={job:OptimizationJob;report:OptimizationReport};
+const format=(v:unknown)=>v==null?'—':typeof v==='string'||typeof v==='number'?String(v):'—';
+export function OptimizationComparison({current,baseline,onClear}:{current:RecordPair;baseline:RecordPair;onClear:()=>void}){
+  const a=current.report,b=baseline.report,av=comparisonValues(a),bv=comparisonValues(b);
+  const engine=(r:OptimizationReport)=>"kind" in r.template?(r.template.engine??"sdk"):"visual";
+  const comparable=engine(a)===engine(b)&&a.input_id===b.input_id&&a.spec.objective===b.spec.objective&&comparisonMode(a)===comparisonMode(b)
+    && JSON.stringify(a.spec.walk_forward??null)===JSON.stringify(b.spec.walk_forward??null)
+    && a.holdout?.input_id===b.holdout?.input_id;
+  const params=(r:OptimizationReport,v:typeof av)=>v.best?r.spec.axes.map((a,i)=>axisLabel(r.template,a)+'='+v.best!.values[i]).join('; '):'—';
+  const rows:[string,unknown,unknown][]=[
+    ['Стратегия',a.template.name+' · v'+current.job.revision,b.template.name+' · v'+baseline.job.revision],
+    ['Инструмент',current.job.request.instrument.exchange+'/'+current.job.request.instrument.symbol,baseline.job.request.instrument.exchange+'/'+baseline.job.request.instrument.symbol],
+    ['Период UTC',current.job.request.start+' — '+current.job.request.end,baseline.job.request.start+' — '+baseline.job.request.end],
+    ['Движок',engine(a),engine(b)],
+    ['Режим',comparisonMode(a),comparisonMode(b)],
+    ['Метод',a.spec.method,b.spec.method],
+    ['Целевая метрика',metricLabels[a.spec.objective],metricLabels[b.spec.objective]],
+    ['Лучшие параметры IS',params(a,av),params(b,bv)],
+    ...(['return_pct','net_profit','max_drawdown_pct','trade_count','profit_factor','sharpe_ratio'] as const).map(k=>[metricLabels[k]+' · IS',av.best?.[k],bv.best?.[k]] as [string,unknown,unknown]),
+    ['Доходность OOS, %',av.holdout?.return_pct,bv.holdout?.return_pct],
+    ['Просадка OOS, %',av.holdout?.max_drawdown_pct,bv.holdout?.max_drawdown_pct],
+    ['Окон Walk-Forward',av.windows,bv.windows],
+    ['Доходность Walk-Forward OOS, %',av.oosReturn,bv.oosReturn],
+    ['Просадка Walk-Forward OOS, %',av.oosDrawdown,bv.oosDrawdown],
+    ['Сделок Walk-Forward OOS',av.oosTrades,bv.oosTrades],
+    ['Статус кривой Walk-Forward',av.curveStatus,bv.curveStatus],
+  ];
+  return <section><div className="sw-row"><h3>Сравнение оптимизаций</h3><button className="secondary" onClick={onClear}>Убрать сравнение</button></div>
+    <p className="sw-note">{comparable?'Совпадают движок, идентификатор входных данных, целевая метрика и схема проверки.':'Различаются движок, данные, цель или схема проверки: результаты показаны справочно, без общего рейтинга.'} IS и OOS не объединяются; у Walk-Forward нет единственного победителя.</p>
+    <div className="sw-table-wrap"><table><thead><tr><th>Показатель</th><th>Текущий · {current.job.id.slice(0,8)}</th><th>Сравниваемый · {baseline.job.id.slice(0,8)}</th></tr></thead><tbody>{rows.map(([name,v,w])=><tr key={name}><td>{name}</td><td>{format(v)}</td><td>{format(w)}</td></tr>)}</tbody></table></div>
+  </section>;
+}
