@@ -1,0 +1,198 @@
+"""Bounded in-sample optimization of declarative strategies over prepared history."""
+from copy import deepcopy
+from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
+from math import prod
+from random import Random
+from typing import Annotated, Callable, Literal
+
+from pydantic import Field, ValidationError, model_validator
+
+from app.backtest.data import BacktestInput, FrozenModel
+from app.backtest.runner import BacktestCancelled
+from app.models.market import Exchange
+from app.statistics import report
+from app.strategies.visual import VisualStrategyDefinition, run_visual
+
+MAX_TRIALS = 128
+MAX_BAR_EVALUATIONS = 20_000_000
+Number = Annotated[Decimal, Field(max_digits=30, decimal_places=12, allow_inf_nan=False)]
+Objective = Literal["return_pct", "net_profit", "profit_factor", "sharpe_ratio", "max_drawdown_pct"]
+RISK_FIELDS = {"margin", "leverage", "stop_loss_pct", "take_profit_pct"}
+INDICATOR_FIELDS = {"period", "fast", "slow", "signal", "adx_period", "multiplier",
+                    "tenkan", "kijun", "span_b", "displacement"}
+INTEGER_FIELDS = (INDICATOR_FIELDS - {"multiplier"}) | {"leverage"}
+
+
+class ParameterAxis(FrozenModel):
+    # None addresses risk; otherwise use the exact indicator ID (not a dotted path).
+    indicator_id: str | None = Field(default=None, min_length=1, max_length=64)
+    field: str = Field(min_length=1, max_length=32)
+    values: tuple[Number, ...] = Field(min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def check_axis(self):
+        allowed = RISK_FIELDS if self.indicator_id is None else INDICATOR_FIELDS
+        if self.field not in allowed:
+            raise ValueError("Unsupported optimization field")
+        if len(set(self.values)) != len(self.values):
+            raise ValueError("Duplicate parameter value")
+        return self
+
+
+class OptimizationSpec(FrozenModel):
+    method: Literal["grid", "random"] = "grid"
+    objective: Objective = "return_pct"
+    axes: tuple[ParameterAxis, ...] = Field(min_length=1, max_length=8)
+    max_trials: int = Field(default=MAX_TRIALS, ge=1, le=MAX_TRIALS, strict=True)
+    seed: int = Field(default=0, ge=0, le=2**32-1, strict=True)
+    min_trades: int = Field(default=1, ge=0, le=1_000_000, strict=True)
+
+    @model_validator(mode="after")
+    def check_space(self):
+        targets = [(axis.indicator_id, axis.field) for axis in self.axes]
+        if len(set(targets)) != len(targets):
+            raise ValueError("Duplicate optimization target")
+        if self.method == "grid" and self.cardinality > self.max_trials:
+            raise ValueError("Grid exceeds max_trials; reduce the space or use random search")
+        return self
+
+    @property
+    def cardinality(self) -> int:
+        return prod(len(axis.values) for axis in self.axes)
+
+    def indices(self) -> tuple[int, ...]:
+        if self.method == "grid" or self.cardinality <= self.max_trials:
+            return tuple(range(self.cardinality))
+        # Sample unique mixed-radix indices without materializing the Cartesian product.
+        return tuple(sorted(Random(self.seed).sample(range(self.cardinality), self.max_trials)))
+
+    def values_at(self, index: int) -> tuple[Decimal, ...]:
+        if not 0 <= index < self.cardinality:
+            raise ValueError("Candidate index out of range")
+        result = []
+        for axis in reversed(self.axes):
+            index, digit = divmod(index, len(axis.values))
+            result.append(axis.values[digit])
+        return tuple(reversed(result))
+
+
+class Trial(FrozenModel):
+    index: int
+    values: tuple[Decimal, ...]
+    status: Literal["completed", "invalid", "unranked"]
+    score: Decimal | None = None
+    run_id: str | None = None
+    trade_count: int | None = None
+    final_equity: Decimal | None = None
+    return_pct: Decimal | None = None
+    net_profit: Decimal | None = None
+    profit_factor: Decimal | None = None
+    sharpe_ratio: Decimal | None = None
+    max_drawdown_pct: Decimal | None = None
+    reason: str | None = None
+
+
+class OptimizationResult(FrozenModel):
+    format_version: Literal["1"] = "1"
+    input_id: str
+    template: VisualStrategyDefinition
+    spec: OptimizationSpec
+    trials: tuple[Trial, ...]
+    ranking: tuple[int, ...]  # Candidate indices, best first; no invalid/unranked trials.
+
+
+def _targets(template, spec):
+    indicators = {indicator.id: indicator for indicator in template.indicators}
+    for axis in spec.axes:
+        if axis.indicator_id is not None:
+            indicator = indicators.get(axis.indicator_id)
+            if indicator is None or axis.field not in type(indicator).model_fields:
+                raise ValueError(f"Unknown optimization target: {axis.indicator_id}/{axis.field}")
+
+
+def candidate_definition(template: VisualStrategyDefinition, spec: OptimizationSpec,
+                         index: int) -> VisualStrategyDefinition:
+    """Reconstruct any candidate for a subsequent independent backtest."""
+    _targets(template, spec)
+    payload = deepcopy(template.model_dump(mode="python"))
+    indicators = {indicator["id"]: indicator for indicator in payload["indicators"]}
+    for axis, value in zip(spec.axes, spec.values_at(index), strict=True):
+        target = payload["risk"] if axis.indicator_id is None else indicators[axis.indicator_id]
+        if axis.field in INTEGER_FIELDS:
+            if value != value.to_integral_value():
+                raise ValueError(f"{axis.field} requires an integer")
+            value = int(value)
+        target[axis.field] = value
+    return VisualStrategyDefinition.model_validate(payload)
+
+
+def _check_market(inputs, definition):
+    market = inputs.dataset.instrument.market
+    leverage = definition.risk.leverage
+    if market == "spot" and (definition.short_entry is not None or leverage != 1):
+        raise ValueError("Spot visual strategies support long entries with leverage 1 only")
+    if market == "futures" and leverage != 1:
+        raise ValueError("MOEX futures use contract guarantee margin, not leverage")
+    if leverage > inputs.account_config().max_leverage:
+        raise ValueError("Strategy leverage exceeds account limit")
+
+
+def _trial(inputs, template, spec, index, cancelled):
+    values = spec.values_at(index)
+    try:
+        definition = candidate_definition(template, spec, index)
+        _check_market(inputs, definition)
+    except ValidationError as exc:
+        reason = "; ".join(e["msg"] for e in exc.errors(include_input=False, include_url=False))
+        return Trial(index=index, values=values, status="invalid", reason=reason)
+    except ValueError as exc:
+        return Trial(index=index, values=values, status="invalid", reason=str(exc))
+
+    # Do not hide unexpected execution/data errors as invalid parameter combinations.
+    run = run_visual(inputs, definition, cancelled=cancelled)
+    moex = run.instrument.exchange == Exchange.MOEX
+    with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
+        # Same statistics as build_report, but retain only bounded chart samples.
+        stats = report(run.trades, run.equity_history, inputs.account_config().balance,
+                       252 if moex else 365, "Europe/Moscow" if moex else "UTC",
+                       curve_stride=max(1, len(run.equity_history)))
+    metrics = {key: stats[key] for key in ("return_pct", "max_drawdown_pct", "sharpe_ratio")}
+    metrics.update({key: stats["overall"][key] for key in ("profit_factor", "net_profit")})
+    trade_count = stats["overall"]["trade_count"]
+    score = metrics[spec.objective]
+    reason = None
+    if trade_count < spec.min_trades:
+        reason = "Minimum closed trade count not reached"
+    elif score is None or not score.is_finite():
+        reason = "Objective undefined"
+    return Trial(index=index, values=values, status="unranked" if reason else "completed",
+                 score=None if reason else score, run_id=run.run_id, trade_count=trade_count,
+                 final_equity=stats["final_equity"], reason=reason, **metrics)
+
+
+def optimize_visual(inputs: BacktestInput, template: VisualStrategyDefinition,
+                    spec: OptimizationSpec, *, cancelled: Callable[[], bool] | None = None,
+                    progress: Callable[[int, int], None] | None = None) -> OptimizationResult:
+    """Run sequential independent trials; cancellation raises, with no partial result."""
+    template = VisualStrategyDefinition.model_validate_json(template.model_dump_json())
+    _targets(template, spec)
+    indices = spec.indices()
+    if len(inputs.dataset.candles) * len(indices) > MAX_BAR_EVALUATIONS:
+        raise ValueError("Optimization exceeds candle-evaluation budget")
+    trials = []
+    if progress:
+        progress(0, len(indices))
+    for index in indices:
+        if cancelled and cancelled():
+            raise BacktestCancelled()
+        trials.append(_trial(inputs, template, spec, index, cancelled))
+        if progress:
+            progress(len(trials), len(indices))
+    if cancelled and cancelled():
+        raise BacktestCancelled()
+    eligible = [trial for trial in trials if trial.status == "completed"]
+    # Decimal.copy_negate is exact even under a caller's low-precision decimal context.
+    eligible.sort(key=lambda t: (t.score if spec.objective == "max_drawdown_pct"
+                                 else t.score.copy_negate(), t.index))
+    return OptimizationResult(input_id=inputs.input_id, template=template, spec=spec,
+                              trials=tuple(trials), ranking=tuple(t.index for t in eligible))
