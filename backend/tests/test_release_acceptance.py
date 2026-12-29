@@ -128,3 +128,41 @@ def test_acceptance_fails_on_job_error():
             lambda r:httpx.Response(200,json={"status":"failed","error":"test failed"}))) as client:
         with pytest.raises(RuntimeError,match="test failed"):
             wait(client,"/job",1,done={"completed"},failures={"failed"})
+
+
+def test_readiness_waits_for_backend_and_other_services(monkeypatch):
+    from app.strategies.acceptance import wait_for_services
+    counts={}
+    def respond(r):
+        assert r.method=="GET"
+        path=r.url.path
+        counts[path]=counts.get(path,0)+1
+        if path=="/api/health":
+            if counts[path]==1:
+                raise httpx.ConnectError("Connection refused",request=r)
+            return httpx.Response(200,json={"status":"ok"})
+        if path=="/api/ready":
+            return httpx.Response(503 if counts[path]==1 else 200,json={"status":"ready"})
+        if path=="/api/strategies/capabilities":
+            return httpx.Response(200,json={"python_enabled":counts[path]>1})
+        return httpx.Response(502 if counts[path]==1 else 200,json=[])
+    monkeypatch.setattr("app.strategies.acceptance.sleep",lambda _:None)
+    with httpx.Client(base_url="http://localhost",transport=httpx.MockTransport(respond)) as client:
+        wait_for_services(client,1)
+    assert counts=={"/api/health":5,"/api/ready":4,"/api/strategies/capabilities":3,"/api/python-projects":2}
+
+
+def test_readiness_fails_bounded_on_unavailable_service():
+    from app.strategies.acceptance import wait_for_services
+    with httpx.Client(base_url="http://localhost",transport=httpx.MockTransport(
+            lambda r:httpx.Response(503,json={}))) as client:
+        with pytest.raises(TimeoutError,match=r"Services not ready: /api/health: HTTP 503"):
+            wait_for_services(client,.01)
+
+
+def test_readiness_does_not_retry_incompatible_api():
+    from app.strategies.acceptance import wait_for_services
+    with httpx.Client(base_url="http://localhost",transport=httpx.MockTransport(
+            lambda r:httpx.Response(404))) as client:
+        with pytest.raises(RuntimeError,match="HTTP 404"):
+            wait_for_services(client,1)

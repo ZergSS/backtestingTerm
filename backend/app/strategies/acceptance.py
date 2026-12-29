@@ -79,6 +79,46 @@ def call(client, method, path, *, status=None, **kwargs):
     return response
 
 
+
+def wait_for_services(client, timeout):
+    """Retry read-only probes during Compose startup, never retry project creation."""
+    deadline=monotonic()+timeout
+    previous=None
+    last="No readiness response"
+    probes=(
+        ("/api/health",lambda data:data.get("status")=="ok","Backend unavailable"),
+        ("/api/ready",lambda data:data.get("status")=="ready","Database unavailable"),
+        ("/api/strategies/capabilities",lambda data:data.get("python_enabled") is True,"Broker unavailable"),
+        (PROJECTS,lambda data:True,"Python project service unavailable"),
+    )
+    while monotonic()<deadline:
+        for path,check,message in probes:
+            remaining=deadline-monotonic()
+            if remaining<=0:
+                break
+            try:
+                response=client.get(path,timeout=min(3,remaining))
+            except httpx.TransportError as exc:
+                last=f"{path}: {type(exc).__name__}"
+                break
+            if response.status_code in (502,503,504):
+                last=f"{path}: HTTP {response.status_code}"
+                break
+            if response.status_code!=200:
+                raise RuntimeError(f"Readiness {path}: HTTP {response.status_code}")
+            if not check(response.json()):
+                last=message
+                break
+        else:
+            return
+        if last!=previous:
+            print(f"Waiting for services: {last}",flush=True)
+            previous=last
+        remaining=deadline-monotonic()
+        if remaining>0:
+            sleep(min(1,remaining))
+    raise TimeoutError(f"Services not ready: {last}; inspect docker compose ps and backend/controller logs")
+
 def wait(client, path, timeout, *, state_key="status", done, failures, job_id=None):
     deadline = monotonic() + timeout
     last = None
@@ -190,12 +230,9 @@ def run_optimization(client,payload,engine,timeout,repeat=False):
 def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False):
     name = name or PREFIX + uuid4().hex[:8]
     root = PROJECTS + "/" + name
-    print(f"Acceptance project (retained): {name}", flush=True)
-    require(call(client,"GET","/api/health").json()["status"] == "ok", "Backend unavailable")
-    require(call(client,"GET","/api/ready").json()["status"] == "ready", "Database unavailable")
-    require(call(client,"GET","/api/strategies/capabilities").json().get("python_enabled"), "Broker unavailable")
-    call(client,"GET",PROJECTS)
+    wait_for_services(client,min(timeout,60))
     print("PASS: backend, PostgreSQL, project service and broker availability", flush=True)
+    print(f"Acceptance project (retained): {name}", flush=True)
 
     call(client,"POST",PROJECTS,status=202,json={"name":name,"python":"3.12",
                                                "dependencies":["backtesting>=0.6.5,<0.7"]})
