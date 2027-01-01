@@ -39,3 +39,5 @@
 .hd-intervals{display:flex;flex-wrap:wrap;gap:7px;padding:10px 0;color:#b7c5d7;max-height:200px;overflow:auto}
 .hd-intervals span{padding:4px 7px;background:#253349;border-radius:3px}
 @media(max-width:900px){.hd-filters{grid-template-columns:repeat(2,minmax(0,1fr))}.hd-header{flex-wrap:wrap}.hd-header h2{width:100%}.hd-overlay{padding:4px}}
+
+.hd-transfer{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;margin:12px 0;padding:12px;background:#1a293b;border:1px solid #31425a;border-radius:5px}.hd-transfer label{display:grid;gap:5px}.hd-transfer small{flex:1;min-width:200px;color:#aab8ca}

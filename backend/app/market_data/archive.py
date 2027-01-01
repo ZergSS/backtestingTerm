@@ -256,10 +256,12 @@ class ArchiveStore:
             raise ArchiveIntegrityError("Archive file size outside limits")
         return len(raw), sha256(raw).hexdigest()
 
-    def _read_file(self, key, block_id):
-        path = self.path(block_id)
+    def _read_file(self, key, block_id, *, path=None):
+        path = self.path(block_id) if path is None else path
         try:
-            frame = pl.read_parquet(path)
+            if pl.read_parquet_schema(path) != PARQUET_SCHEMA:
+                raise ValueError("Unexpected archive schema")
+            frame = pl.read_parquet(path, n_rows=ROWS_PER_DAY+1)
             if frame.schema != PARQUET_SCHEMA or not 1 <= frame.height <= ROWS_PER_DAY:
                 raise ValueError("Unexpected archive schema or row count")
             block = validate_day(key, (Candle.model_validate(row) for row in frame.to_dicts()))

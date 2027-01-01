@@ -36,6 +36,8 @@ export function HistoricalDataManager({exchange,market,symbol,onClose,onUseDatas
   const [jobs,setJobs]=useState<Job[]>([]);
   const [datasets,setDatasets]=useState<ArchiveDataset[]>([]);
   const [datasetOffset,setDatasetOffset]=useState(0);
+  const [zipFile,setZipFile]=useState<File|null>(null);
+  const zipInput=useRef<HTMLInputElement>(null);
   const [jobOffset,setJobOffset]=useState(0);
   const [selectedJob,setSelectedJob]=useState<string|null>(null);
   const [jobDays,setJobDays]=useState<JobDay[]>([]);
@@ -73,7 +75,7 @@ export function HistoricalDataManager({exchange,market,symbol,onClose,onUseDatas
     if(busyRef.current)return;
     busyRef.current=true;setBusy(true);setError('');setNotice('');
     try{const msg=await fn();if(msg)setNotice(msg);refresh();}
-    catch(e){setError(errorText(e));}
+    catch(e){setNotice('');setError(errorText(e));}
     finally{busyRef.current=false;setBusy(false);}
   }
   useEffect(()=>{
@@ -138,6 +140,23 @@ export function HistoricalDataManager({exchange,market,symbol,onClose,onUseDatas
       .finally(()=>{if(!c.signal.aborted)setLoading(false);});
     return()=>c.abort();
   },[tab,tick,datasetOffset]);
+  const importDataset=()=>{
+    if(!zipFile)return;
+    const file=zipFile;
+    if(file.size>512*1024**2){setError('Архив превышает 512 МиБ.');return;}
+    if(!window.confirm('Импортировать архив из доверенного источника? Проверка SHA-256 не подтверждает подлинность данных биржи.'))return;
+    void mutate(async()=>{
+      setNotice('Загрузка и проверка ZIP…');
+      const response=await fetch('/api'+root+'/datasets/import',{method:'POST',headers:{'Content-Type':'application/zip'},body:file});
+      const result=await response.json().catch(()=>null);
+      if(!response.ok)throw Error(typeof result?.detail==='string'?result.detail:'HTTP '+response.status);
+      setZipFile(null);if(zipInput.current)zipInput.current.value='';
+      setDatasetOffset(0);
+      return (result.dataset_created?'Набор импортирован: ':'Набор уже существует: ')+result.id+
+        '. Блоков добавлено: '+result.added_blocks+', переиспользовано: '+result.reused_blocks+
+        '. Календарей добавлено: '+result.added_calendars+', переиспользовано: '+result.reused_calendars+'.';
+    });
+  };
   const freezeDataset=()=>{
     if(!apply())return;
     if(!window.confirm('Зафиксировать текущие версии дней в набор? Блоки будут защищены от удаления. Неполные наблюдаемые дни не становятся подтверждённым покрытием.'))return;
@@ -194,8 +213,9 @@ export function HistoricalDataManager({exchange,market,symbol,onClose,onUseDatas
         </>}
       </>}
       {tab==='datasets'&&<><h3>Неизменяемые наборы данных</h3><p className="hd-muted">Набор фиксирует конкретные версии 1m блоков. Дни без блока требуют подтверждённого полностью закрытого календаря. Частичные дни сохраняют реальные пропуски; полнота торговых сессий не гарантируется. Наборы пока не удаляются, закреплённые версии защищены.</p>
-        <button disabled={busy} onClick={freezeDataset}>Создать набор из выбранного периода</button>
-        <div className="hd-table"><table><thead><tr><th>Инструмент</th><th>Период UTC</th><th>ID набора</th><th>Дней с блоками</th><th>Частичных / закрытых</th><th>Свечей</th><th>Действие</th></tr></thead><tbody>{datasets.map(d=><tr key={d.id}><td>{exchangeName(d.instrument.exchange)} / {d.instrument.symbol}</td><td>{d.start_day} — {d.end_day}</td><td><input aria-label="ID набора" readOnly value={d.id} onClick={e=>e.currentTarget.select()} style={{width:140}}/></td><td>{d.block_days}</td><td>{d.partial_days} / {d.closed_days}</td><td>{num(d.row_count)}</td><td><button className="secondary" disabled={busy} onClick={()=>onUseDataset(d)}>На график / Replay</button></td></tr>)}</tbody></table>{!datasets.length&&!loading&&<p>Нет наборов.</p>}</div><Pager offset={datasetOffset} step={50} more={datasets.length===50} onChange={setDatasetOffset}/>
+        <div className="hd-actions"><button disabled={busy} onClick={freezeDataset}>Создать набор из выбранного периода</button></div>
+        <div className="hd-transfer"><label>Импорт набора ZIP (до 512 МиБ)<input ref={zipInput} type="file" accept=".zip,application/zip" disabled={busy} onChange={e=>setZipFile(e.target.files?.[0]??null)}/></label><button disabled={busy||!zipFile} onClick={importDataset}>Импортировать ZIP</button><small>{zipFile&&<>Выбран: {zipFile.name} · {size(zipFile.size)}<br/></>}Только доверенные архивы. Импорт не обращается к бирже и не заменяет существующие блоки.</small></div>
+        <div className="hd-table"><table><thead><tr><th>Инструмент</th><th>Период UTC</th><th>ID набора</th><th>Дней с блоками</th><th>Частичных / закрытых</th><th>Свечей</th><th>Действие</th></tr></thead><tbody>{datasets.map(d=><tr key={d.id}><td>{exchangeName(d.instrument.exchange)} / {d.instrument.symbol}</td><td>{d.start_day} — {d.end_day}</td><td><input aria-label="ID набора" readOnly value={d.id} onClick={e=>e.currentTarget.select()} style={{width:140}}/></td><td>{d.block_days}</td><td>{d.partial_days} / {d.closed_days}</td><td>{num(d.row_count)}</td><td><div className="hd-actions"><button className="secondary" disabled={busy} onClick={()=>onUseDataset(d)}>На график / Replay</button><button className="secondary" disabled={busy} onClick={()=>window.open('/api'+root+'/datasets/'+d.id+'/export','_blank','noopener')}>Скачать ZIP</button></div></td></tr>)}</tbody></table>{!datasets.length&&!loading&&<p>Нет наборов.</p>}</div><Pager offset={datasetOffset} step={50} more={datasets.length===50} onChange={setDatasetOffset}/>
       </>}
       {tab==='calendar'&&<div className="hd-calendar"><h3>Подтверждённый оператором календарь</h3><p>Укажите все торговые сессии выбранного UTC-дня. Пустое поле сессий означает полностью закрытый день. Не сохраняйте неполные или неизвестные расписания.</p><label>День UTC<DateTimeField dateOnly value={calendarDay} max={yesterday} onChange={v=>{setCalendarDay(v);setConfirmed(false);}}/></label><label>Сессии (по одной на строку, например 07:00–15:50)<textarea rows={5} value={sessions} onChange={e=>{setSessions(e.target.value);setConfirmed(false);}}/></label><label>Источник расписания<input maxLength={500} value={source} onChange={e=>{setSource(e.target.value);setConfirmed(false);}} placeholder="Документ, ссылка или описание источника"/></label><label>Примечание<input maxLength={100} value={calendarLabel} onChange={e=>{setCalendarLabel(e.target.value);setConfirmed(false);}}/></label><label className="hd-check"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/> Подтверждаю полноту расписания для данного инструмента и дня</label><button disabled={busy||!confirmed} onClick={publishCalendar}>Сохранить версию календаря</button></div>}
       {loading&&(tab==='archive'||tab==='quality'||tab==='datasets')&&<p role="status">Загрузка данных архива…</p>}
