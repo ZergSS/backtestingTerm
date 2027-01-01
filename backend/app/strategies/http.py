@@ -192,6 +192,12 @@ def optimization_job(row):
     row=dict(row)
     row["processed_trials"]=row.pop("processed_bars")
     row["total_trials"]=row.pop("total_bars")
+    done,total=row["processed_trials"],row["total_trials"]
+    elapsed=row["research_elapsed_ms"]
+    # Remaining active computation, not a predicted wall-clock finish time.
+    row["eta_seconds"]=(round(elapsed*(total-done)/done/1000)
+        if row["resumable"] and done and total is not None and total>=done
+        and row["status"] in ("running","paused","queued") else None)
     return row
 
 
@@ -215,6 +221,22 @@ async def get_optimization(request:Request,key:str):
 @router.post("/optimizations/{key}/cancel")
 async def cancel_optimization(request:Request,key:str):
     return optimization_job(await call(service(request).cancel(key,kind="optimization")))
+
+
+@router.post("/optimizations/{key}/pause")
+async def pause_optimization(request:Request,key:str):
+    return optimization_job(await call(service(request).pause(key)))
+
+
+@router.post("/optimizations/{key}/resume")
+async def resume_optimization(request:Request,key:str):
+    return optimization_job(await call(service(request).resume(key)))
+
+
+@router.get("/optimizations/{key}/checkpoint")
+async def optimization_checkpoint(request:Request,key:str,limit:int=Query(20,ge=1,le=100),
+                                  offset:int=Query(0,ge=0)):
+    return await call(service(request).store.recent_trials(key,limit,offset))
 
 
 @router.get("/optimizations/{key}/report")

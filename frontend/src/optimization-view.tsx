@@ -9,7 +9,7 @@ import {metricLabels} from './metric-labels';
 import {availableTargets,axisLabel,defaultHoldout,isActive,makeOptimizationRequest,makePythonOptimizationRequest,MAX_AXES,MAX_BAR_EVALUATIONS,newAxis,newForm,objectives,rankedTrials,targetKey,type AxisInput,type Method,type Objective,type OptimizationForm,type OptimizationJob,type OptimizationReport,type Trial} from './optimization-model';
 import type {Definition,Draft,Scenario} from './strategy-model';
 
-const stateLabels:Record<string,string>={queued:'В очереди',preparing:'Загрузка истории',running:'Расчёт',reporting:'Отчёт',completed:'Готово',failed:'Ошибка',cancelled:'Отменён'};
+const stateLabels:Record<string,string>={queued:'В очереди',preparing:'Загрузка истории',running:'Расчёт',reporting:'Отчёт',completed:'Готово',failed:'Ошибка',cancelled:'Отменён',paused:'Пауза'};
 const trialLabels:Record<Trial['status'],string>={completed:'Готово',invalid:'Недопустимый',unranked:'Вне рейтинга'};
 const methodLabels={grid:'Полный перебор (Grid Search)',random:'Случайный поиск (Random Search)'};
 const metricColumns=['return_pct','net_profit','max_drawdown_pct','profit_factor','sharpe_ratio','trade_count','final_equity'] as const;
@@ -120,6 +120,7 @@ export function OptimizationView(props:Props){
   const [onlySelected,setOnlySelected]=useState(false);
   const [job,setJob]=useState<OptimizationJob|null>(null);
   const [loaded,setLoaded]=useState<{id:string;report:OptimizationReport}|null>(null);
+  const [checkpoint,setCheckpoint]=useState<{id:string;trials:Trial[]}|null>(null);
   const [listError,setListError]=useState('');
   const [jobError,setJobError]=useState('');
   const [actionError,setActionError]=useState<{area:'builder'|'result';message:string}|null>(null);
@@ -140,7 +141,7 @@ export function OptimizationView(props:Props){
     void poll();return()=>{stopped=true;c.abort();window.clearTimeout(timer);};
   },[filter,offset,refresh,setSelectedId]);
   useEffect(()=>{
-    setJob(null);setLoaded(null);setJobError('');
+    setJob(null);setLoaded(null);setCheckpoint(null);setJobError('');
     if(!selectedId)return;
     let stopped=false;let timer:number|undefined;const c=new AbortController();
     const poll=async()=>{try{
@@ -149,7 +150,13 @@ export function OptimizationView(props:Props){
       if(data.status==='completed'){
         const report=await api<OptimizationReport>('/optimizations/'+selectedId+'/report','GET',undefined,c.signal);
         if(!stopped)setLoaded({id:selectedId,report});
-      }else if(isActive(data))timer=window.setTimeout(poll,800);
+      }else{
+        if(data.resumable&&data.processed_trials>0){
+          const trials=await api<Trial[]>('/optimizations/'+selectedId+'/checkpoint?limit=20','GET',undefined,c.signal);
+          if(!stopped)setCheckpoint({id:selectedId,trials});
+        }
+        if(!stopped&&(isActive(data)||data.status==="paused"))timer=window.setTimeout(poll,isActive(data)?800:2500);
+      }
     }catch(e){if(!stopped){setJobError(errorText(e));timer=window.setTimeout(poll,4000);}}};
     void poll();return()=>{stopped=true;c.abort();window.clearTimeout(timer);};
   },[selectedId,refresh]);
@@ -163,6 +170,13 @@ export function OptimizationView(props:Props){
     void action(async()=>{
       const next=await api<{id:string;revision:number}>('/optimizations/'+current.id+'/trials/'+index+'/save'+(windowIndex==null?'':'?window='+windowIndex),'POST',{expected_revision:current.revision});
       if(mounted.current){setSavedNotice('Сохранена версия v'+next.revision+'.');const active=latestSelection.current;if(active.strategyId===next.id&&active.version===current.revision&&!active.dirty)onSaved(next.id,next.revision);}
+    });
+  }
+  function control(operation:"pause"|"resume"|"cancel"){
+    if(!current)return;
+    void action(async()=>{
+      const next=await api<OptimizationJob>('/optimizations/'+current.id+'/'+operation,'POST');
+      if(mounted.current){setJob(next);setRefresh(r=>r+1);}
     });
   }
   function launch(plan:Plan){void action(async()=>{
@@ -187,11 +201,19 @@ export function OptimizationView(props:Props){
     {current&&<section ref={resultRef} className="sw-opt-result">
       <div className="sw-row"><h3>{report?.template.name??strategyNames[current.strategy_id]??current.strategy_id.slice(0,8)} · v{current.revision} · {current.request.instrument.symbol}</h3><span className={'sw-status '+current.status}>{stateLabels[current.status]??current.status}</span></div>
       <p className="sw-note">{current.request.instrument.exchange.toUpperCase()} / {current.request.instrument.market} · {when(current.request.start)} — {when(current.request.end)} UTC · {methodLabels[current.optimization_spec.method]} · {metricLabels[current.optimization_spec.objective]}</p>
-      <div className="sw-row"><span>{current.processed_trials} / {current.total_trials??'…'} испытаний{current.cancel_requested?' · отмена запрошена':''}</span>{isActive(current)&&<button className="secondary" disabled={locked||current.cancel_requested} onClick={()=>void action(async()=>{
-        const next=await api<OptimizationJob>('/optimizations/'+current.id+'/cancel','POST');
-        if(mounted.current){setJob(next);setRefresh(r=>r+1);}
-      })}>Отменить оптимизацию</button>}</div>
-      {isActive(current)&&<progress max={current.total_trials??1} value={current.total_trials?current.processed_trials:undefined}/>}
+      <div className="sw-row"><span>{current.processed_trials} / {current.total_trials??'…'} испытаний{current.cancel_requested?' · отмена запрошена':current.pause_requested?' · пауза запрошена':''}</span>
+        {current.resumable&&["queued","preparing","running"].includes(current.status)&&<button className="secondary" disabled={locked||current.cancel_requested||current.pause_requested} onClick={()=>control("pause")}>Приостановить</button>}
+        {current.resumable&&current.status==="paused"&&<button disabled={locked||current.cancel_requested} onClick={()=>control("resume")}>Продолжить</button>}
+        {(isActive(current)||current.status==="paused")&&<button className="secondary" disabled={locked||current.cancel_requested} onClick={()=>control("cancel")}>Отменить оптимизацию</button>}
+      </div>
+      {(isActive(current)||current.status==="paused")&&<progress max={current.total_trials??1} value={current.total_trials?current.processed_trials:undefined}/>}
+      {current.resumable&&current.status!=="completed"&&<p className="sw-note">Завершённые испытания сохранены. Пауза не прерывает текущий кандидат; при подготовке сначала сохраняется история. {current.eta_seconds!=null&&<>Оценка оставшихся вычислений: {Math.ceil(current.eta_seconds/60)} мин. (без очереди и пауз).</>}</p>}
+      {current.status!=="completed"&&checkpoint?.id===current.id&&checkpoint.trials.length>0&&<section>
+        <h3>Сохранённые испытания (последние {checkpoint.trials.length})</h3>
+        <div className="sw-table-wrap"><table><thead><tr><th>Комбинация</th><th>Доходность, %</th><th>Просадка, %</th><th>Profit Factor</th><th>Сделок</th></tr></thead>
+          <tbody>{checkpoint.trials.map(t=><tr key={t.index}><td>{t.values.map((v,i)=>current.optimization_spec.axes[i].field+"="+v).join("; ")}</td><td>{format(t.return_pct)}</td><td>{format(t.max_drawdown_pct)}</td><td>{format(t.profit_factor)}</td><td>{format(t.trade_count)}</td></tr>)}</tbody>
+        </table></div><p className="sw-note">Итоговый рейтинг и сохранение кандидата доступны после завершения всего исследования.</p>
+      </section>}
       {current.error&&<p className="sw-error" role="alert">{current.error}</p>}{actionError?.area==='result'&&<p className="sw-error" role="alert">{actionError.message}</p>}
       {current.status==='completed'&&<><div className="sw-exports">{['report','input'].map(k=><a key={k} href={'/api/optimizations/'+current.id+'/export/'+k} download>{k}.json</a>)}</div>
         {!report&&!jobError&&<p>Загрузка результатов…</p>}

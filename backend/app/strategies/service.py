@@ -21,8 +21,8 @@ from app.strategies.isolated.protocol import SandboxError
 from app.strategies.isolated.environment_registry import read_registry, registry_path
 from app.strategies.store import Conflict, NotFound, StrategyStore
 from app.strategies.optimization import (OptimizationSpec, PythonOptimizationSpec,
-                                         candidate_definition, optimize_visual, split_inputs, slice_input)
-from app.strategies.python_optimization import RESULT_ADAPTER, optimize_python
+                                         candidate_definition, optimize_visual, split_inputs, slice_input, Trial)
+from app.strategies.python_optimization import RESULT_ADAPTER, optimize_python, ResearchPaused
 from app.strategies.walk_forward import progress_total
 from app.strategies.visual import VisualStrategyDefinition, run_visual
 
@@ -72,6 +72,7 @@ class StrategyService:
         self.worker:asyncio.Task | None=None
         self.current_id=None
         self.cancel_event:Event | None=None
+        self.pause_event:Event | None=None
         self.preparation:asyncio.Task | None=None
         self.processed=0
 
@@ -188,6 +189,20 @@ class StrategyService:
         self.wake.set()
         return row
 
+    async def pause(self,key):
+        row=await self.store.request_pause(key)
+        if key==self.current_id and self.pause_event:
+            self.pause_event.set()
+        self.wake.set()
+        return row
+
+    async def resume(self,key):
+        if not self.python_available():
+            raise Conflict("Python isolated runner broker unavailable; resume after it is ready")
+        row=await self.store.resume(key,self.capacity)
+        self.wake.set()
+        return row
+
     async def _wait(self,timeout=1.0):
         try: await asyncio.wait_for(self.wake.wait(),timeout)
         except TimeoutError: pass
@@ -216,14 +231,21 @@ class StrategyService:
 
     async def _require_transition(self,key,ok,event):
         if ok: return
-        if event.is_set() or (await self.store.get_run(key,kind=None))["cancel_requested"]:
+        row=await self.store.get_run(key,kind=None)
+        if event.is_set() or row["cancel_requested"]:
             raise BacktestCancelled()
+        if row["resumable"] and row["pause_requested"]:
+            raise ResearchPaused()
         raise RuntimeError("Unexpected backtest job state")
 
     async def _execute(self,row):
         key=row["id"]
         self.current_id=key
         event=self.cancel_event=Event()
+        pause=self.pause_event=Event()
+        resumable=row["resumable"]
+        state=None
+        previous_trials=()
         self.processed=0
         try:
             if self.stopping: raise BacktestCancelled()
@@ -250,7 +272,15 @@ class StrategyService:
                     raise ValueError("30s signals require 30s base history")
             else:
                 definition=VisualStrategyDefinition.model_validate(row["draft"]["definition"])
-            if selection:
+            if resumable:
+                state,previous_trials=await self.store.checkpoint_state(key)
+                previous_trials=tuple(Trial.model_validate(t) for t in previous_trials)
+                self.processed=len(previous_trials)
+            if resumable and state["input_gzip"] is not None:
+                # The input was already committed before the first candidate. Never refetch on resume.
+                snapshot=state["input_gzip"]
+                inputs=await asyncio.to_thread(lambda: BacktestInput.model_validate_json(gzip.decompress(snapshot)))
+            elif selection:
                 # Replay the exact frozen dataset and candidate from the completed
                 # optimization; never fetch market history again.
                 source_key=selection["optimization_id"]
@@ -303,11 +333,26 @@ class StrategyService:
             await self._require_transition(key,await self.store.transition(
                 key,"preparing","running",input_gzip=snapshot,total_bars=total),event)
             del snapshot
+            if state is not None:
+                # Avoid retaining the compressed input for the entire sweep.
+                state.pop("input_gzip",None)
+            if resumable and (pause.is_set() or (await self.store.get_run(key,kind=None))["pause_requested"]):
+                raise ResearchPaused()
             def progress(n): self.processed=n
             if optimization:
                 if python:
+                    options={}
+                    if resumable:
+                        loop=asyncio.get_running_loop()
+                        def persist(ordinal,trial,identity,elapsed_ms):
+                            # Wait for the short DB transaction before starting another sandbox.
+                            return asyncio.run_coroutine_threadsafe(
+                                self.store.save_trial(key,ordinal,trial,identity,elapsed_ms),loop).result()
+                        options=dict(checkpoint=persist,resume_trials=previous_trials,
+                            resume_identity=state["checkpoint_identity"],elapsed_ms=state["research_elapsed_ms"],
+                            pause_requested=pause.is_set)
                     work=asyncio.to_thread(optimize_python,inputs,definition,spec,broker_socket=self.broker_socket,
-                                           cancelled=event.is_set,progress=lambda n,_:progress(n))
+                                           cancelled=event.is_set,progress=lambda n,_:progress(n),**options)
                 else:
                     work=asyncio.to_thread(optimize_visual,inputs,definition,spec,
                                            cancelled=event.is_set,progress=lambda n,_:progress(n))
@@ -334,12 +379,15 @@ class StrategyService:
                 saved=0
                 while not task.done():
                     await asyncio.wait({task},timeout=.25)
-                    if self.processed!=saved:
+                    if not resumable and self.processed!=saved:
                         await self.store.progress(key,self.processed)
                         saved=self.processed
                     # Also honor cancellation persisted by another API process.
-                    if (await self.store.get_run(key,kind=None))["cancel_requested"]:
+                    current=await self.store.get_run(key,kind=None)
+                    if current["cancel_requested"]:
                         event.set()
+                    if resumable and current["pause_requested"]:
+                        pause.set()
                 result=task.result()
                 del inputs
             except BaseException:
@@ -389,8 +437,14 @@ class StrategyService:
             if event.is_set(): raise BacktestCancelled()
             await self._require_transition(key,await self.store.complete(
                 key,summary,report,exports,processed),event)
+        except ResearchPaused:
+            await self.store.finish_paused(key)
         except BacktestCancelled:
-            await self.store.finish_error(key,"Cancelled",cancelled=True)
+            if resumable and self.stopping:
+                # finish_paused gives explicit user cancellation precedence.
+                await self.store.finish_paused(key)
+            else:
+                await self.store.finish_error(key,"Cancelled",cancelled=True)
         except (SQLAlchemyError,OSError):
             raise
         except Exception as exc:
@@ -406,4 +460,5 @@ class StrategyService:
         finally:
             self.preparation=None
             self.cancel_event=None
+            self.pause_event=None
             self.current_id=None

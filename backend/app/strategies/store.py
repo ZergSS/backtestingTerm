@@ -9,6 +9,7 @@ from uuid import uuid4
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 
+from app.backtest.runner import BacktestCancelled
 from app.strategies.models import RunRequest, StrategyDraft
 from app.strategies.optimization import OptimizationSpec, PythonOptimizationSpec, validate_targets
 
@@ -39,6 +40,10 @@ runs=sa.Table("strategy_runs",metadata,
     sa.Column("created_at",sa.DateTime(timezone=True),nullable=False),
     sa.Column("updated_at",sa.DateTime(timezone=True),nullable=False),
     sa.Column("cancel_requested",sa.Boolean,nullable=False,server_default=sa.false()),
+    sa.Column("resumable",sa.Boolean,nullable=False,server_default=sa.false()),
+    sa.Column("pause_requested",sa.Boolean,nullable=False,server_default=sa.false()),
+    sa.Column("research_elapsed_ms",sa.BigInteger,nullable=False,server_default="0"),
+    sa.Column("checkpoint_identity",json_type),
     sa.Column("processed_bars",sa.Integer,nullable=False,server_default="0"),
     sa.Column("total_bars",sa.Integer,nullable=True),
     sa.Column("error",sa.String(2000),nullable=True),
@@ -46,18 +51,26 @@ runs=sa.Table("strategy_runs",metadata,
     sa.Column("input_gzip",sa.LargeBinary,nullable=True),
     sa.Column("report_gzip",sa.LargeBinary,nullable=True),
     sa.ForeignKeyConstraint(["strategy_id","revision"],["strategy_revisions.strategy_id","strategy_revisions.revision"]),
-    sa.CheckConstraint("status IN ('queued','preparing','running','reporting','completed','failed','cancelled')",
+    sa.CheckConstraint("status IN ('queued','preparing','running','reporting','completed','failed','cancelled','paused')",
                        name="ck_strategy_run_status"),
     sa.CheckConstraint("job_kind IN ('backtest','optimization')",name="ck_strategy_run_kind"))
 exports=sa.Table("strategy_run_exports",metadata,
     sa.Column("run_id",sa.String(32),sa.ForeignKey("strategy_runs.id"),primary_key=True),
     sa.Column("kind",sa.String(20),primary_key=True),
     sa.Column("payload_gzip",sa.LargeBinary,nullable=False))
+checkpoints=sa.Table("strategy_trial_checkpoints",metadata,
+    sa.Column("run_id",sa.String(32),sa.ForeignKey("strategy_runs.id"),primary_key=True),
+    sa.Column("ordinal",sa.Integer,primary_key=True),
+    sa.Column("candidate_index",sa.BigInteger,nullable=False),
+    sa.Column("payload",json_type,nullable=False),
+    sa.Column("created_at",sa.DateTime(timezone=True),nullable=False),
+    sa.UniqueConstraint("run_id","candidate_index",name="uq_strategy_checkpoint_candidate"))
 sa.Index("ix_strategy_runs_status_created",runs.c.status,runs.c.created_at)
 sa.Index("ix_strategy_runs_strategy_created",runs.c.strategy_id,runs.c.created_at)
 
 ACTIVE=("queued","preparing","running","reporting")
 WORKING=ACTIVE[1:]
+UNFINISHED=(*ACTIVE,"paused")
 RUN_FIELDS=tuple(c for c in runs.c if c.name not in ("input_gzip","report_gzip"))
 
 
@@ -146,8 +159,10 @@ class StrategyStore:
             if row is None: raise NotFound("Strategy not found")
             if not row[0]: raise Conflict("Archive the strategy before permanent deletion")
             active=(await conn.execute(sa.select(sa.func.count()).select_from(runs)
-                .where(runs.c.strategy_id==key,runs.c.status.in_(ACTIVE)))).scalar_one()
+                .where(runs.c.strategy_id==key,runs.c.status.in_(UNFINISHED)))).scalar_one()
             if active: raise Conflict("Cancel or finish active backtests or optimizations before deletion")
+            await conn.execute(checkpoints.delete().where(checkpoints.c.run_id.in_(
+                sa.select(runs.c.id).where(runs.c.strategy_id==key))))
             await conn.execute(exports.delete().where(exports.c.run_id.in_(
                 sa.select(runs.c.id).where(runs.c.strategy_id==key))))
             await conn.execute(runs.delete().where(runs.c.strategy_id==key))
@@ -220,6 +235,8 @@ class StrategyStore:
                 job_kind="optimization" if optimization is not None else "backtest",
                 optimization_spec=optimization.model_dump(mode="json") if optimization is not None else None,
                 selection=selection,
+                resumable=(isinstance(optimization,PythonOptimizationSpec) and optimization.optimizer=="platform"
+                           and optimization.walk_forward is None and optimization.holdout_start is None),
                 created_at=stamp,updated_at=stamp,cancel_requested=False,processed_bars=0,
                 total_bars=len(optimization.indices()) if optimization is not None else None))
         return await self.get_run(key,kind="optimization" if optimization is not None else "backtest")
@@ -256,14 +273,19 @@ class StrategyStore:
         """One worker per local deployment; queued jobs survive restart."""
         async with self.engine.begin() as conn:
             await conn.execute(runs.update().where(runs.c.status.in_(WORKING),
-                runs.c.cancel_requested==True).values(status="cancelled",updated_at=now()))
+                runs.c.cancel_requested==True).values(status="cancelled",pause_requested=False,updated_at=now()))
+            # Keep completed trials and the frozen input. An in-flight trial may be retried.
+            await conn.execute(runs.update().where(runs.c.status.in_(WORKING),
+                runs.c.resumable==True).values(status="paused",pause_requested=False,error=None,updated_at=now()))
             await conn.execute(runs.update().where(runs.c.status.in_(WORKING)).values(
                 status="failed",error="Worker restarted before run completed; submit a new run",updated_at=now()))
 
     async def transition(self,key,expected,status,**values):
         async with self.engine.begin() as conn:
-            result=await conn.execute(runs.update().where(runs.c.id==key,runs.c.status==expected,
-                runs.c.cancel_requested==False).values(status=status,updated_at=now(),**values))
+            query=runs.update().where(runs.c.id==key,runs.c.status==expected,runs.c.cancel_requested==False)
+            if status=="reporting":
+                query=query.where(runs.c.pause_requested==False)
+            result=await conn.execute(query.values(status=status,updated_at=now(),**values))
             return result.rowcount==1
 
     async def complete(self,key,summary,report_gzip,csv_gzip,processed):
@@ -290,7 +312,7 @@ class StrategyStore:
             if not row or row["status"] not in WORKING: return
             cancelled=cancelled or row["cancel_requested"]
             await conn.execute(runs.update().where(runs.c.id==key).values(
-                status="cancelled" if cancelled else "failed",error=None if cancelled else error[:2000],
+                status="cancelled" if cancelled else "failed",pause_requested=False,error=None if cancelled else error[:2000],
                 updated_at=now()))
 
     async def request_cancel(self,key,*,kind="backtest"):
@@ -298,11 +320,88 @@ class StrategyStore:
             row=(await conn.execute(sa.select(runs.c.status).where(runs.c.id==key,runs.c.job_kind==kind)
                                     .with_for_update())).scalar_one_or_none()
             if row is None: raise NotFound("Run not found")
-            if row not in ACTIVE: raise Conflict("Run already finished")
-            values=dict(cancel_requested=True,updated_at=now())
-            if row=="queued": values["status"]="cancelled"
+            if row not in UNFINISHED: raise Conflict("Run already finished")
+            values=dict(cancel_requested=True,pause_requested=False,updated_at=now())
+            if row in ("queued","paused"): values["status"]="cancelled"
             await conn.execute(runs.update().where(runs.c.id==key).values(**values))
         return await self.get_run(key,kind=kind)
+
+    async def request_pause(self,key):
+        async with self.engine.begin() as conn:
+            row=(await conn.execute(sa.select(runs.c.status,runs.c.resumable,runs.c.cancel_requested)
+                .where(runs.c.id==key,runs.c.job_kind=="optimization").with_for_update())).mappings().one_or_none()
+            if row is None: raise NotFound("Run not found")
+            if not row["resumable"]: raise Conflict("This optimization does not support checkpoints")
+            if row["cancel_requested"] or row["status"] not in ("queued","preparing","running","paused"):
+                raise Conflict("Optimization cannot be paused in this state")
+            if row["status"]!="paused":
+                values=dict(pause_requested=True,updated_at=now())
+                if row["status"]=="queued": values.update(status="paused",pause_requested=False)
+                await conn.execute(runs.update().where(runs.c.id==key).values(**values))
+        return await self.get_run(key,kind="optimization")
+
+    async def resume(self,key,capacity):
+        async with self.engine.begin() as conn:
+            if conn.dialect.name=="postgresql":
+                await conn.execute(sa.text("SELECT pg_advisory_xact_lock(68130271)"))
+            row=(await conn.execute(sa.select(runs.c.status,runs.c.resumable,runs.c.cancel_requested)
+                .where(runs.c.id==key,runs.c.job_kind=="optimization").with_for_update())).mappings().one_or_none()
+            if row is None: raise NotFound("Run not found")
+            if not row["resumable"] or row["status"]!="paused" or row["cancel_requested"]:
+                raise Conflict("Only paused optimization can be resumed")
+            count=(await conn.execute(sa.select(sa.func.count()).select_from(runs)
+                .where(runs.c.status.in_(ACTIVE)))).scalar_one()
+            if count>=capacity: raise QueueFull("Backtest/optimization queue is full")
+            await conn.execute(runs.update().where(runs.c.id==key).values(
+                status="queued",pause_requested=False,error=None,updated_at=now()))
+        return await self.get_run(key,kind="optimization")
+
+    async def finish_paused(self,key):
+        async with self.engine.begin() as conn:
+            row=(await conn.execute(sa.select(runs.c.status,runs.c.resumable,runs.c.cancel_requested)
+                .where(runs.c.id==key).with_for_update())).mappings().one_or_none()
+            if not row or not row["resumable"] or row["status"] not in WORKING: return
+            await conn.execute(runs.update().where(runs.c.id==key).values(
+                status="cancelled" if row["cancel_requested"] else "paused",
+                pause_requested=False,error=None,updated_at=now()))
+
+    async def checkpoint_state(self,key):
+        # Only the single claimed worker uses the full snapshot.
+        async with self.engine.connect() as conn:
+            row=(await conn.execute(sa.select(runs.c.input_gzip,runs.c.checkpoint_identity,
+                runs.c.research_elapsed_ms,runs.c.processed_bars).where(runs.c.id==key,runs.c.resumable==True)
+                )).mappings().one_or_none()
+            if row is None: raise Conflict("Checkpoint unavailable")
+            trials=(await conn.execute(sa.select(checkpoints.c.payload).where(checkpoints.c.run_id==key)
+                .order_by(checkpoints.c.ordinal))).scalars().all()
+            if len(trials)!=row["processed_bars"] or (trials and (row["input_gzip"] is None or row["checkpoint_identity"] is None)):
+                raise ValueError("Incomplete optimization checkpoint")
+            return dict(row),tuple(trials)
+
+    async def save_trial(self,key,ordinal,trial,identity,elapsed_ms):
+        async with self.engine.begin() as conn:
+            row=(await conn.execute(sa.select(runs.c.status,runs.c.resumable,runs.c.processed_bars,
+                runs.c.total_bars,runs.c.cancel_requested,runs.c.pause_requested,runs.c.checkpoint_identity,
+                runs.c.research_elapsed_ms).where(runs.c.id==key).with_for_update())).mappings().one_or_none()
+            if row and row["cancel_requested"]: raise BacktestCancelled()
+            if not row or not row["resumable"] or row["status"]!="running" or ordinal!=row["processed_bars"] or ordinal>=row["total_bars"]:
+                raise ValueError("Unexpected optimization checkpoint position")
+            if row["checkpoint_identity"] is not None and row["checkpoint_identity"]!=identity:
+                raise ValueError("Research runner or frozen input changed; cannot combine trials")
+            if elapsed_ms<row["research_elapsed_ms"]: raise ValueError("Research time went backwards")
+            await conn.execute(checkpoints.insert().values(run_id=key,ordinal=ordinal,
+                candidate_index=trial.index,payload=trial.model_dump(mode="json"),created_at=now()))
+            await conn.execute(runs.update().where(runs.c.id==key).values(processed_bars=ordinal+1,
+                checkpoint_identity=identity,research_elapsed_ms=elapsed_ms,updated_at=now()))
+            return row["pause_requested"]
+
+    async def recent_trials(self,key,limit=20,offset=0):
+        job=await self.get_run(key,kind="optimization")
+        if not job["resumable"]: raise Conflict("This optimization does not support checkpoints")
+        async with self.engine.connect() as conn:
+            rows=(await conn.execute(sa.select(checkpoints.c.payload).where(checkpoints.c.run_id==key)
+                .order_by(checkpoints.c.ordinal.desc()).limit(limit).offset(offset))).scalars().all()
+        return list(rows)
 
     async def artifact(self,key,kind,*,job_kind="backtest"):
         if kind.startswith("csv:") or kind=="preview":

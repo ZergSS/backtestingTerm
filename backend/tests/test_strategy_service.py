@@ -683,7 +683,7 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
         def runner(inputs,source,**kwargs):
             seen.append(kwargs["parameters"])
             return run_strategy(inputs,SignalStrategy,signal_timeframe=kwargs["signal_timeframe"],
-                strategy_spec=StrategySpec.from_parameters("isolated-python","1",kwargs["parameters"]),
+                strategy_spec=StrategySpec.from_parameters("isolated-python","1",{"image_id":"sha256:"+"a"*64,"parameters":kwargs["parameters"]}),
                 cancelled=kwargs["cancelled"])
         app=FastAPI();app.state.strategy_service=self.service;app.include_router(router)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
