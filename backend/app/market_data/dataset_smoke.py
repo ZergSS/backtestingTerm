@@ -58,9 +58,11 @@ def check(client, exchange, day, timeout):
            "start": start.isoformat(), "end": end.isoformat(), "warmup_start": start.isoformat(),
            "config": config, "archive_dataset_id": dataset_id}
     reports = []
+    backtest_ids = []
     for _ in range(2):
         job = call(client, "POST", "/api/backtests", json=run)
         path = "/api/backtests/"+job["id"]
+        backtest_ids.append(job["id"])
         wait(client, path, timeout)
         reports.append(call(client, "GET", path+"/report"))
     assert reports[0] == reports[1], "Repeated frozen report changed"
@@ -68,6 +70,7 @@ def check(client, exchange, day, timeout):
     job = call(client, "POST", "/api/optimizations", json={"run": run, "spec": spec})
     path = "/api/optimizations/"+job["id"]
     wait(client, path, timeout)
+    optimization_id = job["id"]
     optimization = call(client, "GET", path+"/report")
     assert optimization["input_id"] == reports[0]["metadata"]["input_id"]
     assert len(optimization["trials"]) == 2
@@ -90,6 +93,7 @@ def check(client, exchange, day, timeout):
         client.delete(path).raise_for_status()
     print(f"PASS: {exchange}/{instrument['symbol']}; {count} candles; archive set={dataset_id}; "
           f"input={optimization['input_id']}; chart, Replay, repeated Backtest and optimization; no real orders")
+    return {"dataset_id": dataset_id, "backtest_ids": backtest_ids, "optimization_id": optimization_id}
 
 
 def main():

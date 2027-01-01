@@ -10,3 +10,5 @@ dist/
 
 certs/*
 !certs/.gitkeep
+
+/v012-acceptance-receipt.json

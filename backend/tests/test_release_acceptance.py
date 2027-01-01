@@ -264,17 +264,19 @@ def test_published_replay_acceptance_contract(engine, mismatch):
     assert deleted
 
 
-def test_replay_matrix_cli_waits_before_all_four_checks(monkeypatch):
+@pytest.mark.parametrize("offline", [False, True])
+def test_replay_matrix_cli_waits_before_all_four_checks(monkeypatch, offline):
     from benchmarks import replay_visual_api_smoke as smoke
     seen = []
     def ready(client, timeout, **kwargs):
         assert kwargs == {"require_python": True, "require_projects": False, "require_replay": True}
         seen.append("ready")
-    def check(client, exchange, day, timeout, kind):
+    def check(client, exchange, day, timeout, kind, archived):
+        assert archived is offline
         assert day == date(2025, 12, 1)
         seen.append((kind, exchange))
     monkeypatch.setattr(smoke, "wait_for_services", ready)
     monkeypatch.setattr(smoke, "check", check)
-    monkeypatch.setattr("sys.argv", ["smoke", "--kind", "both", "--exchange", "both"])
+    monkeypatch.setattr("sys.argv", ["smoke", "--kind", "both", "--exchange", "both"] + (["--offline"] if offline else []))
     smoke.main()
     assert seen == ["ready", ("visual", "moex"), ("visual", "bybit"), ("python", "moex"), ("python", "bybit")]
