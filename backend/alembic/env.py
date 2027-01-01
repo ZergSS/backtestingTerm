@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.config import Settings
 from app.strategies.store import metadata
 from app.market_data.archive import metadata as archive_metadata
+import app.market_data.archive_jobs  # register archive job tables
 
 
 def migrate(connection):

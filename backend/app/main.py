@@ -28,6 +28,8 @@ from app.cache.candles import CandleCache
 from app.cache.parquet import ParquetCache
 from app.market_data.loader import HistoryLoader
 from app.market_data.archive import ArchiveStore
+from app.market_data.archive_jobs import DownloadStore, DownloadService
+from app.market_data.archive_http import router as archive_router
 from app.models.market import Exchange, Timeframe
 from app.providers.base import ProviderError
 from app.providers.bybit import BybitProvider
@@ -68,10 +70,18 @@ async def lifespan(app: FastAPI):
         manager_socket=os.getenv("STRATEGY_MANAGER_SOCKET"),
     )
     app.state.strategy_service.start()
+    app.state.archive_downloads = None
+    if app.state.market_archive is not None:
+        app.state.archive_downloads = DownloadService(
+            DownloadStore(app.state.db), app.state.market_archive,
+            lambda key: fetch_archive_day(app, key))
+        app.state.archive_downloads.start()
     try:
         yield
     finally:
         try:
+            if app.state.archive_downloads is not None:
+                await app.state.archive_downloads.stop()
             await app.state.replays.close_all()
             await app.state.strategy_service.stop()
         finally:
@@ -81,6 +91,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="backtestingTerm", version="0.1.0", lifespan=lifespan)
 app.include_router(strategy_router)
 app.include_router(python_projects_router)
+app.include_router(archive_router)
 
 
 @app.get("/api/health")
@@ -158,6 +169,20 @@ def moex_client_for_app(app: FastAPI) -> httpx.AsyncClient:
         transport=ReliableTransport(app.state.pacers[Exchange.MOEX], verify=context),
         follow_redirects=False,
     )
+
+
+async def fetch_archive_day(app: FastAPI, key):
+    # Direct canonical day request: refresh must not read the temporary cache.
+    instrument = key.instrument
+    try:
+        client = (moex_client_for_app(app) if instrument.exchange == Exchange.MOEX
+                  else bybit_client(app, timeout=30))
+    except HTTPException as exc:
+        raise ValueError(str(exc.detail)) from exc
+    async with client:
+        provider = MoexProvider(client) if instrument.exchange == Exchange.MOEX else BybitProvider(client)
+        return await provider.get_candles(instrument.market, instrument.symbol,
+                                          instrument.base_timeframe, key.start, key.end)
 
 
 async def prepare_strategy_run(app: FastAPI, body: RunRequest):

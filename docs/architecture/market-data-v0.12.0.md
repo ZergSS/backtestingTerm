@@ -148,3 +148,91 @@ PostgreSQL и настоящий archive volume, но только новый у
 `docker compose down -v`. CI дополнительно тестирует PostgreSQL в
 выделенной тестовой БД. Настоящая массовая загрузка и возобновление
 заданий — этап 12.2.
+
+
+## 12.2. Фоновая загрузка
+
+Реализованы `DownloadStore` и `DownloadService` в
+`app.market_data.archive_jobs`. Миграция 0004_archive_downloads
+создаёт market_archive_jobs и market_archive_job_days.
+Backend автоматически поднимает один планировщик при настроенном
+HISTORY_ARCHIVE_DIR. Дополнительный контейнер не нужен.
+
+- Запрос содержит instrument (exchange, market, symbol, base_timeframe=1m),
+  start_day и exclusive end_day (UTC, до начала текущих суток, максимум
+  24 календарных месяца), mode=missing или refresh. В очереди максимум
+  четыре активных задания (queued/running). Один worker выполняет дни
+  последовательно. PostgreSQL session advisory lock защищает
+  планировщик, transaction lock — очередь; claim token проверяется
+  при фиксации прогресса. При остановке/потере БД новый планировщик
+  восстанавливает running с сохранённого next_day (или cancelled при
+  ранее запрошенной отмене).
+- missing читает и проверяет последний опубликованный блок за день,
+  если он имеется, и не обращается к провайдеру. Это **дозагрузка
+  отсутствующих дней**, не гарантия заполнения всех минут: partial_grid
+  может соответствовать торговой сессии, неизвестным пропускам или
+  неполной истории. refresh запрашивает весь день заново, минуя
+  временный кеш, и публикует неизменяемую версию. Если ответ пуст,
+  записывается empty, старый архив не удаляется. Новый missing-job
+  пробует снова дни без блока.
+- Используются существующие verified TLS клиенты, pacer и пагинация
+  MOEX/Bybit. Не меняются ограничения источников и торговый движок.
+  День ограничен 180 секундами на попытку; после ProviderError/timeout
+  есть одна повторная попытка с задержкой. При исчерпании попыток
+  задание failed с сохранённым курсором; resume продолжает с него.
+  Явная ошибка целостности архива не приводит к тихой замене данных.
+- Отмена queued немедленная; в running проверяется во время сетевого
+  запроса и перед публикацией. Атомарная запись текущего блока может
+  завершиться, после неё отмена останавливает следующий день. Если
+  последний день уже зафиксирован, статус completed. Остановленный
+  worker отменяет сетевую операцию; файл, опубликованный перед
+  прерыванием DB checkpoint, может быть переиспользован при missing,
+  refresh может повторно запросить этот незавершённый день.
+- Checkpoint содержит день, outcome=fetched/reused/empty, row_count и
+  явный ID блока (NULL у empty); запись результата и next_day
+  изменяются одной транзакцией. Прогресс — processed_days/total_days,
+  fetched_days, reused_days, empty_days, partial_grid_days,
+  observed_candles. completed означает завершение задания, а не
+  подтверждение покрытия. Нет фиктивных свечей. Неотработанные дни
+  после ошибки/отмены не считаются обработанными.
+
+### API управления заданиями
+
+Пока минимальный API, без браузерной вкладки (она будет на 12.4).
+В Swagger доступны:
+- POST /api/market/archive/jobs (202)
+- GET /api/market/archive/jobs?limit=50&offset=0
+- GET /api/market/archive/jobs/{id}
+- GET /api/market/archive/jobs/{id}/days?limit=100&offset=0
+- POST /api/market/archive/jobs/{id}/cancel
+- POST /api/market/archive/jobs/{id}/resume (202)
+
+Пример из корня проекта, после пересборки:
+```bash
+curl -fsS -X POST http://localhost:8005/api/market/archive/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"instrument":{"exchange":"moex","market":"shares","symbol":"SBER","base_timeframe":"1m"},"start_day":"2025-12-01","end_day":"2025-12-02","mode":"missing"}'
+```
+
+При неверном периоде 422, заполненной очереди/недопустимом resume 409,
+несуществующем задании 404; при отключённом архиве/БД 503.
+
+### Приёмка 12.2
+
+```bash
+git pull --ff-only origin develop/v0.12.0
+(cd backend && uv run --locked --with backtesting==0.6.6 pytest -q)
+docker compose up -d --build backend
+docker compose exec -T backend uv run --no-sync alembic current
+docker compose exec -T backend uv run --no-sync python -m app.market_data.download_smoke --exchange both --date 2025-12-01
+```
+
+Ожидаем 0004_archive_downloads (head). Smoke запрашивает завершённый
+день SBER и BTCUSDT в режиме refresh, затем missing; проверяет
+совпадение ID блока и число наблюдаемых свечей. История и задания
+**сохраняются** для дальнейшего использования. В тесте без сети
+проверяются отказ, повтор, отмена, неизменность checkpoint и старая
+версия после refresh. PostgreSQL-проба работает в отдельной CI БД.
+Классификация качества/сессий, квоты диска и полноценное управление
+архивом остаются на следующих этапах. Replay/Backtest пока используют
+прежний loader; их интеграция с архивом — 12.5.
