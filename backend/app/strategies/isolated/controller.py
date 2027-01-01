@@ -6,6 +6,7 @@ import signal
 from threading import Event,Thread
 
 from app.strategies.isolated.broker import serve
+from app.strategies.isolated.parallel import runner_slots
 from app.strategies.isolated.environment_manager import serve_manager
 
 log=logging.getLogger(__name__)
@@ -17,11 +18,12 @@ def main():
     directory.mkdir(mode=0o700,parents=True,exist_ok=True)
     directory.chmod(0o700)
     stopping,ready,replay_ready=Event(),Event(),Event()
+    slots=runner_slots()
     failed=[]
     def broker(replay=False):
         try:
             serve(directory/("replay.sock" if replay else "runner.sock"),stopping=stopping,
-                  ready=replay_ready if replay else ready,replay=replay)
+                  ready=replay_ready if replay else ready,replay=replay, max_workers=1 if replay else slots)
         except Exception:
             failed.append(True)
             log.exception("Strategy broker failed")

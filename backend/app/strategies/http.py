@@ -58,7 +58,8 @@ async def validate_python(body:PythonSyntaxRequest):
 async def capabilities(request:Request):
     runner=service(request)
     return {"python_configured":runner.broker_socket is not None,
-            "python_enabled":runner.python_available(), "python_replay_enabled":replay_python_available(runner)}
+            "python_enabled":runner.python_available(), "python_replay_enabled":replay_python_available(runner),
+            "python_parallel_limit":runner.parallel_limit}
 
 
 @router.get("/strategies/environments")

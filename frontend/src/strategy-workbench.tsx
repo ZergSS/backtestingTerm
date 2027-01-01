@@ -98,6 +98,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   const [notice,setNotice]=useState('');
   const [busy,setBusy]=useState(false);
   const [pythonEnabled,setPythonEnabled]=useState(false);
+  const [parallelLimit,setParallelLimit]=useState(1);
   const [environments,setEnvironments]=useState<PythonEnvironment[]>([]);
   const [loadingReport,setLoadingReport]=useState(false);
   const [tab,setTab]=useState<'editor'|'results'|'optimization'|'environments'|'projects'>('editor');
@@ -124,7 +125,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   useEffect(()=>{const c=new AbortController();api<StrategyRow[]>('/strategies?archived='+showArchived,'GET',undefined,c.signal).then(setStrategies).catch(e=>{if(!c.signal.aborted)setError(errorText(e));});return()=>c.abort();},[showArchived]);
   useEffect(()=>{
     let stopped=false;let timer:number|undefined;const c=new AbortController();
-    const poll=async()=>{try{const caps=await api<{python_enabled:boolean}>('/strategies/capabilities','GET',undefined,c.signal);if(!stopped)setPythonEnabled(caps.python_enabled===true);const profiles=await api<PythonEnvironment[]>('/strategies/environments','GET',undefined,c.signal);if(!stopped)setEnvironments(profiles);}catch{if(!stopped){setPythonEnabled(false);setEnvironments([]);}}finally{if(!stopped)timer=window.setTimeout(poll,5000);}};
+    const poll=async()=>{try{const caps=await api<{python_enabled:boolean;python_parallel_limit?:number}>('/strategies/capabilities','GET',undefined,c.signal);if(!stopped){setPythonEnabled(caps.python_enabled===true);setParallelLimit(Math.min(8,Math.max(1,caps.python_parallel_limit??1)));}const profiles=await api<PythonEnvironment[]>('/strategies/environments','GET',undefined,c.signal);if(!stopped)setEnvironments(profiles);}catch{if(!stopped){setPythonEnabled(false);setEnvironments([]);}}finally{if(!stopped)timer=window.setTimeout(poll,5000);}};
     void poll();return()=>{stopped=true;c.abort();window.clearTimeout(timer);};
   },[]);
   useEffect(()=>{
@@ -178,7 +179,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
         <div className="sw-row"><button className="secondary" disabled={!offset} onClick={()=>setOffset(x=>Math.max(0,x-50))}>←</button><span>{runs.length?offset+1:0}–{runs.length?offset+runs.length:0}</span><button className="secondary" disabled={runs.length<50} onClick={()=>setOffset(x=>x+50)}>→</button></div>
       </aside>
       <div className="sw-center">{tab==='projects'?<PythonProjects onDirty={setProjectsDirty} onConnect={id=>{setShowArchived(false);void refreshStrategies();void load(id);}}/>:tab==='environments'?<PythonEnvironments profiles={environments}/>:tab==='optimization'?<OptimizationView draft={draft} scenario={scenario} strategyId={saved?.id??''} version={version}
-        dirty={dirty} archived={archived} busy={busy} pythonAvailable={pythonEnabled&&!environmentMissing} selectedId={optimizationId} setSelectedId={setOptimizationId}
+        dirty={dirty} archived={archived} busy={busy} pythonAvailable={pythonEnabled&&!environmentMissing} parallelLimit={parallelLimit} selectedId={optimizationId} setSelectedId={setOptimizationId}
         revisions={revisions} latestVersion={saved?.revision} onRevision={v=>saved&&void load(saved.id,v)}
         onSaved={(id,revision)=>{void refreshStrategies();void load(id,revision);}}
         strategyNames={Object.fromEntries(strategies.map(s=>[s.id,s.name]))}

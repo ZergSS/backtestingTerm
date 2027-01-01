@@ -34,6 +34,7 @@ services:
         restart: true
     environment:
       STRATEGY_STATE_DIR: /run/strategy-broker
+      STRATEGY_MAX_PARALLEL: "${STRATEGY_MAX_PARALLEL:-2}"
       DOCKER_HOST: unix:///var/run/docker.sock
     volumes:
       # Only the trusted controller receives engine access; no public listening port.
@@ -83,6 +84,7 @@ services:
       HISTORY_CACHE_DIR: /var/cache/history
       HISTORY_ARCHIVE_DIR: /var/lib/market-archive
       STRATEGY_BROKER_SOCKET: /run/strategy-broker/runner.sock
+      STRATEGY_MAX_PARALLEL: "${STRATEGY_MAX_PARALLEL:-2}"
       STRATEGY_MANAGER_SOCKET: /run/strategy-broker/manager.sock
       MOEX_CA_BUNDLE: ${MOEX_CA_BUNDLE:-}
       BYBIT_CA_BUNDLE: ${BYBIT_CA_BUNDLE:-}

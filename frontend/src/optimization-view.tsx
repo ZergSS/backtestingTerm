@@ -40,7 +40,7 @@ function WalkForwardTable({report,jobId,locked,onCandidate,onSave}:{report:Optim
     <TrialTable key={window.index} report={{...report,input_id:window.input_id,trials:window.trials,ranking:window.ranking}} locked={locked} onCandidate={index=>onCandidate(window.index,index,"training")} onSave={onSave?index=>onSave(window.index,index):undefined}/>
   </section>;
 }
-type Props={draft:Draft;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;busy:boolean;pythonAvailable:boolean;selectedId:string;setSelectedId:Dispatch<SetStateAction<string>>;revisions:{revision:number}[];onRevision:(v:number)=>void;strategyNames:Record<string,string>;onBacktest:(id:string)=>void;latestVersion?:number;onSaved:(id:string,revision:number)=>void};
+type Props={draft:Draft;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;busy:boolean;pythonAvailable:boolean;parallelLimit:number;selectedId:string;setSelectedId:Dispatch<SetStateAction<string>>;revisions:{revision:number}[];onRevision:(v:number)=>void;strategyNames:Record<string,string>;onBacktest:(id:string)=>void;latestVersion?:number;onSaved:(id:string,revision:number)=>void};
 type Plan=ReturnType<typeof makeOptimizationRequest>|ReturnType<typeof makePythonOptimizationRequest>;
 function Builder({definition,scenario,strategyId,version,dirty,archived,locked,onLaunch}:{
   definition:Definition;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;locked:boolean;onLaunch:(plan:Plan)=>void;
@@ -185,7 +185,7 @@ export function OptimizationView(props:Props){
   },"builder");}
   return <section className="sw-opt">
     <div className="sw-row"><div><h3>Оптимизация стратегии</h3><strong>{draft.kind==='visual'?draft.definition.name:draft.name}{version?' · v'+version:''}</strong></div>{strategyId&&<label>Версия<select value={version} disabled={locked} onChange={e=>{onRevision(Number(e.target.value));}}>{revisions.map(v=><option key={v.revision} value={v.revision}>v{v.revision}</option>)}</select></label>}</div>
-    {draft.kind==='visual'?<Builder key={strategyId+':'+version+':'+JSON.stringify(draft.definition.indicators.map(i=>[i.id,i.kind]))} definition={draft.definition} scenario={scenario} strategyId={strategyId} version={version} dirty={dirty} archived={archived} locked={locked} onLaunch={launch}/>:<PythonOptimizationBuilder key={strategyId+':'+version} draft={draft} scenario={scenario} strategyId={strategyId} version={version} dirty={dirty} archived={archived} locked={locked} available={pythonAvailable} onLaunch={launch}/>}
+    {draft.kind==='visual'?<Builder key={strategyId+':'+version+':'+JSON.stringify(draft.definition.indicators.map(i=>[i.id,i.kind]))} definition={draft.definition} scenario={scenario} strategyId={strategyId} version={version} dirty={dirty} archived={archived} locked={locked} onLaunch={launch}/>:<PythonOptimizationBuilder key={strategyId+':'+version} draft={draft} scenario={scenario} strategyId={strategyId} version={version} dirty={dirty} archived={archived} locked={locked} available={pythonAvailable} parallelLimit={props.parallelLimit} onLaunch={launch}/>}
 
     {actionError?.area==='builder'&&<p className="sw-error" role="alert">{actionError.message}</p>}
     <section className="sw-opt-history">
@@ -206,8 +206,9 @@ export function OptimizationView(props:Props){
         {current.resumable&&current.status==="paused"&&<button disabled={locked||current.cancel_requested} onClick={()=>control("resume")}>Продолжить</button>}
         {(isActive(current)||current.status==="paused")&&<button className="secondary" disabled={locked||current.cancel_requested} onClick={()=>control("cancel")}>Отменить оптимизацию</button>}
       </div>
+      {"kind" in current.optimization_spec&&current.optimization_spec.kind==="python"&&<p className="sw-note">Параллельность по плану: {current.optimization_spec.parallel_workers??1}; текущий лимит брокера: {props.parallelLimit}.</p>}
       {(isActive(current)||current.status==="paused")&&<progress max={current.total_trials??1} value={current.total_trials?current.processed_trials:undefined}/>}
-      {current.resumable&&current.status!=="completed"&&<p className="sw-note">Завершённые испытания сохранены. Пауза не прерывает текущий кандидат; при подготовке сначала сохраняется история. {current.eta_seconds!=null&&<>Оценка оставшихся вычислений: {Math.ceil(current.eta_seconds/60)} мин. (без очереди и пауз).</>}</p>}
+      {current.resumable&&current.status!=="completed"&&<p className="sw-note">Завершённые испытания сохранены. Пауза дожидается текущей группы испытаний; при подготовке сначала сохраняется история. {current.eta_seconds!=null&&<>Оценка оставшихся вычислений: {Math.ceil(current.eta_seconds/60)} мин. (без очереди и пауз).</>}</p>}
       {current.status!=="completed"&&checkpoint?.id===current.id&&checkpoint.trials.length>0&&<section>
         <h3>Сохранённые испытания (последние {checkpoint.trials.length})</h3>
         <div className="sw-table-wrap"><table><thead><tr><th>Комбинация</th><th>Доходность, %</th><th>Просадка, %</th><th>Profit Factor</th><th>Сделок</th></tr></thead>

@@ -275,13 +275,14 @@ def run_project_replay(client, payload, engine, image, report):
         call(client,"DELETE",path)
 
 
-def run_optimization(client,payload,engine,timeout,repeat=False, native=False):
+def run_optimization(client,payload,engine,timeout,repeat=False, native=False, parallel_workers=1):
     axis=dict(field="margin" if engine=="sdk" else "units",indicator_id=None,value_type="int",
               values=[10000,20000] if engine=="sdk" else [1,2])
     body={"run":payload,"spec":{"kind":"python","method":"grid","objective":"return_pct","axes":[axis]}}
     if native:
         body["spec"]["optimizer"]="native"
-    def sweep():
+    def sweep(workers=1):
+        body["spec"]["parallel_workers"]=workers
         job=call(client,"POST","/api/optimizations",status=202,json=body).json()
         path="/api/optimizations/"+job["id"]
         completed=wait(client,path,timeout,done={"completed"},failures={"failed","cancelled"})
@@ -300,6 +301,15 @@ def run_optimization(client,payload,engine,timeout,repeat=False, native=False):
     if repeat:
         _,again=sweep()
         require(report==again,"Repeated Python optimization differs")
+    if parallel_workers>1:
+        parallel_path,parallel_report=sweep(parallel_workers)
+        require(parallel_report["spec"]["parallel_workers"]==parallel_workers,"Wrong worker count")
+        normalized={**parallel_report,"spec":{**parallel_report["spec"],"parallel_workers":1}}
+        require(normalized==report,"Parallel economic report differs from sequential")
+        saved=call(client,"GET",parallel_path+"/checkpoint").json()
+        require(saved==list(reversed(parallel_report["trials"])),"Parallel checkpoint order differs")
+        print(f"PASS: {engine} parallel {parallel_workers} workers; identical trials, ranking and input; durable checkpoints",flush=True)
+        path,report=parallel_path,parallel_report
     index=report["native_result"]["best_index"] if native else report["ranking"][0]
     best=next(t for t in report["trials"] if t["index"]==index)
     selected=call(client,"POST",path+f"/trials/{best['index']}/backtest",status=202).json()
@@ -479,10 +489,13 @@ def run_saved_candidate(client,payload,engine,timeout):
     print(f"PASS: {engine} 2x2 heatmap data; saved v{saved['revision']}; original unchanged; ordinary Backtest identical",flush=True)
 
 
-def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False, walk_forward=False, save_candidate=False, replay=False):
+def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False, walk_forward=False, save_candidate=False, replay=False, parallel_workers=1):
     name = name or PREFIX + uuid4().hex[:8]
     root = PROJECTS + "/" + name
     wait_for_services(client,min(timeout,60),require_replay=replay)
+    if parallel_workers>1:
+        caps=call(client,"GET","/api/strategies/capabilities").json()
+        require(caps["python_parallel_limit"]>=parallel_workers,"Increase STRATEGY_MAX_PARALLEL in Compose first")
     print("PASS: backend, PostgreSQL, project service and broker availability", flush=True)
     print(f"Acceptance project (retained): {name}", flush=True)
 
@@ -530,8 +543,8 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
             print(f"PASS: {engine} identical repeated report",flush=True)
         if replay:
             run_project_replay(client,payload,engine,tested["image_id"],report)
-        if optimize:
-            run_optimization(client,payload,engine,timeout,repeat)
+        if optimize or parallel_workers>1:
+            run_optimization(client,payload,engine,timeout,repeat,parallel_workers=parallel_workers)
         if native_optimize and engine=="backtesting":
             run_optimization(client,payload,engine,timeout,repeat,native=True)
         if holdout:
@@ -565,6 +578,7 @@ def main():
     parser.add_argument("--timeout",type=float,default=1800,help="Maximum seconds per operation")
     parser.add_argument("--repeat",action="store_true",help="Repeat each backtest and compare complete reports")
     parser.add_argument("--optimize",action="store_true",help="Also sweep numeric SDK and native project parameters")
+    parser.add_argument("--parallel-workers",type=int,choices=range(1,9),default=1,help="Compare platform trials with sequential results and verify checkpoints")
     parser.add_argument("--native-optimize",action="store_true",help="Also call native Backtest.optimize() and verify its selected candidate")
     parser.add_argument("--holdout",action="store_true",help="Verify independent In-Sample / Out-of-Sample segments for all engines")
     parser.add_argument("--walk-forward",action="store_true",help="Verify two Walk-Forward windows and exact segment replays for all engines")
@@ -574,7 +588,7 @@ def main():
     if not 1<=args.port<=65535 or not 1<=args.timeout<=3600 or args.date>=datetime.now(UTC).date():
         parser.error("Choose valid port, timeout and a completed UTC day")
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}",timeout=45,trust_env=False) as client:
-        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout,walk_forward=args.walk_forward,save_candidate=args.save_candidate,replay=args.replay)
+        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout,walk_forward=args.walk_forward,save_candidate=args.save_candidate,replay=args.replay,parallel_workers=args.parallel_workers)
 
 
 if __name__=="__main__":

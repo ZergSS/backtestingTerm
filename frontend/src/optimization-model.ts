@@ -14,7 +14,7 @@ export type OptimizationForm={method:Method;objective:Objective;axes:AxisInput[]
 export type Trial={index:number;values:string[];status:'completed'|'invalid'|'unranked';score:string|null;run_id:string|null;trade_count:number|null;final_equity:string|null;return_pct:string|null;net_profit:string|null;profit_factor:string|null;sharpe_ratio:string|null;max_drawdown_pct:string|null;reason:string|null};
 export type PythonAxis=Axis&{indicator_id:null;value_type:"int"|"float"};
 export type PythonResearchBudget={bar_evaluations:number;time_limit_seconds:number};
-export type PythonOptimizationSpec=OptimizationSpec&{kind:"python";axes:PythonAxis[];optimizer?:"platform"|"native";research_budget?:PythonResearchBudget|null};
+export type PythonOptimizationSpec=OptimizationSpec&{kind:"python";axes:PythonAxis[];optimizer?:"platform"|"native";research_budget?:PythonResearchBudget|null;parallel_workers?:number};
 export type PythonTemplate=Extract<Draft,{kind:"python"}>;
 export type HoldoutResult={full_input_id:string;input_id:string;training_start:string;start:string;end:string;warmup_start:string;trial:Trial|null};
 export type NativeOptimizationSummary={version:string;scores:(string|null)[];best_index:number|null};
@@ -190,7 +190,7 @@ export function axisLabel(definition:Definition|PythonTemplate,axis:Axis):string
 
 
 export type PythonAxisInput=AxisInput&{valueType:"int"|"float"};
-export type PythonOptimizationForm=Omit<OptimizationForm,"axes">&{axes:PythonAxisInput[];optimizer:"platform"|"native";extendedBudget?:boolean;barBudget?:string;timeMinutes?:string};
+export type PythonOptimizationForm=Omit<OptimizationForm,"axes">&{axes:PythonAxisInput[];optimizer:"platform"|"native";extendedBudget?:boolean;barBudget?:string;timeMinutes?:string;parallelWorkers?:string};
 export const MAX_PYTHON_TRIALS=32;
 export const MAX_PYTHON_BAR_EVALUATIONS=2_000_000;
 export const MAX_EXTENDED_PYTHON_TRIALS=10_000;
@@ -238,6 +238,8 @@ export function makePythonOptimizationRequest(id:string,revision:number,scenario
   const holdout_start=holdoutBoundary(run.start,run.end,form.holdoutStart);
   const wf=walkForwardPlan(run,form,trialCount,true,form.optimizer==="native");
   const maximumBars=wf?.maximumBars??evaluations(run,form.optimizer==="native"?2*trialCount+1:trialCount,holdout_start);
-  const spec:PythonOptimizationSpec={kind:"python",optimizer:form.optimizer,method:form.method,objective:form.objective,axes,max_trials,seed,min_trades,holdout_start,walk_forward:wf?.spec,...(research_budget?{research_budget}:{})};
+  const parallel_workers=integer(form.parallelWorkers??"1","Параллельные испытания",1,8);
+  if(parallel_workers>1&&(form.optimizer!=="platform"||holdout_start||wf))throw Error("Параллельные испытания доступны только в платформенном режиме без OOS/Walk-Forward.");
+  const spec:PythonOptimizationSpec={kind:"python",optimizer:form.optimizer,method:form.method,objective:form.objective,axes,max_trials,seed,min_trades,holdout_start,walk_forward:wf?.spec,...(research_budget?{research_budget}:{}),...(parallel_workers>1?{parallel_workers}:{})};
   return {body:{run,spec},cardinality,trialCount:trialCount*(wf?.windows??1),maximumBars,windowCount:wf?.windows,unusedTail:wf?.unusedTail};
 }

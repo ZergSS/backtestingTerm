@@ -59,7 +59,9 @@ def test_checkpoint_prefix_identity_and_deadline():
                 resume_trials=(first[1],),resume_identity=first[2])
 
 
-def test_pausing_api_resume_and_frozen_input(tmp_path):
+@pytest.mark.parametrize("workers",[1,2])
+def test_pausing_api_resume_and_frozen_input(tmp_path,monkeypatch,workers):
+    monkeypatch.setenv("STRATEGY_MAX_PARALLEL",str(workers))
     async def exercise():
         engine=create_async_engine("sqlite+aiosqlite:///"+str(tmp_path/"checkpoint.db"))
         async with engine.begin() as conn:
@@ -70,11 +72,12 @@ def test_pausing_api_resume_and_frozen_input(tmp_path):
         app=FastAPI();app.state.strategy_service=service;app.include_router(router)
         draft=PythonDraft(kind="python",name="Code",source="pass",signal_timeframe="1m")
         row=await store.create(draft)
-        body=OptimizationRequest(run=request(row["id"]),spec=spec())
+        plan=spec().model_copy(update={"parallel_workers":workers})
+        body=OptimizationRequest(run=request(row["id"]),spec=plan)
         began=asyncio.Event(); release=Event(); calls=[]; loop=asyncio.get_running_loop()
         def slow(inputs,source,**kwargs):
             calls.append(kwargs["parameters"])
-            if len(calls)==1:
+            if kwargs["parameters"]==plan.parameters_at(plan.indices()[0]):
                 loop.call_soon_threadsafe(began.set)
                 assert release.wait(5)
             return runner(inputs,source,**kwargs)
@@ -90,14 +93,15 @@ def test_pausing_api_resume_and_frozen_input(tmp_path):
                     assert paused.status_code==200 and paused.json()["pause_requested"]
                     release.set()
                     job=await await_status(store,key,("paused","failed"),kind="optimization")
-                    assert job["status"]=="paused" and job["processed_bars"]==1,job
+                    assert job["status"]=="paused" and job["processed_bars"]==workers,job
                     saved=await client.get(f"/api/optimizations/{key}/checkpoint")
-                    assert saved.status_code==200 and len(saved.json())==1
+                    assert saved.status_code==200 and len(saved.json())==workers
                     assert (await client.get(f"/api/optimizations/{key}/report")).status_code==409
                     await service.stop()
                     # A different worker and unavailable provider cannot change the frozen input.
                     async def no_prepare(_):
                         raise AssertionError("Resume must use stored input")
+                    monkeypatch.setenv("STRATEGY_MAX_PARALLEL","1")
                     service=StrategyService(store,no_prepare,broker_socket=Path("/fake"))
                     service.python_available=lambda:True
                     app.state.strategy_service=service
@@ -109,9 +113,9 @@ def test_pausing_api_resume_and_frozen_input(tmp_path):
                     report=await service.optimization_result(key)
                     assert len(calls)==3
                     assert len(set(t.index for t in report.trials))==3
-                    assert report.trials[0].model_dump(mode="json")==saved.json()[0]
+                    assert report.trials[0].model_dump(mode="json")==saved.json()[-1]
                     assert report.input_id==(await prepare(body.run)).input_id
-                    assert (await client.get(f"/api/optimizations/{key}/checkpoint?limit=1&offset=2")).json()==saved.json()
+                    assert (await client.get(f"/api/optimizations/{key}/checkpoint?limit=1&offset=2")).json()==[saved.json()[-1]]
         finally:
             release.set()
             await service.stop()

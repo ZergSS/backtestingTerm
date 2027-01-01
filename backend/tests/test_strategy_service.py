@@ -209,7 +209,7 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
         with patch("app.strategies.service.run_isolated",side_effect=fixed_runner):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api),base_url="http://test") as client:
                 self.assertEqual((await client.get("/api/strategies/capabilities")).json(),
-                                 {"python_configured":True,"python_enabled":True,"python_replay_enabled":False})
+                                 {"python_configured":True,"python_enabled":True,"python_replay_enabled":False,"python_parallel_limit":self.service.parallel_limit})
                 response=await client.post("/api/backtests",json=request(row["id"]).model_dump(mode="json"))
                 self.assertEqual(response.status_code,202)
                 job=response.json()

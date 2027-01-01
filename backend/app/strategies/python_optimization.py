@@ -1,4 +1,6 @@
-"""Sequential optimization with explicit research and sandbox budgets."""
+"""Bounded independent trials with ordered durable checkpoint commits."""
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from threading import Event
 from decimal import Context, ROUND_HALF_EVEN, localcontext
 import json
 from time import monotonic
@@ -58,7 +60,7 @@ def research_identity(run):
 
 def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpec, *,
                     broker_socket, cancelled=None, progress=None, deadline=None, holdout_observer=None,
-                    checkpoint=None, resume_trials=(), resume_identity=None, elapsed_ms=0, pause_requested=None):
+                    checkpoint=None, resume_trials=(), resume_identity=None, elapsed_ms=0, pause_requested=None, worker_limit=None):
     if broker_socket is None:
         raise SandboxError("Python isolated runner broker unavailable")
     definition.validate_sweep(spec)
@@ -95,20 +97,23 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
     if deadline is None:
         deadline = started+seconds-elapsed_ms/1000 if seconds else float("inf")
     identity=resume_identity
+    workers=min(spec.parallel_workers, worker_limit if worker_limit is not None else spec.parallel_workers)
+    if not 1 <= workers <= 8:
+        raise ValueError("Invalid research worker limit")
+    stop_workers=Event()
 
     def trial_seconds():
         # A long research budget never relaxes the individual sandbox deadline.
         return min(MAX_PYTHON_SECONDS, max(.01,deadline-monotonic()))
 
     def check():
-        if cancelled and cancelled():
+        if stop_workers.is_set() or (cancelled and cancelled()):
             return True
         if monotonic()>=deadline:
             raise SandboxError("Python optimization time limit exceeded")
         return False
 
     def evaluate(inputs,index,observer=None):
-        nonlocal identity
         params=definition.candidate_parameters(spec,index)
         remaining=trial_seconds()
         # Fresh approved sandbox each time. Any unexpected user-code/transport
@@ -122,11 +127,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
                 signal_timeframe=definition.signal_timeframe,
                 require_full_coverage=definition.require_full_coverage,
                 cancelled=check,total_seconds=remaining)
-        if resumable:
-            current=research_identity(run)
-            if identity is not None and current!=identity:
-                raise ValueError("Research runner or frozen input changed; cannot combine trials")
-            identity=current
+        current=research_identity(run) if resumable else None
         if isinstance(run,NativeRun):
             stats=run.native_report.statistics
             if observer is not None:
@@ -139,7 +140,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
                 stats=report(run.trades,run.equity_history,inputs.account_config().balance,
                     252 if moex else 365,"Europe/Moscow" if moex else "UTC",
                     curve_stride=max(1,len(run.equity_history)))
-        return score_trial(spec,index,spec.values_at(index),run.run_id,stats)
+        return score_trial(spec,index,spec.values_at(index),run.run_id,stats),current
 
     trials=list(resume_trials)
     if progress:
@@ -151,30 +152,68 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
         native_result=NativeOptimizationSummary.model_validate(optimize_native(
             inputs,definition,spec,broker_socket=broker_socket,cancelled=check,
             total_seconds=trial_seconds()))
-    for index in indices[len(trials):]:
+    def commit(result):
+        nonlocal identity
+        trial,current=result
         if cancelled and cancelled():
             raise BacktestCancelled()
-        if pause_requested and pause_requested():
-            raise ResearchPaused()
-        if check():
-            raise BacktestCancelled()
-        trial=evaluate(inputs,index)
-        if checkpoint is not None:
-            paused=checkpoint(len(trials),trial,identity,elapsed_ms+int((monotonic()-started)*1000))
-        else:
-            paused=False
+        if resumable:
+            if identity is not None and current!=identity:
+                raise ValueError("Research runner or frozen input changed; cannot combine trials")
+            identity=current
+        paused=checkpoint(len(trials),trial,identity,elapsed_ms+int((monotonic()-started)*1000)) if checkpoint else False
         trials.append(trial)
         if progress:
             progress(len(trials),total)
-        if paused or (pause_requested and pause_requested()):
+        return paused
+
+    def before_batch():
+        if check():
+            raise BacktestCancelled()
+        if pause_requested and pause_requested():
             raise ResearchPaused()
+
+    remaining_indices=indices[len(trials):]
+    if workers==1:
+        for index in remaining_indices:
+            before_batch()
+            paused=commit(evaluate(inputs,index))
+            if paused or (pause_requested and pause_requested()):
+                raise ResearchPaused()
+    else:
+        # Fixed-size waves bound both sandbox count and buffered results.
+        # Commit in candidate order regardless of completion order. Pause
+        # drains the admitted wave, never schedules another wave.
+        with ThreadPoolExecutor(max_workers=workers,thread_name_prefix="research") as pool:
+            try:
+                for start in range(0,len(remaining_indices),workers):
+                    before_batch()
+                    futures=[pool.submit(evaluate,inputs,index) for index in remaining_indices[start:start+workers]]
+                    paused=False
+                    position=0
+                    pending=set(futures)
+                    while position<len(futures):
+                        done,pending=wait(pending,return_when=FIRST_COMPLETED)
+                        # Persist any contiguous prefix; a later failure stops
+                        # siblings promptly instead of waiting for an earlier slow trial.
+                        while position<len(futures) and futures[position].done():
+                            paused=commit(futures[position].result()) or paused
+                            position+=1
+                        for future in done:
+                            if future.exception() is not None:
+                                future.result()
+                    if paused or (pause_requested and pause_requested()):
+                        raise ResearchPaused()
+            except BaseException:
+                stop_workers.set()
+                raise
     # If all trials were checkpointed, assembling the report consumes no new trial time.
     if (cancelled and cancelled()) or (not resumable and check()):
         raise BacktestCancelled()
     ranking=rank_trials(spec,trials)
     holdout=None
     if validation is not None:
-        holdout=complete_holdout(full,validation,ranking,lambda segment,index:evaluate(segment,index,holdout_observer),check)
+        holdout=complete_holdout(full,validation,ranking,lambda segment,index:evaluate(segment,index,holdout_observer)[0],check)
         if progress: progress(total,total)
     return PythonOptimizationResult(input_id=inputs.input_id,template=definition,spec=spec,
                                     trials=tuple(trials),ranking=ranking,native_result=native_result,holdout=holdout)

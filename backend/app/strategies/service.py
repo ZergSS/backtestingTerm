@@ -18,6 +18,7 @@ from app.strategies.models import PythonDraft, RunRequest, VisualDraft
 from app.strategies.isolated.host import run_isolated
 from app.strategies.isolated.native_host import run_native, NativeRun, validate_native_scenario
 from app.strategies.isolated.protocol import SandboxError
+from app.strategies.isolated.parallel import runner_slots
 from app.strategies.isolated.environment_registry import read_registry, registry_path
 from app.strategies.store import Conflict, NotFound, StrategyStore
 from app.strategies.optimization import (OptimizationSpec, PythonOptimizationSpec,
@@ -67,6 +68,7 @@ class StrategyService:
         if self.broker_socket is not None and not self.broker_socket.is_absolute():
             raise ValueError("Strategy broker socket path must be absolute")
         self.store,self.prepare,self.capacity=store,prepare,capacity
+        self.parallel_limit=runner_slots()
         self.wake=asyncio.Event()
         self.stopping=False
         self.worker:asyncio.Task | None=None
@@ -112,6 +114,8 @@ class StrategyService:
         return row
 
     async def enqueue_optimization(self,request):
+        if isinstance(request.spec,PythonOptimizationSpec) and request.spec.parallel_workers>self.parallel_limit:
+            raise Conflict(f"Requested workers exceed operator limit ({self.parallel_limit})")
         row=await self.store.enqueue(request.run,self.capacity,optimization=request.spec,
             allow_python=self.python_available(),approved_images={p.image_id for p in self.environments()})
         self.wake.set()
@@ -352,7 +356,7 @@ class StrategyService:
                             resume_identity=state["checkpoint_identity"],elapsed_ms=state["research_elapsed_ms"],
                             pause_requested=pause.is_set)
                     work=asyncio.to_thread(optimize_python,inputs,definition,spec,broker_socket=self.broker_socket,
-                                           cancelled=event.is_set,progress=lambda n,_:progress(n),**options)
+                                           cancelled=event.is_set,progress=lambda n,_:progress(n),worker_limit=self.parallel_limit,**options)
                 else:
                     work=asyncio.to_thread(optimize_visual,inputs,definition,spec,
                                            cancelled=event.is_set,progress=lambda n,_:progress(n))

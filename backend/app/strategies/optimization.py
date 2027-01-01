@@ -157,11 +157,14 @@ class PythonOptimizationSpec(OptimizationSpec):
     axes: tuple[PythonParameterAxis, ...] = Field(min_length=1, max_length=8)
     max_trials: int = Field(default=16, ge=1, le=MAX_EXTENDED_PYTHON_TRIALS, strict=True)
     research_budget: PythonResearchBudget | None = None
+    parallel_workers: int = Field(default=1, ge=1, le=8, strict=True)
 
     optimizer: Literal["platform", "native"] = "platform"
 
     @model_validator(mode="after")
     def check_native_mode(self):
+        if self.parallel_workers > 1 and (self.optimizer != "platform" or self.walk_forward is not None or self.holdout_start is not None):
+            raise ValueError("Parallel trials require platform Grid/Random without holdout or Walk-Forward")
         if self.research_budget is not None and (self.optimizer != "platform" or self.walk_forward is not None):
             raise ValueError("Extended research budget is available for platform Grid/Random without Walk-Forward")
         if self.research_budget is None and self.max_trials > MAX_PYTHON_TRIALS:

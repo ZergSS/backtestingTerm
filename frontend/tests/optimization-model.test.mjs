@@ -151,3 +151,15 @@ test('extended Python budget admits a complete grid beyond 32, with explicit bud
   assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,extendedBudget:true,barBudget:'0',timeMinutes:'0'}));
   assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,extendedBudget:true,barBudget:'20000000',timeMinutes:'0',walkForward:{trainHours:'24',testHours:'24',mode:'rolling'}}),/Расширенный бюджет/);
 });
+
+test('parallel Python workers are explicit and restricted to independent platform trials',async()=>{
+  const {newPythonForm,newPythonAxis,makePythonOptimizationRequest}=await import('../src/optimization-model.ts');
+  const scenario={...preset('bybit','linear','ENAUSDT'),start:'2025-01-01',end:'2025-01-04',warmupDays:1};
+  const draft={kind:'python',name:'SDK',source:'pass',signal_timeframe:'15m',engine:'sdk'};
+  const form={...newPythonForm(),axes:[{...newPythonAxis(),target:'period',values:'5;9;13'}]};
+  const plan=extra=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,...extra});
+  assert.equal(plan({parallelWorkers:'2'}).body.spec.parallel_workers,2);
+  assert.equal(plan({parallelWorkers:'2'}).maximumBars,plan({}).maximumBars);
+  assert.throws(()=>plan({parallelWorkers:'9'}));
+  assert.throws(()=>plan({parallelWorkers:'2',holdoutStart:'2025-01-03'}),/Параллельные/);
+});

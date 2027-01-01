@@ -1,10 +1,11 @@
-"""Private Unix-socket bridge to one fixed Docker sandbox at a time.
+"""Private Unix-socket bridge to bounded fixed Docker sandboxes.
 
 Run as a trusted local operator, never in the API container. No TCP listener,
 arbitrary docker arguments or paths; images must be operator-approved.
 """
 import argparse
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import fcntl
 import logging
 import os
@@ -22,6 +23,7 @@ from app.strategies.isolated.protocol import (
     MAX_REQUEST, MAX_REPLY, VERSION, SandboxError, decode, encode, validate_message,
 )
 from app.strategies.isolated.transport import DEFAULT_IMAGE, DockerSandbox, _docker
+from app.strategies.isolated.parallel import MAX_PARALLEL_WORKERS, runner_slots
 from app.strategies.isolated.environment_registry import IMAGE_PATTERN, read_registry, registry_path
 
 log = logging.getLogger(__name__)
@@ -197,8 +199,10 @@ def _socket_owner(path):
         os.close(fd)
 
 
-def serve(path, image=DEFAULT_IMAGE, *, stopping=None, ready=None, sandbox_factory=DockerSandbox, replay=False):
-    """Serve sequentially. The private parent dir is the access-control boundary."""
+def serve(path, image=DEFAULT_IMAGE, *, stopping=None, ready=None, sandbox_factory=DockerSandbox, replay=False, max_workers=1):
+    """Only accept a session when a slot is free; cleanup retains its slot."""
+    if type(max_workers) is not int or not 1 <= max_workers <= MAX_PARALLEL_WORKERS or (replay and max_workers != 1):
+        raise ValueError("Invalid broker concurrency limit")
     stopping = stopping if stopping is not None else Event()
     path = Path(path).absolute()
     parent = path.parent
@@ -215,18 +219,40 @@ def serve(path, image=DEFAULT_IMAGE, *, stopping=None, ready=None, sandbox_facto
             listener.bind(str(path))
             try:
                 path.chmod(0o600)
-                listener.listen(1)
+                listener.listen(max_workers)
                 listener.settimeout(.2)
                 if ready is not None:
                     ready.set()
-                while not stopping.is_set():
-                    try:
-                        sock, _ = listener.accept()
-                    except TimeoutError:
-                        continue
+
+                def session(sock):
                     with sock:
                         handle_connection(sock, image_id, stopping=stopping, sandbox_factory=sandbox_factory,
                                           profile_registry=registry_path(path), replay=replay)
+
+                # No unbounded executor backlog: each admitted socket owns one
+                # slot until its handler has exited and sandbox cleanup ran.
+                with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="sandbox") as pool:
+                    active = set()
+                    try:
+                        while not stopping.is_set():
+                            done = {f for f in active if f.done()}
+                            for future in done:
+                                future.result()
+                            active -= done
+                            if len(active) >= max_workers:
+                                wait(active, timeout=.2, return_when=FIRST_COMPLETED)
+                                continue
+                            try:
+                                sock, _ = listener.accept()
+                            except TimeoutError:
+                                continue
+                            try:
+                                active.add(pool.submit(session, sock))
+                            except BaseException:
+                                sock.close()
+                                raise
+                    finally:
+                        stopping.set()
             finally:
                 path.unlink(missing_ok=True)
 
@@ -240,7 +266,7 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopping.set())
     logging.basicConfig(level=logging.INFO)
-    serve(args.socket, args.image, stopping=stopping)
+    serve(args.socket, args.image, stopping=stopping, max_workers=runner_slots())
 
 
 if __name__ == "__main__":
