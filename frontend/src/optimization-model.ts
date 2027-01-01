@@ -13,7 +13,8 @@ export type OptimizationSpec={method:Method;objective:Objective;axes:Axis[];max_
 export type OptimizationForm={method:Method;objective:Objective;axes:AxisInput[];maxTrials:string;seed:string;minTrades:string;holdoutStart?:string;walkForward?:WalkForwardForm};
 export type Trial={index:number;values:string[];status:'completed'|'invalid'|'unranked';score:string|null;run_id:string|null;trade_count:number|null;final_equity:string|null;return_pct:string|null;net_profit:string|null;profit_factor:string|null;sharpe_ratio:string|null;max_drawdown_pct:string|null;reason:string|null};
 export type PythonAxis=Axis&{indicator_id:null;value_type:"int"|"float"};
-export type PythonOptimizationSpec=OptimizationSpec&{kind:"python";axes:PythonAxis[];optimizer?:"platform"|"native"};
+export type PythonResearchBudget={bar_evaluations:number;time_limit_seconds:number};
+export type PythonOptimizationSpec=OptimizationSpec&{kind:"python";axes:PythonAxis[];optimizer?:"platform"|"native";research_budget?:PythonResearchBudget|null};
 export type PythonTemplate=Extract<Draft,{kind:"python"}>;
 export type HoldoutResult={full_input_id:string;input_id:string;training_start:string;start:string;end:string;warmup_start:string;trial:Trial|null};
 export type NativeOptimizationSummary={version:string;scores:(string|null)[];best_index:number|null};
@@ -189,9 +190,12 @@ export function axisLabel(definition:Definition|PythonTemplate,axis:Axis):string
 
 
 export type PythonAxisInput=AxisInput&{valueType:"int"|"float"};
-export type PythonOptimizationForm=Omit<OptimizationForm,"axes">&{axes:PythonAxisInput[];optimizer:"platform"|"native"};
+export type PythonOptimizationForm=Omit<OptimizationForm,"axes">&{axes:PythonAxisInput[];optimizer:"platform"|"native";extendedBudget?:boolean;barBudget?:string;timeMinutes?:string};
 export const MAX_PYTHON_TRIALS=32;
 export const MAX_PYTHON_BAR_EVALUATIONS=2_000_000;
+export const MAX_EXTENDED_PYTHON_TRIALS=10_000;
+export const MAX_EXTENDED_PYTHON_BAR_EVALUATIONS=20_000_000_000;
+export const MAX_EXTENDED_PYTHON_MINUTES=43_200;
 const RESERVED=new Set(["environment","self","init","next","data","orders","trades","position",
   "equity","closed_trades","buy","sell","I"]);
 export function newPythonAxis():PythonAxisInput{
@@ -205,7 +209,12 @@ export function makePythonOptimizationRequest(id:string,revision:number,scenario
   if(draft.engine==="backtesting"&&(!["shares","linear"].includes(scenario.market)||Number(scenario.config.max_leverage)!==1||Number(scenario.config.slippage_bps)!==0))
     throw Error("Backtesting.py: MOEX shares или Bybit linear, плечо 1, нулевое проскальзывание.");
   const run=makeRun(id,revision,scenario);
-  const max_trials=integer(form.maxTrials,"Лимит испытаний",1,MAX_PYTHON_TRIALS);
+  if(form.extendedBudget&&(form.optimizer!=="platform"||form.walkForward))throw Error("Расширенный бюджет доступен в платформенном Grid/Random без Walk-Forward.");
+  const research_budget:PythonResearchBudget|undefined=form.extendedBudget?{
+    bar_evaluations:integer(form.barBudget??"","Бюджет свечей × испытаний",1,MAX_EXTENDED_PYTHON_BAR_EVALUATIONS),
+    time_limit_seconds:integer(form.timeMinutes??"","Общее время, минут",0,MAX_EXTENDED_PYTHON_MINUTES)*60
+  }:undefined;
+  const max_trials=integer(form.maxTrials,"Лимит испытаний",1,research_budget?MAX_EXTENDED_PYTHON_TRIALS:MAX_PYTHON_TRIALS);
   const seed=integer(form.seed,"Seed",0,2**32-1),min_trades=integer(form.minTrades,"Минимум сделок",0,1_000_000);
   if(form.axes.length<1||form.axes.length>MAX_AXES)throw Error("Выберите от 1 до 8 параметров.");
   if(new Set(form.axes.map(a=>a.target.trim())).size!==form.axes.length)throw Error("Один параметр нельзя выбирать дважды.");
@@ -229,6 +238,6 @@ export function makePythonOptimizationRequest(id:string,revision:number,scenario
   const holdout_start=holdoutBoundary(run.start,run.end,form.holdoutStart);
   const wf=walkForwardPlan(run,form,trialCount,true,form.optimizer==="native");
   const maximumBars=wf?.maximumBars??evaluations(run,form.optimizer==="native"?2*trialCount+1:trialCount,holdout_start);
-  const spec:PythonOptimizationSpec={kind:"python",optimizer:form.optimizer,method:form.method,objective:form.objective,axes,max_trials,seed,min_trades,holdout_start,walk_forward:wf?.spec};
+  const spec:PythonOptimizationSpec={kind:"python",optimizer:form.optimizer,method:form.method,objective:form.objective,axes,max_trials,seed,min_trades,holdout_start,walk_forward:wf?.spec,...(research_budget?{research_budget}:{})};
   return {body:{run,spec},cardinality,trialCount:trialCount*(wf?.windows??1),maximumBars,windowCount:wf?.windows,unusedTail:wf?.unusedTail};
 }

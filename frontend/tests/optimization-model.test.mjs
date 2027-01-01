@@ -138,3 +138,16 @@ test('Walk-Forward charts preserve window gaps and only deduplicate within each 
   assert.deepEqual(result.map(r=>r.data.map(p=>p.value)),[[108],[108,100]]);
   assert.deepEqual(walkForwardSeries(points,'drawdown_pct').map(r=>r.data.map(p=>p.value)),[[2],[2,10]]);
 });
+
+test('extended Python budget admits a complete grid beyond 32, with explicit budget and zero overall time limit',async()=>{
+  const {newPythonForm,newPythonAxis,makePythonOptimizationRequest}=await import('../src/optimization-model.ts');
+  const scenario={...preset('bybit','linear','ENAUSDT'),start:'2025-01-01',end:'2025-07-01',warmupDays:30};
+  const draft={kind:'python',name:'SDK',description:'',source:'pass',signal_timeframe:'15m',require_full_coverage:false,engine:'sdk'};
+  const form={...newPythonForm(),axes:[{...newPythonAxis(),target:'period',mode:'range',from:'1',to:'40',step:'1'}],maxTrials:'40'};
+  const plan=()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,extendedBudget:true,barBudget:'20000000',timeMinutes:'0'});
+  assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,form));
+  assert.equal(plan().trialCount,40);
+  assert.deepEqual(plan().body.spec.research_budget,{bar_evaluations:20000000,time_limit_seconds:0});
+  assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,extendedBudget:true,barBudget:'0',timeMinutes:'0'}));
+  assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,extendedBudget:true,barBudget:'20000000',timeMinutes:'0',walkForward:{trainHours:'24',testHours:'24',mode:'rolling'}}),/Расширенный бюджет/);
+});

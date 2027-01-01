@@ -201,3 +201,50 @@ def test_saved_python_parameters_keep_types_and_merge():
                    {"factor":{"value_type":"float","value":"NaN"}}):
         with pytest.raises(ValidationError):
             PythonDraft(kind="python",name="SDK",source="pass",parameters=params)
+
+
+def test_extended_python_research_budget_is_explicit_and_preserves_old_modes():
+    from app.strategies.optimization import PythonResearchBudget, WalkForwardSpec
+    budget = PythonResearchBudget(bar_evaluations=20_000_000, time_limit_seconds=0)
+    spec = PythonOptimizationSpec(kind="python", axes=(parameter(tuple(range(1, 41))),),
+                                  max_trials=40, research_budget=budget)
+    assert len(spec.indices()) == 40
+    assert PythonOptimizationSpec.model_validate_json(spec.model_dump_json()) == spec
+    for extra in ({"optimizer": "native"}, {"walk_forward": WalkForwardSpec(train_minutes=1,test_minutes=1)}):
+        with pytest.raises(ValidationError, match="Extended research budget"):
+            PythonOptimizationSpec(kind="python", axes=(parameter(),), research_budget=budget, **extra)
+    for kwargs in ({"bar_evaluations": 0, "time_limit_seconds": 0},
+                   {"bar_evaluations": 20_000_000_001, "time_limit_seconds": 0},
+                   {"bar_evaluations": 10, "time_limit_seconds": -1},
+                   {"bar_evaluations": 10, "time_limit_seconds": 2_592_001}):
+        with pytest.raises(ValidationError):
+            PythonResearchBudget(**kwargs)
+
+
+def test_extended_budget_no_global_deadline_still_bounds_each_sandbox():
+    from app.strategies.optimization import PythonResearchBudget
+    inputs, _ = example(1)
+    definition = PythonDraft(kind="python", name="SDK", source="pass")
+    clock = [0.]
+    calls = []
+
+    def runner(inputs,source,**kwargs):
+        calls.append(kwargs["total_seconds"])
+        clock[0] += 901
+        return run_strategy(inputs,SignalStrategy,signal_timeframe=kwargs["signal_timeframe"],
+            strategy_spec=StrategySpec.from_parameters("isolated-python","1",kwargs["parameters"]),
+            cancelled=kwargs["cancelled"])
+
+    budget = PythonResearchBudget(bar_evaluations=len(inputs.dataset.candles)*2, time_limit_seconds=0)
+    spec = PythonOptimizationSpec(kind="python", axes=(parameter(),), min_trades=0, research_budget=budget)
+    with patch("app.strategies.python_optimization.monotonic",side_effect=lambda:clock[0]), \
+         patch("app.strategies.python_optimization.run_isolated",side_effect=runner), \
+         patch("app.strategies.python_optimization.MAX_PYTHON_BAR_EVALUATIONS",1):
+        assert len(optimize_python(inputs,definition,spec,broker_socket="/broker").trials)==2
+        assert calls == [900,900]
+        with pytest.raises(ValueError,match="budget"):
+            optimize_python(inputs,definition,spec.model_copy(update={"research_budget":budget.model_copy(update={"bar_evaluations":1})}),broker_socket="/broker")
+        assert len(calls)==2
+        with pytest.raises(SandboxError,match="time limit"):
+            optimize_python(inputs,definition,spec.model_copy(update={"research_budget":budget.model_copy(update={"time_limit_seconds":60})}),broker_socket="/broker")
+        assert calls[-1] == 60

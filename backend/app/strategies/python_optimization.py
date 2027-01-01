@@ -1,4 +1,4 @@
-"""Sequential bounded optimization; the API never imports user code."""
+"""Sequential optimization with explicit research and sandbox budgets."""
 from decimal import Context, ROUND_HALF_EVEN, localcontext
 from time import monotonic
 from typing import Literal
@@ -54,9 +54,17 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
     if spec.holdout_start is not None:
         inputs,validation=split_inputs(full,spec.holdout_start)
     total=len(indices)+int(validation is not None)
-    if len(inputs.dataset.candles)*evaluations+(len(validation.dataset.candles) if validation else 0)>MAX_PYTHON_BAR_EVALUATIONS:
+    budget = spec.research_budget
+    max_evaluations = budget.bar_evaluations if budget is not None else MAX_PYTHON_BAR_EVALUATIONS
+    if len(inputs.dataset.candles)*evaluations+(len(validation.dataset.candles) if validation else 0)>max_evaluations:
         raise ValueError("Python optimization exceeds candle-evaluation budget")
-    deadline=monotonic()+MAX_PYTHON_SECONDS if deadline is None else deadline
+    seconds = budget.time_limit_seconds if budget is not None else MAX_PYTHON_SECONDS
+    if deadline is None:
+        deadline = monotonic()+seconds if seconds else float("inf")
+
+    def trial_seconds():
+        # A long research budget never relaxes the individual sandbox deadline.
+        return min(MAX_PYTHON_SECONDS, max(.01,deadline-monotonic()))
 
     def check():
         if cancelled and cancelled():
@@ -67,7 +75,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
 
     def evaluate(inputs,index,observer=None):
         params=definition.candidate_parameters(spec,index)
-        remaining=max(.01,deadline-monotonic())
+        remaining=trial_seconds()
         # Fresh approved sandbox each time. Any unexpected user-code/transport
         # failure aborts the sweep; never disguise it as a valid zero-return trial.
         if definition.engine=="backtesting":
@@ -102,7 +110,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
             raise BacktestCancelled()
         native_result=NativeOptimizationSummary.model_validate(optimize_native(
             inputs,definition,spec,broker_socket=broker_socket,cancelled=check,
-            total_seconds=max(.01,deadline-monotonic())))
+            total_seconds=trial_seconds()))
     for index in indices:
         if check():
             raise BacktestCancelled()

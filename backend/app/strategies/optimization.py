@@ -116,6 +116,16 @@ class OptimizationSpec(FrozenModel):
 
 
 MAX_PYTHON_TRIALS = 32
+MAX_EXTENDED_PYTHON_TRIALS = 10_000
+MAX_EXTENDED_PYTHON_BAR_EVALUATIONS = 20_000_000_000
+MAX_EXTENDED_PYTHON_SECONDS = 30 * 24 * 60 * 60
+
+
+class PythonResearchBudget(FrozenModel):
+    # Explicit opt-in; old request/report snapshots keep their historical limits.
+    bar_evaluations: int = Field(ge=1, le=MAX_EXTENDED_PYTHON_BAR_EVALUATIONS, strict=True)
+    time_limit_seconds: int = Field(ge=0, le=MAX_EXTENDED_PYTHON_SECONDS, strict=True)
+
 
 
 class PythonParameterAxis(FrozenModel):
@@ -145,12 +155,17 @@ class PythonParameterAxis(FrozenModel):
 class PythonOptimizationSpec(OptimizationSpec):
     kind: Literal["python"]
     axes: tuple[PythonParameterAxis, ...] = Field(min_length=1, max_length=8)
-    max_trials: int = Field(default=16, ge=1, le=MAX_PYTHON_TRIALS, strict=True)
+    max_trials: int = Field(default=16, ge=1, le=MAX_EXTENDED_PYTHON_TRIALS, strict=True)
+    research_budget: PythonResearchBudget | None = None
 
     optimizer: Literal["platform", "native"] = "platform"
 
     @model_validator(mode="after")
     def check_native_mode(self):
+        if self.research_budget is not None and (self.optimizer != "platform" or self.walk_forward is not None):
+            raise ValueError("Extended research budget is available for platform Grid/Random without Walk-Forward")
+        if self.research_budget is None and self.max_trials > MAX_PYTHON_TRIALS:
+            raise ValueError("More than 32 trials requires an explicit extended research budget")
         if self.optimizer == "native" and (self.method != "grid" or self.cardinality > MAX_PYTHON_TRIALS):
             raise ValueError("Backtest.optimize requires a full grid of at most 32 candidates")
         if self.optimizer == "native" and any(axis.field in {

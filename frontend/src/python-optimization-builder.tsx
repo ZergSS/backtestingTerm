@@ -2,7 +2,7 @@ import {WalkForwardFields} from "./walk-forward-fields";
 import {useState} from 'react';
 import {metricLabels} from './metric-labels';
 import {errorText} from './strategy-api';
-import {defaultHoldout,makePythonOptimizationRequest,MAX_AXES,MAX_PYTHON_BAR_EVALUATIONS,newPythonAxis,newPythonForm,objectives,type Method,type Objective,type PythonAxisInput,type PythonOptimizationForm,type PythonTemplate} from './optimization-model';
+import {defaultHoldout,makePythonOptimizationRequest,MAX_AXES,MAX_PYTHON_BAR_EVALUATIONS,MAX_PYTHON_TRIALS,MAX_EXTENDED_PYTHON_TRIALS,MAX_EXTENDED_PYTHON_BAR_EVALUATIONS,MAX_EXTENDED_PYTHON_MINUTES,newPythonAxis,newPythonForm,objectives,type Method,type Objective,type PythonAxisInput,type PythonOptimizationForm,type PythonTemplate} from './optimization-model';
 import type {Scenario} from './strategy-model';
 
 type Plan=ReturnType<typeof makePythonOptimizationRequest>;
@@ -22,14 +22,19 @@ export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dir
     <p className="sw-note">{draft.engine==="backtesting"?"Backtesting.py: имя числового параметра класса Strategy (например, period = 20).":"Python SDK: имя аргумента конструктора __init__(self, environment, period=20)."} Каждая комбинация выполняется в новом изолированном контейнере; исходный проект не изменяется.</p>
     <fieldset className="sw-opt-fieldset" disabled={locked||archived}>
       <div className="sw-fields">
-        {draft.engine==="backtesting"&&<label>Оптимизатор<select value={form.optimizer} onChange={e=>patch({optimizer:e.target.value as PythonOptimizationForm["optimizer"],method:"grid"})}><option value="platform">ZergsTraidingView</option><option value="native">Backtest.optimize() · 0.6.6</option></select></label>}
+        {draft.engine==="backtesting"&&<label>Оптимизатор<select value={form.optimizer} onChange={e=>patch({optimizer:e.target.value as PythonOptimizationForm["optimizer"],method:"grid",extendedBudget:false,maxTrials:"16"})}><option value="platform">ZergsTraidingView</option><option value="native">Backtest.optimize() · 0.6.6</option></select></label>}
         <label>Метод<select value={form.method} onChange={e=>patch({method:e.target.value as Method})}><option value="grid">Полный перебор (Grid Search)</option>{form.optimizer!=="native"&&<option value="random">Случайный поиск (Random Search)</option>}</select></label>
         <label>Целевая метрика<select value={form.objective} onChange={e=>patch({objective:e.target.value as Objective})}>{objectives.map(k=><option key={k} value={k}>{metricLabels[k]}</option>)}</select></label>
-        <label>Лимит испытаний<input type="number" min={1} max={32} step={1} value={form.maxTrials} onChange={e=>patch({maxTrials:e.target.value})}/></label>
+        <label>Лимит испытаний<input type="number" min={1} max={form.extendedBudget?MAX_EXTENDED_PYTHON_TRIALS:MAX_PYTHON_TRIALS} step={1} value={form.maxTrials} onChange={e=>patch({maxTrials:e.target.value})}/></label>
         <label>Мин. закрытых сделок<input type="number" min={0} max={1_000_000} step={1} value={form.minTrades} onChange={e=>patch({minTrades:e.target.value})}/></label>
         {form.method==="random"&&<label>Случайное зерно (Seed)<input type="number" min={0} max={2**32-1} step={1} value={form.seed} onChange={e=>patch({seed:e.target.value})}/></label>}
       </div>
-      <WalkForwardFields value={form.walkForward} onChange={walkForward=>patch({walkForward,holdoutStart:""})}/>
+      {form.optimizer==="platform"&&!form.walkForward&&<div className="sw-fields">
+        <label className="sw-check"><input type="checkbox" checked={!!form.extendedBudget} onChange={e=>patch(e.target.checked?{extendedBudget:true,barBudget:form.barBudget??"20000000",timeMinutes:form.timeMinutes??"60"}:{extendedBudget:false,maxTrials:String(Math.min(Number(form.maxTrials)||16,MAX_PYTHON_TRIALS))})}/> Расширенный бюджет исследования</label>
+        {form.extendedBudget&&<><label>Бюджет свечей × испытаний<input type="number" step={1} min={1} max={MAX_EXTENDED_PYTHON_BAR_EVALUATIONS} value={form.barBudget??""} onChange={e=>patch({barBudget:e.target.value})}/></label>
+        <label>Общее время, мин. (0 — без общего лимита)<input type="number" step={1} min={0} max={MAX_EXTENDED_PYTHON_MINUTES} value={form.timeMinutes??""} onChange={e=>patch({timeMinutes:e.target.value})}/></label></>}
+      </div>}
+      <WalkForwardFields value={form.walkForward} onChange={walkForward=>patch({walkForward,holdoutStart:"",...(walkForward?{extendedBudget:false,maxTrials:String(Math.min(Number(form.maxTrials)||16,MAX_PYTHON_TRIALS))}:{})})}/>
       {!form.walkForward&&<>      <div className="sw-fields">
         <label>Начало Out-of-Sample (UTC, необязательно)<input value={form.holdoutStart??""} onChange={e=>patch({holdoutStart:e.target.value})} placeholder="ГГГГ-ММ-ДД ЧЧ:ММ"/></label>
         <button type="button" className="secondary" onClick={()=>patch({holdoutStart:defaultHoldout(scenario)})}>Разделить 70 / 30</button>
@@ -46,12 +51,12 @@ export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dir
         {axis.mode==="range"?<div className="sw-fields">{([["from","От"],["to","До"],["step","Шаг"]] as const).map(([k,label])=><label key={k}>{label}<input inputMode="decimal" value={axis[k]} onChange={e=>change(i,{[k]:e.target.value})}/></label>)}</div>:<label>Значения<input value={axis.values} placeholder="5; 10; 20" onChange={e=>change(i,{values:e.target.value})}/></label>}
       </div>)}
       {form.optimizer==="native"&&<p className="sw-note">Нативный Grid Search без multiprocessing, затем независимая проверка всех кандидатов. Метрики библиотеки (с прогревом) и рейтинг платформы могут отличаться. Требуется backtesting==0.6.6 и заново подключённый проект.</p>}
-      <p className="sw-note">До 32 испытаний, 2 млн базовых свечей × испытаний, до 15 минут на исследование. Имена и типы должны соответствовать коду стратегии. Ошибки исполнения останавливают исследование; используйте точку для дробных значений.</p>
+      <p className="sw-note">{form.extendedBudget?"До 10 000 испытаний. Общий бюджет настраивается; каждый sandbox по-прежнему ограничен 15 минутами. Исследование пока последовательное, без checkpoint.":"До 32 испытаний, 2 млн базовых свечей × испытаний, до 15 минут на исследование."} Имена и типы должны соответствовать коду стратегии. Ошибки исполнения останавливают исследование; используйте точку для дробных значений.</p>
     </fieldset>
     {problem&&<p className="sw-error" role="alert">{problem}</p>}
     {plan&&<div className="sw-opt-plan"><div><span>Всего комбинаций</span><strong>{plan.cardinality.toLocaleString("ru-RU")}</strong></div><div><span>Будет проверено</span><strong>{plan.trialCount}</strong></div><div><span>Свечей × испытаний (макс.)</span><strong>{plan.maximumBars.toLocaleString("ru-RU")}</strong></div></div>}
     {plan?.windowCount&&<p className="sw-note">Окон: {plan.windowCount}. Дополнительно одна проверка победителя на окно. Неиспользованный хвост: {plan.unusedTail} мин.</p>}
-    {plan&&plan.maximumBars>MAX_PYTHON_BAR_EVALUATIONS&&<p className="sw-note">Оценка превышает лимит 2 млн свечей; сервер проверит фактическую историю.</p>}
+    {plan&&plan.maximumBars>(plan.body.spec.research_budget?.bar_evaluations??MAX_PYTHON_BAR_EVALUATIONS)&&<p className="sw-note">Оценка превышает выбранный бюджет свечей; сервер проверит фактическую историю.</p>}
     <div className="sw-row"><p className="sw-note">Подбор на истории (in-sample). Условия исполнения — справа.</p><button type="submit" disabled={locked||!plan}>Запустить оптимизацию</button></div>
   </form>;
 }
