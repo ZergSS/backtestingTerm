@@ -1,6 +1,6 @@
-"""Minimal job-control API; the archive browser is planned for 12.4."""
+"""Durable job-control API."""
 from fastapi import APIRouter, HTTPException, Query, Request
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.market_data.archive_jobs import DownloadRequest, JobConflict, JobNotFound
 
@@ -21,6 +21,8 @@ async def call(operation):
         raise HTTPException(404, str(exc)) from exc
     except JobConflict as exc:
         raise HTTPException(409, str(exc)) from exc
+    except IntegrityError as exc:
+        raise HTTPException(409, "Archive record is referenced or conflicts with another operation") from exc
     except SQLAlchemyError as exc:
         raise HTTPException(503, "Archive database unavailable") from exc
 
@@ -64,3 +66,8 @@ async def resume(request: Request, job_id: str):
     row = await call(worker.store.resume(job_id))
     worker.notify()
     return row
+
+
+@router.delete("/{job_id}", status_code=204)
+async def delete_history(request: Request, job_id: str):
+    await call(service(request).store.delete_history(job_id))

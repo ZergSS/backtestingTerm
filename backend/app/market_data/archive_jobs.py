@@ -233,6 +233,14 @@ class DownloadStore:
                     .where(days.c.job_id == job_id).order_by(days.c.day)
                     .limit(limit).offset(offset))).mappings()]
 
+    async def delete_history(self, job_id):
+        async with self.mutation() as conn:
+            row = await self._row(conn, job_id, locked=True)
+            if row["status"] not in TERMINAL:
+                raise JobConflict("Stop the active job before deleting its history")
+            await conn.execute(days.delete().where(days.c.job_id == job_id))
+            await conn.execute(jobs.delete().where(jobs.c.id == job_id))
+
     async def cancel(self, job_id):
         async with self.mutation() as conn:
             row = await self._row(conn, job_id, locked=True)

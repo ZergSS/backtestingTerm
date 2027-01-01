@@ -5,14 +5,15 @@ row is an orphan, never visible to readers. A catalog row without its exact
 file is an integrity failure, never silently replaced from a provider.
 """
 import asyncio
+import json
+import os
+import re
+from collections.abc import Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
-import json
-import os
 from pathlib import Path
-import re
-from typing import Iterable
 from uuid import uuid4
 
 import polars as pl
@@ -167,9 +168,9 @@ class ArchiveEntry(BaseModel):
 
 def _key_columns(key):
     instrument = key.instrument
-    return dict(exchange=instrument.exchange.value, market=instrument.market,
-                symbol=instrument.symbol, timeframe=instrument.base_timeframe.value,
-                day=key.day)
+    return {"exchange": instrument.exchange.value, "market": instrument.market,
+                "symbol": instrument.symbol, "timeframe": instrument.base_timeframe.value,
+                "day": key.day}
 
 
 def _entry(row):
@@ -230,6 +231,22 @@ class ArchiveStore:
             raise ValueError("Invalid archive ID")
         return self.directory / (block_id + ".parquet")
 
+    @asynccontextmanager
+    async def guard(self, block_id):
+        """Serialize file publication, verification and explicit removal across workers."""
+        self.path(block_id)
+        import fcntl  # Linux Docker volume, including Docker Desktop
+        locks = self.directory / ".locks"
+        locks.mkdir(exist_ok=True)
+        with (locks / block_id[:2]).open("a+b") as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(.025)
+            yield
+
     @staticmethod
     def _physical(path):
         # Each daily block is small; hash the actual file, not just its name.
@@ -286,6 +303,10 @@ class ArchiveStore:
         if not isinstance(source, str) or not source.strip() or len(source) > 128:
             raise ValueError("Invalid archive source label")
         block = await asyncio.to_thread(validate_day, key, rows)
+        async with self.guard(block.id):
+            return await self._publish_block(key, block, source)
+
+    async def _publish_block(self, key, block, source):
         # An existing catalog row must always match the original bytes. Do
         # not re-create a missing file even if supplied the same candle data.
         try:
@@ -321,6 +342,6 @@ class ArchiveStore:
         return block
 
     async def read(self, block_id):
-        self.path(block_id)  # validate ID before SQL
-        entry = await self.catalog.get(block_id)
-        return await asyncio.to_thread(self._verified, entry)
+        async with self.guard(block_id):
+            entry = await self.catalog.get(block_id)
+            return await asyncio.to_thread(self._verified, entry)
