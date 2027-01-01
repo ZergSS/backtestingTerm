@@ -163,3 +163,23 @@ test('parallel Python workers are explicit and restricted to independent platfor
   assert.throws(()=>plan({parallelWorkers:'9'}));
   assert.throws(()=>plan({parallelWorkers:'2',holdoutStart:'2025-01-03'}),/Параллельные/);
 });
+
+test('scenario timeframe labels, mixed axes and validation are consistent across editors',async()=>{
+  const {newPythonForm,newPythonAxis,makePythonOptimizationRequest,scenarioTargets,newAxis,axisValueLabel}=await import('../src/optimization-model.ts');
+  const scenario={...preset('bybit','linear','ENAUSDT'),start:'2025-01-01',end:'2025-01-04',warmupDays:1};
+  const draft={kind:'python',name:'SDK',source:'pass',signal_timeframe:'15m',engine:'sdk'};
+  const frame={...newPythonAxis(),scope:'scenario',target:'signal_timeframe',values:'5m; 15m; 1h'};
+  const fee={...newPythonAxis(),scope:'scenario',target:'fee_rate',valueType:'float',values:'0.0005; 0.001'};
+  const python={...newPythonForm(),axes:[{...newPythonAxis(),target:'period',values:'200;300'},frame,fee]};
+  const plan=makePythonOptimizationRequest('x',1,scenario,draft,python);
+  assert.equal(plan.trialCount,12);
+  assert.deepEqual(plan.body.spec.axes[1].values,['5','15','60']);
+  assert.equal(axisValueLabel(plan.body.spec.axes[1],'60'),'1h');
+  assert.equal(plan.body.spec.axes[2].scope,'scenario');
+  assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...python,holdoutStart:'2025-01-03'}),/In-Sample/);
+  assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...python,axes:[{...frame,values:'2m'}]}));
+  const visualAxis={...newAxis(scenarioTargets('5m',scenario)[0]),values:'5m; 1h'};
+  const v=makeOptimizationRequest('x',1,scenario,definition,form([visualAxis]));
+  assert.deepEqual(v.body.spec.axes[0].values,['5','60']);
+  assert.equal(v.body.spec.axes[0].scope,'scenario');
+});

@@ -7,15 +7,22 @@ from pydantic import AwareDatetime, Field, model_validator, field_validator
 from app.backtest.data import FrozenModel, InstrumentKey, normalize_period, validate_account_settings
 from app.models.market import Timeframe
 from app.history_period import validate_online_period
-from app.strategies.optimization import OptimizationSpec, PythonOptimizationSpec, PythonParameterAxis, Number
+from app.strategies.optimization import OptimizationSpec, PythonOptimizationSpec, PythonParameterAxis, Number, CandidateScenario
 from app.strategies.visual import VisualStrategyDefinition
 from app.trading import AccountConfig
 from app.project_snapshot import SHA,MODULE,CLASS,Engine,strategy_wrapper
 
 
+class ResearchOrigin(FrozenModel):
+    optimization_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    candidate_index: int = Field(ge=0)
+    scenario: CandidateScenario
+
+
 class VisualDraft(FrozenModel):
     kind: Literal["visual"]
     definition: VisualStrategyDefinition
+    research_origin: ResearchOrigin | None = None
 
     @property
     def title(self):
@@ -64,6 +71,7 @@ class PythonDraft(FrozenModel):
 
     # Decimal strings + explicit types survive JSON/JavaScript round trips.
     parameters: dict[str, SavedPythonParameter] = Field(default_factory=dict, max_length=8)
+    research_origin: ResearchOrigin | None = None
 
     @field_validator("parameters")
     @classmethod
@@ -80,10 +88,10 @@ class PythonDraft(FrozenModel):
 
     def candidate_saved_parameters(self, spec, index):
         return {**self.parameters, **{axis.field: SavedPythonParameter(value_type=axis.value_type,value=value)
-            for axis,value in zip(spec.axes,spec.values_at(index),strict=True)}}
+            for axis,value in zip(spec.axes,spec.values_at(index),strict=True) if axis.scope=="strategy"}}
 
     def validate_sweep(self, spec):
-        names = set(self.parameters) | {a.field for a in spec.axes}
+        names = set(self.parameters) | {a.field for a in spec.axes if a.scope=="strategy"}
         if len(names) > 8:
             raise ValueError("At most 8 fixed and optimized Python parameters in total")
         if spec.optimizer == "native" and names & {

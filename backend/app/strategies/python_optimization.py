@@ -17,7 +17,8 @@ from app.strategies.isolated.native_host import run_native, NativeRun, optimize_
 from app.strategies.isolated.protocol import SandboxError
 from app.strategies.models import PythonDraft
 from app.strategies.optimization import (OptimizationResult, PythonOptimizationSpec,
-                                         Trial, HoldoutResult, WalkForwardResult, NativeOptimizationSummary, split_inputs, complete_holdout, rank_trials, score_trial)
+                                         Trial, HoldoutResult, WalkForwardResult, NativeOptimizationSummary, split_inputs, complete_holdout, rank_trials, score_trial,
+                                         CandidateScenario, candidate_inputs, candidate_timeframe, has_scenario_axes, validate_scenario_plan)
 
 MAX_PYTHON_BAR_EVALUATIONS = 2_000_000
 MAX_PYTHON_SECONDS = 900
@@ -64,6 +65,9 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
     if broker_socket is None:
         raise SandboxError("Python isolated runner broker unavailable")
     definition.validate_sweep(spec)
+    validate_scenario_plan(spec,inputs.dataset.instrument,inputs.account_config(),native_engine=definition.engine=="backtesting")
+    scenario_axes=has_scenario_axes(spec)
+    dataset_id,base_input_id=inputs.identities() if scenario_axes else (None,None)
     resumable=checkpoint is not None
     if resumable and (spec.optimizer!="platform" or spec.walk_forward is not None or spec.holdout_start is not None):
         raise ValueError("Checkpoint supported only for independent platform trials")
@@ -76,9 +80,16 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
     if tuple(t.index for t in resume_trials)!=indices[:len(resume_trials)] or any(
             t.values!=spec.values_at(t.index) for t in resume_trials):
         raise ValueError("Saved candidates do not match optimization plan")
-    if resume_trials and (resume_identity is None or resume_identity.get("input_id")!=inputs.input_id
+    if resume_trials and (resume_identity is None or resume_identity.get("input_id")!=(base_input_id if scenario_axes else inputs.input_id)
                           or resume_identity.get("format")!=1):
         raise ValueError("Frozen research checkpoint identity changed")
+    if scenario_axes:
+        for trial in resume_trials:
+            candidate=candidate_inputs(inputs,spec,trial.index)
+            if (trial.scenario is None or trial.scenario.input_id!=candidate.input_id_for_dataset(dataset_id)
+                    or trial.scenario.config!=candidate.account_config()
+                    or trial.scenario.signal_timeframe!=candidate_timeframe(definition.signal_timeframe,spec,trial.index)):
+                raise ValueError("Saved candidate scenario mismatch")
     native=spec.optimizer=="native"
     if native and definition.engine!="backtesting":
         raise ValueError("Backtest.optimize requires a Backtesting.py project")
@@ -115,19 +126,27 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
 
     def evaluate(inputs,index,observer=None):
         params=definition.candidate_parameters(spec,index)
+        candidate=definition
+        if scenario_axes:
+            inputs=candidate_inputs(inputs,spec,index)
+            candidate=definition.model_copy(update={"signal_timeframe":candidate_timeframe(definition.signal_timeframe,spec,index)})
         remaining=trial_seconds()
         # Fresh approved sandbox each time. Any unexpected user-code/transport
         # failure aborts the sweep; never disguise it as a valid zero-return trial.
         if definition.engine=="backtesting":
-            run=run_native(inputs,definition,broker_socket=broker_socket,parameters=params,
+            run=run_native(inputs,candidate,broker_socket=broker_socket,parameters=params,
                            cancelled=check,total_seconds=remaining)
         else:
-            run=run_isolated(inputs,definition.source,broker_socket=broker_socket,
+            run=run_isolated(inputs,candidate.source,broker_socket=broker_socket,
                 profile_image=definition.environment_image,parameters=params,
-                signal_timeframe=definition.signal_timeframe,
-                require_full_coverage=definition.require_full_coverage,
+                signal_timeframe=candidate.signal_timeframe,
+                require_full_coverage=candidate.require_full_coverage,
                 cancelled=check,total_seconds=remaining)
         current=research_identity(run) if resumable else None
+        if scenario_axes:
+            if run.input_id!=inputs.input_id_for_dataset(dataset_id):
+                raise ValueError("Candidate input identity mismatch")
+            if current is not None: current={**current,"input_id":base_input_id}
         if isinstance(run,NativeRun):
             stats=run.native_report.statistics
             if observer is not None:
@@ -140,7 +159,10 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
                 stats=report(run.trades,run.equity_history,inputs.account_config().balance,
                     252 if moex else 365,"Europe/Moscow" if moex else "UTC",
                     curve_stride=max(1,len(run.equity_history)))
-        return score_trial(spec,index,spec.values_at(index),run.run_id,stats),current
+        trial=score_trial(spec,index,spec.values_at(index),run.run_id,stats)
+        if scenario_axes:
+            trial=trial.model_copy(update={"scenario":CandidateScenario(input_id=run.input_id,signal_timeframe=candidate.signal_timeframe,config=inputs.account_config())})
+        return trial,current
 
     trials=list(resume_trials)
     if progress:

@@ -331,9 +331,12 @@ class BacktestInput(FrozenModel):
     def identities(self) -> tuple[str, str]:
         # Hash the history once when both identifiers are needed.
         dataset_id = self.dataset.dataset_id
-        input_id = sha256(_json([SCHEMA_VERSION, dataset_id,
-                                self.account_config_json]).encode()).hexdigest()
-        return dataset_id, input_id
+        return dataset_id, self.input_id_for_dataset(dataset_id)
+
+    def input_id_for_dataset(self, dataset_id: str) -> str:
+        # Caller must supply the identity of this same immutable dataset.
+        return sha256(_json([SCHEMA_VERSION, dataset_id,
+                            self.account_config_json]).encode()).hexdigest()
 
     @property
     def input_id(self) -> str:

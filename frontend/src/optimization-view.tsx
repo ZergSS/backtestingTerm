@@ -6,7 +6,7 @@ import {useEffect,useRef,useState,type Dispatch,type SetStateAction} from 'react
 import {PythonOptimizationBuilder} from "./python-optimization-builder";
 import {api,errorText} from './strategy-api';
 import {metricLabels} from './metric-labels';
-import {availableTargets,axisLabel,defaultHoldout,isActive,makeOptimizationRequest,makePythonOptimizationRequest,MAX_AXES,MAX_BAR_EVALUATIONS,newAxis,newForm,objectives,rankedTrials,targetKey,type AxisInput,type Method,type Objective,type OptimizationForm,type OptimizationJob,type OptimizationReport,type Trial} from './optimization-model';
+import {availableTargets,axisLabel,axisValueLabel,defaultHoldout,isActive,makeOptimizationRequest,makePythonOptimizationRequest,MAX_AXES,MAX_BAR_EVALUATIONS,newAxis,newForm,objectives,rankedTrials,targetKey,type AxisInput,type Method,type Objective,type OptimizationForm,type OptimizationJob,type OptimizationReport,type Trial} from './optimization-model';
 import type {Definition,Draft,Scenario} from './strategy-model';
 
 const stateLabels:Record<string,string>={queued:'В очереди',preparing:'Загрузка истории',running:'Расчёт',reporting:'Отчёт',completed:'Готово',failed:'Ошибка',cancelled:'Отменён',paused:'Пауза'};
@@ -46,7 +46,7 @@ function Builder({definition,scenario,strategyId,version,dirty,archived,locked,o
   definition:Definition;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;locked:boolean;onLaunch:(plan:Plan)=>void;
 }){
   const [form,setForm]=useState<OptimizationForm>(()=>newForm(definition));
-  const targets=availableTargets(definition);
+  const targets=availableTargets(definition,scenario);
   const unused=targets.filter(t=>!form.axes.some(a=>a.target===targetKey(t)));
   const patch=(part:Partial<OptimizationForm>)=>setForm(f=>({...f,...part}));
   const changeAxis=(index:number,change:Partial<AxisInput>)=>setForm(f=>({...f,axes:f.axes.map((a,i)=>i===index?{...a,...change}:a)}));
@@ -75,12 +75,13 @@ function Builder({definition,scenario,strategyId,version,dirty,archived,locked,o
       {form.axes.map((axis,i)=><div className="sw-opt-axis" key={i}>
         <div className="sw-opt-axis-head">
           <label>Параметр<select aria-label={'Параметр '+(i+1)} value={axis.target} onChange={e=>{const target=targets.find(t=>targetKey(t)===e.target.value);if(target)changeAxis(i,newAxis(target));}}>{targets.filter(t=>targetKey(t)===axis.target||!form.axes.some(a=>a.target===targetKey(t))).map(t=><option key={targetKey(t)} value={targetKey(t)}>{t.label}</option>)}</select></label>
-          <label>Способ задания<select aria-label={'Способ задания '+(i+1)} value={axis.mode} onChange={e=>changeAxis(i,{mode:e.target.value as AxisInput['mode']})}><option value="list">Список</option><option value="range">Диапазон</option></select></label>
+          <label>Способ задания<select aria-label={'Способ задания '+(i+1)} value={axis.mode} onChange={e=>changeAxis(i,{mode:e.target.value as AxisInput['mode']})}><option value="list">Список</option><option value="range" disabled={targets.find(t=>targetKey(t)===axis.target)?.field==="signal_timeframe"}>Диапазон</option></select></label>
           <button type="button" className="secondary" aria-label={'Удалить параметр '+(i+1)} disabled={form.axes.length<=1} onClick={()=>patch({axes:form.axes.filter((_,j)=>i!==j)})}>×</button>
         </div>
-        {axis.mode==='range'?<div className="sw-fields">{([['from','От'],['to','До'],['step','Шаг']] as const).map(([key,title])=><label key={key}>{title}<input aria-label={title+' '+(i+1)} inputMode="decimal" value={axis[key]} onChange={e=>changeAxis(i,{[key]:e.target.value})}/></label>)}</div>:<label>Значения<input aria-label={'Значения '+(i+1)} value={axis.values} onChange={e=>changeAxis(i,{values:e.target.value})} placeholder="5; 9; 12"/></label>}
+        {axis.mode==='range'?<div className="sw-fields">{([['from','От'],['to','До'],['step','Шаг']] as const).map(([key,title])=><label key={key}>{title}<input aria-label={title+' '+(i+1)} inputMode="decimal" value={axis[key]} onChange={e=>changeAxis(i,{[key]:e.target.value})}/></label>)}</div>:<label>Значения<input aria-label={'Значения '+(i+1)} value={axis.values} onChange={e=>changeAxis(i,{values:e.target.value})} placeholder={targets.find(t=>targetKey(t)===axis.target)?.field==="signal_timeframe"?"5m; 15m; 1h":"5; 9; 12"}/></label>}
         <small className="sw-note">Текущее значение: {targets.find(t=>targetKey(t)===axis.target)?.current??'не задано'}</small>
       </div>)}
+      {form.axes.some(a=>targets.find(t=>targetKey(t)===a.target)?.scope==="scenario")&&<p className="sw-note">Оси сценария доступны в In-Sample. Прогрев должен быть достаточным для самого длинного таймфрейма. Лимит плеча счёта не изменяет плечо заявки.</p>}
       <p className="sw-note">До 8 параметров, 64 значений на параметр. Для дробных чисел используйте точку; список разделяйте пробелом, запятой или точкой с запятой. Диапазон включает конечное значение, если оно попадает на шаг.</p>
     </fieldset>
     {problem&&<p className="sw-error" role="alert">{problem}</p>}
@@ -105,7 +106,7 @@ function TrialTable({report,locked,onCandidate,onSave}:{report:OptimizationRepor
   const head=(key:typeof column,label:string)=><th key={key} aria-sort={column===key?(ascending?'ascending':'descending'):'none'}><button type="button" className="sw-opt-sort" onClick={()=>sort(key)}>{label}{column===key?(ascending?' ↑':' ↓'):''}</button></th>;
   return <><OptimizationHeatmap report={report} locked={locked} onCandidate={onCandidate} onSave={onSave}/><div className="sw-row"><h3>Комбинации параметров</h3><label>Показать<select value={filter} onChange={e=>setFilter(e.target.value as typeof filter)}><option value="all">Все ({report.trials.length})</option><option value="ranked">В рейтинге ({report.ranking.length})</option><option value="other">Вне рейтинга / недопустимые</option></select></label></div>
     <div className="sw-table-wrap sw-opt-table"><table><thead><tr>{head('rank','Место')}{report.spec.axes.map(a=><th key={targetKey(a)}>{axisLabel(report.template,a)}</th>)}{metricColumns.map(k=>head(k,metricLabels[k]))}<th>Статус</th><th>Действие</th></tr></thead>
-      <tbody>{rows.map(t=><tr key={t.index} className={rank.get(t.index)===1?'sw-opt-best':''}><td>{rank.get(t.index)??'—'}</td>{t.values.map((v,i)=><td key={i}>{v}</td>)}{metricColumns.map(k=><td key={k} className={k==='return_pct'||k==='net_profit'?t[k]==null?'':Number(t[k])<0?'sw-negative':'sw-positive':''}>{format(t[k])}</td>)}<td className="sw-opt-trial-status"><span className={'sw-status '+(t.status==='invalid'?'failed':t.status)}>{trialLabels[t.status]}</span><Reason trial={t}/></td><td><button type="button" className="secondary" disabled={locked||!t.run_id} onClick={()=>onCandidate(t.index)}>Backtest</button> <button type="button" className="secondary" disabled={locked||!t.run_id||!onSave} onClick={()=>onSave?.(t.index)}>Сохранить новой версией</button></td></tr>)}</tbody></table>
+      <tbody>{rows.map(t=><tr key={t.index} className={rank.get(t.index)===1?'sw-opt-best':''}><td>{rank.get(t.index)??'—'}</td>{t.values.map((v,i)=><td key={i}>{axisValueLabel(report.spec.axes[i],v)}</td>)}{metricColumns.map(k=><td key={k} className={k==='return_pct'||k==='net_profit'?t[k]==null?'':Number(t[k])<0?'sw-negative':'sw-positive':''}>{format(t[k])}</td>)}<td className="sw-opt-trial-status"><span className={'sw-status '+(t.status==='invalid'?'failed':t.status)}>{trialLabels[t.status]}</span><Reason trial={t}/></td><td><button type="button" className="secondary" disabled={locked||!t.run_id} onClick={()=>onCandidate(t.index)}>Backtest</button> <button type="button" className="secondary" disabled={locked||!t.run_id||!onSave} onClick={()=>onSave?.(t.index)}>Сохранить новой версией</button></td></tr>)}</tbody></table>
       {!rows.length&&<p className="sw-note">Нет комбинаций по этому фильтру.</p>}
     </div></>;
 }
@@ -169,7 +170,7 @@ export function OptimizationView(props:Props){
     if(!current||!canSave||!window.confirm('Создать новую версию стратегии с выбранными параметрами? Исходная версия останется неизменной.'))return;
     void action(async()=>{
       const next=await api<{id:string;revision:number}>('/optimizations/'+current.id+'/trials/'+index+'/save'+(windowIndex==null?'':'?window='+windowIndex),'POST',{expected_revision:current.revision});
-      if(mounted.current){setSavedNotice('Сохранена версия v'+next.revision+'.');const active=latestSelection.current;if(active.strategyId===next.id&&active.version===current.revision&&!active.dirty)onSaved(next.id,next.revision);}
+      if(mounted.current){setSavedNotice('Сохранена версия v'+next.revision+'.'+(report?.trials.find(t=>t.index===index)?.scenario?" Сценарий исходного кандидата сохранён в версии.":""));const active=latestSelection.current;if(active.strategyId===next.id&&active.version===current.revision&&!active.dirty)onSaved(next.id,next.revision);}
     });
   }
   function control(operation:"pause"|"resume"|"cancel"){
@@ -212,7 +213,7 @@ export function OptimizationView(props:Props){
       {current.status!=="completed"&&checkpoint?.id===current.id&&checkpoint.trials.length>0&&<section>
         <h3>Сохранённые испытания (последние {checkpoint.trials.length})</h3>
         <div className="sw-table-wrap"><table><thead><tr><th>Комбинация</th><th>Доходность, %</th><th>Просадка, %</th><th>Profit Factor</th><th>Сделок</th></tr></thead>
-          <tbody>{checkpoint.trials.map(t=><tr key={t.index}><td>{t.values.map((v,i)=>current.optimization_spec.axes[i].field+"="+v).join("; ")}</td><td>{format(t.return_pct)}</td><td>{format(t.max_drawdown_pct)}</td><td>{format(t.profit_factor)}</td><td>{format(t.trade_count)}</td></tr>)}</tbody>
+          <tbody>{checkpoint.trials.map(t=><tr key={t.index}><td>{t.values.map((v,i)=>current.optimization_spec.axes[i].field+"="+axisValueLabel(current.optimization_spec.axes[i],v)).join("; ")}</td><td>{format(t.return_pct)}</td><td>{format(t.max_drawdown_pct)}</td><td>{format(t.profit_factor)}</td><td>{format(t.trade_count)}</td></tr>)}</tbody>
         </table></div><p className="sw-note">Итоговый рейтинг и сохранение кандидата доступны после завершения всего исследования.</p>
       </section>}
       {current.error&&<p className="sw-error" role="alert">{current.error}</p>}{actionError?.area==='result'&&<p className="sw-error" role="alert">{actionError.message}</p>}

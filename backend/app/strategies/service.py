@@ -14,7 +14,7 @@ from app.backtest.data import BacktestInput
 from app.backtest.reporting import CSV_KINDS, _json_value, build_report, json_chunks, report_preview
 from app.strategies.artifacts import pack_chunks, pack_csv, pack_input
 from app.backtest.runner import BacktestCancelled
-from app.strategies.models import PythonDraft, RunRequest, VisualDraft
+from app.strategies.models import PythonDraft, RunRequest, VisualDraft, ResearchOrigin
 from app.strategies.isolated.host import run_isolated
 from app.strategies.isolated.native_host import run_native, NativeRun, validate_native_scenario
 from app.strategies.isolated.protocol import SandboxError
@@ -22,7 +22,8 @@ from app.strategies.isolated.parallel import runner_slots
 from app.strategies.isolated.environment_registry import read_registry, registry_path
 from app.strategies.store import Conflict, NotFound, StrategyStore
 from app.strategies.optimization import (OptimizationSpec, PythonOptimizationSpec,
-                                         candidate_definition, optimize_visual, split_inputs, slice_input, Trial)
+                                         candidate_definition, optimize_visual, split_inputs, slice_input, Trial,
+                                         candidate_config, candidate_inputs, candidate_timeframe, has_scenario_axes)
 from app.strategies.python_optimization import RESULT_ADAPTER, optimize_python, ResearchPaused
 from app.strategies.walk_forward import progress_total
 from app.strategies.visual import VisualStrategyDefinition, run_visual
@@ -148,6 +149,11 @@ class StrategyService:
         else:
             raise Conflict("Unknown optimization segment")
         if trial.run_id is None: raise Conflict("Invalid candidate cannot be backtested")
+        if has_scenario_axes(report.spec):
+            if trial.scenario is None or trial.scenario.config!=candidate_config(payload.config,report.spec,index):
+                raise Conflict("Candidate scenario snapshot mismatch")
+            payload=RunRequest.model_validate({**payload.model_dump(),"config":trial.scenario.config})
+            input_id=trial.scenario.input_id
         selection={"optimization_id":key,"candidate_index":index,
                    "expected_run_id":trial.run_id,"input_id":input_id}
         if result.holdout:
@@ -172,17 +178,22 @@ class StrategyService:
         if trial.run_id is None or trial.status=="invalid":
             raise Conflict("Invalid candidate cannot be saved")
         original=await self.store.get(source["strategy_id"],expected_revision)
+        origin=ResearchOrigin(optimization_id=key,candidate_index=index,scenario=trial.scenario) if trial.scenario else None
+        if has_scenario_axes(report.spec) and origin is None:
+            raise Conflict("Candidate scenario missing")
         if isinstance(report.template,PythonDraft):
             definition=PythonDraft.model_validate(original["draft"])
             if report.template!=definition:
                 raise Conflict("Optimization snapshot mismatch")
             draft=PythonDraft.model_validate({**definition.model_dump(),
-                "parameters":definition.candidate_saved_parameters(report.spec,index)})
+                "parameters":definition.candidate_saved_parameters(report.spec,index),
+                "signal_timeframe":candidate_timeframe(definition.signal_timeframe,report.spec,index),
+                "research_origin":origin})
         else:
             definition=VisualDraft.model_validate(original["draft"]).definition
             if report.template!=definition:
                 raise Conflict("Optimization snapshot mismatch")
-            draft=VisualDraft(kind="visual",definition=candidate_definition(definition,report.spec,index))
+            draft=VisualDraft(kind="visual",definition=candidate_definition(definition,report.spec,index),research_origin=origin)
         return await self.store.revise(source["strategy_id"],expected_revision,draft)
 
     async def cancel(self,key,*,kind="backtest"):
@@ -295,16 +306,33 @@ class StrategyService:
                 expected=context.holdout.trial if segment=="holdout" and context.holdout else next(
                     (t for t in context.trials if t.index==selection["candidate_index"]),None)
                 expected_input=context.holdout.input_id if segment=="holdout" and context.holdout else context.input_id
+                scenario_axes=has_scenario_axes(source.spec)
+                if scenario_axes:
+                    if expected is None or expected.scenario is None:
+                        raise ValueError("Missing candidate scenario")
+                    expected_input=expected.scenario.input_id
                 if (source.template!=definition or expected_input!=selection["input_id"] or
                     expected is None or expected.index!=selection["candidate_index"] or expected.run_id!=selection["expected_run_id"]):
                     raise ValueError("Optimization snapshot mismatch")
                 if python:
                     parameters=definition.candidate_parameters(source.spec,selection["candidate_index"])
+                    if scenario_axes:
+                        definition=definition.model_copy(update={"signal_timeframe":candidate_timeframe(definition.signal_timeframe,source.spec,selection["candidate_index"])})
                 else:
                     definition=candidate_definition(source.template,source.spec,selection["candidate_index"])
                 snapshot=await self.store.artifact(source_key,"input",job_kind="optimization")
                 inputs=await asyncio.to_thread(
                     lambda: BacktestInput.model_validate_json(gzip.decompress(snapshot)))
+                if scenario_axes:
+                    def selected_scenario_input():
+                        if inputs.input_id!=source.input_id:
+                            raise ValueError("Frozen optimization base identity changed")
+                        selected=candidate_inputs(inputs,source.spec,selection["candidate_index"])
+                        if (selected.input_id!=expected_input or selected.account_config()!=expected.scenario.config
+                            or selected.account_config()!=request.config or definition.signal_timeframe!=expected.scenario.signal_timeframe):
+                            raise ValueError("Candidate scenario snapshot mismatch")
+                        return selected,pack_input(selected,event)
+                    inputs,snapshot=await asyncio.to_thread(selected_scenario_input)
                 if context.holdout:
                     def selected_input():
                         original=inputs

@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 from app.backtest.runner import BacktestCancelled
 from app.strategies.models import RunRequest, StrategyDraft
-from app.strategies.optimization import OptimizationSpec, PythonOptimizationSpec, validate_targets
+from app.strategies.optimization import OptimizationSpec, PythonOptimizationSpec, validate_targets, validate_scenario_plan
 
 metadata=sa.MetaData()
 json_type=sa.JSON().with_variant(JSONB(),"postgresql")
@@ -193,6 +193,7 @@ class StrategyStore:
                 if isinstance(optimization, PythonOptimizationSpec):
                     try:
                         draft.validate_sweep(optimization)
+                        validate_scenario_plan(optimization,request.instrument,request.config,native_engine=draft.engine=="backtesting")
                     except ValueError as exc:
                         raise Conflict(str(exc)) from exc
                 if isinstance(optimization, PythonOptimizationSpec) and optimization.optimizer == "native" and draft.engine != "backtesting":
@@ -215,6 +216,7 @@ class StrategyStore:
                 if optimization is not None:
                     try:
                         validate_targets(definition,optimization)
+                        validate_scenario_plan(optimization,request.instrument,request.config)
                     except ValueError as exc:
                         raise Conflict(str(exc)) from exc
                     if request.instrument.market=="spot" and definition.short_entry:

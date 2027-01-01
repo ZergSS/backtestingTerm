@@ -324,6 +324,47 @@ def run_optimization(client,payload,engine,timeout,repeat=False, native=False, p
     print(f"PASS: {engine} {'Backtest.optimize()' if native else 'Python optimization'}, 2/2; exact candidate Backtest; {best['values']}; input={report['input_id']}",flush=True)
 
 
+
+def run_scenario_optimization(client,payload,engine,timeout):
+    """Compare two signal frames and two fixed scenario fee rates."""
+    axes=[{"scope":"scenario","field":"signal_timeframe","values":[5,15]},
+          {"scope":"scenario","field":"fee_rate","values":["0.0005","0.001"]}]
+    spec={"method":"grid","objective":"return_pct","min_trades":0,"axes":axes}
+    if engine!="visual":
+        spec.update(kind="python",optimizer="platform")
+        for axis,kind in zip(axes,("int","float"),strict=True):
+            axis["value_type"]=kind
+    key=call(client,"POST","/api/optimizations",status=202,json={"run":payload,"spec":spec}).json()["id"]
+    path="/api/optimizations/"+key
+    wait(client,path,timeout,done={"completed"},failures={"failed","cancelled"})
+    report=call(client,"GET",path+"/report").json()
+    trials=report["trials"]
+    require(len(trials)==4 and len({t["run_id"] for t in trials})==4,"Scenario trial identity mismatch")
+    require(len({t["scenario"]["input_id"] for t in trials})==2,"Scenario inputs must differ only by fees")
+    for trial in trials:
+        snapshot=trial["scenario"]
+        require(snapshot["signal_timeframe"]==trial["values"][0]+"m" and
+                Decimal(snapshot["config"]["fee_rate"])==Decimal(trial["values"][1]),"Scenario snapshot differs")
+    trial=trials[-1]
+    selected=call(client,"POST",path+f"/trials/{trial['index']}/backtest",status=202).json()
+    backtest="/api/backtests/"+selected["id"]
+    wait(client,backtest,timeout,done={"completed"},failures={"failed","cancelled"})
+    full=call(client,"GET",backtest+"/report").json()
+    require(full["metadata"]["run_id"]==trial["run_id"] and
+            full["metadata"]["input_id"]==trial["scenario"]["input_id"],"Exact scenario Backtest differs")
+    require(Decimal(full["statistics"]["return_pct"])==Decimal(trial["return_pct"]),"Scenario economic result differs")
+    base=call(client,"GET",path+"/export/input").json()
+    chosen=call(client,"GET",backtest+"/export/input").json()
+    require(base["dataset"]==chosen["dataset"],"Frozen history changed")
+    saved=call(client,"POST",path+f"/trials/{trial['index']}/save",status=201,
+               json={"expected_revision":payload["revision"]}).json()
+    origin=saved["draft"]["research_origin"]
+    require(origin["scenario"]==trial["scenario"] and origin["optimization_id"]==key,
+            "Saved revision must preserve source candidate")
+    draft=saved["draft"]["definition"] if engine=="visual" else saved["draft"]
+    require(draft["signal_timeframe"]==trial["scenario"]["signal_timeframe"],"Saved timeframe differs")
+    print(f"PASS: {engine} 4 scenario trials, exact timeframe, fee, frozen data, Backtest and saved origin",flush=True)
+
 def run_holdout(client,payload,engine,timeout,repeat=False):
     from app.backtest.data import BacktestInput
     from app.strategies.optimization import split_inputs
@@ -489,7 +530,7 @@ def run_saved_candidate(client,payload,engine,timeout):
     print(f"PASS: {engine} 2x2 heatmap data; saved v{saved['revision']}; original unchanged; ordinary Backtest identical",flush=True)
 
 
-def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False, walk_forward=False, save_candidate=False, replay=False, parallel_workers=1):
+def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False, walk_forward=False, save_candidate=False, replay=False, parallel_workers=1, scenario_optimize=False):
     name = name or PREFIX + uuid4().hex[:8]
     root = PROJECTS + "/" + name
     wait_for_services(client,min(timeout,60),require_replay=replay)
@@ -500,7 +541,7 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
     print(f"Acceptance project (retained): {name}", flush=True)
 
     call(client,"POST",PROJECTS,status=202,json={"name":name,"python":"3.12",
-                                               "dependencies":["backtesting==0.6.6" if native_optimize or holdout or walk_forward or save_candidate else "backtesting>=0.6.5,<0.7"]})
+                                               "dependencies":["backtesting==0.6.6" if native_optimize or holdout or walk_forward or save_candidate or scenario_optimize else "backtesting>=0.6.5,<0.7"]})
     wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
     call(client,"POST",root+"/packages",status=202,json={"action":"add","package":"pytest>=8,<10","group":"dev"})
     project=wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
@@ -553,6 +594,8 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
             run_walk_forward(client,payload,engine,timeout,repeat)
         if save_candidate:
             run_saved_candidate(client,payload,engine,timeout)
+        if scenario_optimize:
+            run_scenario_optimization(client,payload,engine,timeout)
     rule={"conditions":[{"left":{"kind":"price","field":"close"},"operator":"gt",
                          "right":{"kind":"constant","value":0}}]}
     visual=call(client,"POST","/api/strategies",status=201,json={"kind":"visual","definition":{
@@ -565,6 +608,8 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
         run_walk_forward(client,scenario(exchange,day,visual),"visual",timeout,repeat)
     if save_candidate:
         run_saved_candidate(client,scenario(exchange,day,visual),"visual",timeout)
+    if scenario_optimize:
+        run_scenario_optimization(client,scenario(exchange,day,visual),"visual",timeout)
     print(f"PASS: API/Docker acceptance {name}, {exchange}, {day}; no real orders",flush=True)
     print("Keep the project name for the separate ZIP restore check.",flush=True)
     return name
@@ -579,6 +624,7 @@ def main():
     parser.add_argument("--repeat",action="store_true",help="Repeat each backtest and compare complete reports")
     parser.add_argument("--optimize",action="store_true",help="Also sweep numeric SDK and native project parameters")
     parser.add_argument("--parallel-workers",type=int,choices=range(1,9),default=1,help="Compare platform trials with sequential results and verify checkpoints")
+    parser.add_argument("--scenario-optimize",action="store_true",help="Verify platform signal-frame and scenario fee axes, exact replay and saved origin")
     parser.add_argument("--native-optimize",action="store_true",help="Also call native Backtest.optimize() and verify its selected candidate")
     parser.add_argument("--holdout",action="store_true",help="Verify independent In-Sample / Out-of-Sample segments for all engines")
     parser.add_argument("--walk-forward",action="store_true",help="Verify two Walk-Forward windows and exact segment replays for all engines")
@@ -587,8 +633,10 @@ def main():
     args=parser.parse_args()
     if not 1<=args.port<=65535 or not 1<=args.timeout<=3600 or args.date>=datetime.now(UTC).date():
         parser.error("Choose valid port, timeout and a completed UTC day")
+    if args.save_candidate and args.scenario_optimize:
+        parser.error("Choose either --save-candidate or --scenario-optimize; both save a new revision")
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}",timeout=45,trust_env=False) as client:
-        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout,walk_forward=args.walk_forward,save_candidate=args.save_candidate,replay=args.replay,parallel_workers=args.parallel_workers)
+        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout,walk_forward=args.walk_forward,save_candidate=args.save_candidate,replay=args.replay,parallel_workers=args.parallel_workers,scenario_optimize=args.scenario_optimize)
 
 
 if __name__=="__main__":

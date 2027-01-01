@@ -4,14 +4,16 @@ export const MAX_AXES=8, MAX_AXIS_VALUES=64, MAX_TRIALS=128, MAX_BAR_EVALUATIONS
 export const objectives=['return_pct','net_profit','profit_factor','sharpe_ratio','max_drawdown_pct'] as const;
 export type Objective=typeof objectives[number];
 export type Method='grid'|'random';
-export type Target={indicator_id:string|null;field:string;label:string;current:string|null;integer:boolean;min:number;max:number;exclusiveMin?:boolean;exclusiveMax?:boolean};
+export type AxisScope="strategy"|"scenario";
+export type Target={scope?:AxisScope;indicator_id:string|null;field:string;label:string;current:string|null;integer:boolean;min:number;max:number;exclusiveMin?:boolean;exclusiveMax?:boolean};
 export type AxisInput={target:string;mode:'list'|'range';values:string;from:string;to:string;step:string};
-export type Axis={indicator_id:string|null;field:string;values:string[]};
+export type Axis={scope?:AxisScope;indicator_id:string|null;field:string;values:string[]};
 export type WalkForwardSpec={train_minutes:number;test_minutes:number;mode:"rolling"|"expanding"};
 export type WalkForwardForm={trainHours:string;testHours:string;mode:"rolling"|"expanding"};
 export type OptimizationSpec={method:Method;objective:Objective;axes:Axis[];max_trials:number;seed:number;min_trades:number;holdout_start?:string;walk_forward?:WalkForwardSpec};
 export type OptimizationForm={method:Method;objective:Objective;axes:AxisInput[];maxTrials:string;seed:string;minTrades:string;holdoutStart?:string;walkForward?:WalkForwardForm};
-export type Trial={index:number;values:string[];status:'completed'|'invalid'|'unranked';score:string|null;run_id:string|null;trade_count:number|null;final_equity:string|null;return_pct:string|null;net_profit:string|null;profit_factor:string|null;sharpe_ratio:string|null;max_drawdown_pct:string|null;reason:string|null};
+export type CandidateScenario={input_id:string;signal_timeframe:string;config:Record<string,unknown>};
+export type Trial={scenario?:CandidateScenario|null;index:number;values:string[];status:'completed'|'invalid'|'unranked';score:string|null;run_id:string|null;trade_count:number|null;final_equity:string|null;return_pct:string|null;net_profit:string|null;profit_factor:string|null;sharpe_ratio:string|null;max_drawdown_pct:string|null;reason:string|null};
 export type PythonAxis=Axis&{indicator_id:null;value_type:"int"|"float"};
 export type PythonResearchBudget={bar_evaluations:number;time_limit_seconds:number};
 export type PythonOptimizationSpec=OptimizationSpec&{kind:"python";axes:PythonAxis[];optimizer?:"platform"|"native";research_budget?:PythonResearchBudget|null;parallel_workers?:number};
@@ -46,11 +48,27 @@ export type WalkForwardAnalytics={
 };
 export type WalkForwardResult={windows:WalkForwardWindow[];evaluated_windows:number;skipped_windows:number;unused_tail_minutes:number;analytics?:WalkForwardAnalytics|null};
 export type OptimizationReport={kind?:"python";format_version:'1';input_id:string;template:Definition|PythonTemplate;spec:OptimizationSpec|PythonOptimizationSpec;trials:Trial[];ranking:number[];holdout?:HoldoutResult|null;native_result?:NativeOptimizationSummary|null;walk_forward_result?:WalkForwardResult|null};
-export type OptimizationJob={id:string;strategy_id:string;revision:number;status:string;processed_trials:number;total_trials:number|null;error:string|null;cancel_requested:boolean;resumable?:boolean;pause_requested?:boolean;research_elapsed_ms?:number;eta_seconds?:number|null;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string};optimization_spec:OptimizationSpec|PythonOptimizationSpec;summary?:{input_id:string;objective:Objective;trial_count:number;ranked_count:number;invalid_count:number;best:Trial|null}|null};
+export type OptimizationJob={id:string;strategy_id:string;revision:number;status:string;processed_trials:number;total_trials:number|null;error:string|null;cancel_requested:boolean;resumable?:boolean;pause_requested?:boolean;research_elapsed_ms?:number;eta_seconds?:number|null;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string;config?:Record<string,unknown>};optimization_spec:OptimizationSpec|PythonOptimizationSpec;summary?:{input_id:string;objective:Objective;trial_count:number;ranked_count:number;invalid_count:number;best:Trial|null}|null};
 
 const names:Record<string,string>={period:'Период',fast:'Быстрый период',slow:'Медленный период',signal:'Сигнал',adx_period:'ADX',multiplier:'Множитель',tenkan:'Tenkan',kijun:'Kijun',span_b:'Span B',displacement:'Сдвиг',margin:'Маржа',leverage:'Плечо',stop_loss_pct:'SL, % цены',take_profit_pct:'TP, % цены'};
-export const targetKey=(target:Pick<Target,'indicator_id'|'field'>)=>JSON.stringify([target.indicator_id,target.field]);
-export function availableTargets(definition:Definition):Target[]{
+export const targetKey=(target:Pick<Target,'indicator_id'|'field'|'scope'>)=>JSON.stringify(target.scope==="scenario"?["scenario",target.field]:[target.indicator_id,target.field]);
+const signalFrames:Record<string,string>={"1":"1m","5":"5m","15":"15m","30":"30m","60":"1h","240":"4h","1440":"1d","10080":"1w"};
+const frameMinutes=Object.fromEntries(Object.entries(signalFrames).map(([m,tf])=>[tf,m]));
+const scenarioNames:Record<string,string>={signal_timeframe:"Таймфрейм сигнала",max_leverage:"Макс. плечо счёта",fee_rate:"Комиссия (доля)",slippage_bps:"Проскальзывание, bps"};
+export function axisValueLabel(axis:Pick<Axis,"scope"|"field">,value:string){return axis.scope==="scenario"&&axis.field==="signal_timeframe"?signalFrames[String(Number(value))]??value:value;}
+export function scenarioTargets(timeframe:string,scenario?:Scenario,nativeEngine=false):Target[]{
+  const list:Target[]=[
+    {scope:"scenario",indicator_id:null,field:"signal_timeframe",label:scenarioNames.signal_timeframe,current:frameMinutes[timeframe]??"5",integer:true,min:1,max:10080},
+    {scope:"scenario",indicator_id:null,field:"fee_rate",label:scenarioNames.fee_rate,current:scenario?.config.fee_rate??"0.00055",integer:false,min:0,max:0.01}
+  ];
+  if(!nativeEngine){
+    list.push({scope:"scenario",indicator_id:null,field:"slippage_bps",label:scenarioNames.slippage_bps,current:scenario?.config.slippage_bps??"0",integer:false,min:0,max:100});
+    if(!scenario||!["spot","futures"].includes(scenario.market))list.push({scope:"scenario",indicator_id:null,field:"max_leverage",label:scenarioNames.max_leverage,current:scenario?.config.max_leverage??"1",integer:true,min:1,max:100});
+  }
+  return list;
+}
+
+export function availableTargets(definition:Definition,scenario?:Scenario):Target[]{
   const targets:Target[]=definition.indicators.flatMap(indicator=>Object.entries(indicatorKinds[indicator.kind]?.params??{}).map(([field,base])=>({
     indicator_id:indicator.id,field,label:indicator.id+' · '+indicator.kind.toUpperCase()+' · '+(names[field]??field),
     current:String(indicator[field]??base),integer:field!=='multiplier',min:field==='multiplier'?0:1,max:field==='multiplier'?20:500,
@@ -62,7 +80,7 @@ export function availableTargets(definition:Definition):Target[]{
     {indicator_id:null,field:'stop_loss_pct',label:'Риск · SL, % цены',current:risk.stop_loss_pct,integer:false,min:0,max:100,exclusiveMin:true,exclusiveMax:true},
     {indicator_id:null,field:'take_profit_pct',label:'Риск · TP, % цены',current:risk.take_profit_pct,integer:false,min:0,max:definition.short_entry?100:1000,exclusiveMin:true,exclusiveMax:!!definition.short_entry},
   );
-  return targets;
+  return [...targets,...scenarioTargets(definition.signal_timeframe,scenario)];
 }
 export function newAxis(target:Target):AxisInput{
   const current=target.current??(target.field==='take_profit_pct'?'2':'1');
@@ -87,6 +105,8 @@ function decimal(n:bigint):string{
 }
 function axisValues(axis:AxisInput,target:Target):string[]{
   let numbers:bigint[];
+  const isFrame=target.scope==='scenario'&&target.field==='signal_timeframe';
+  if(isFrame&&axis.mode==='range')throw Error('Для таймфрейма используйте список: 5m; 15m; 1h.');
   if(axis.mode==='range'){
     const from=scaled(axis.from),to=scaled(axis.to),step=scaled(axis.step);
     if(step<=0n||from>to)throw Error('Для диапазона нужны начало ≤ конец и шаг > 0.');
@@ -96,7 +116,7 @@ function axisValues(axis:AxisInput,target:Target):string[]{
   }else{
     const tokens=axis.values.trim().split(/[\s,;]+/).filter(Boolean);
     if(!tokens.length||tokens.length>MAX_AXIS_VALUES)throw Error('Укажите от 1 до 64 значений.');
-    numbers=tokens.map(scaled);
+    numbers=tokens.map(t=>scaled(isFrame?frameMinutes[t]??t:t));
   }
   if(new Set(numbers).size!==numbers.length)throw Error('Значения не должны повторяться.');
   const min=scaled(String(target.min)),max=scaled(String(target.max));
@@ -105,6 +125,7 @@ function axisValues(axis:AxisInput,target:Target):string[]{
     if(n<min||n>max||(target.exclusiveMin&&n===min)||(target.exclusiveMax&&n===max))
       throw Error('Значения вне допустимых границ '+(target.exclusiveMin?'(':'[')+target.min+'; '+target.max+(target.exclusiveMax?')':']')+'.');
   }
+  if(isFrame&&numbers.some(n=>!signalFrames[decimal(n)]))throw Error("Допустимые таймфреймы: 1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w.");
   return numbers.map(decimal);
 }
 function integer(raw:string,label:string,min:number,max:number):number{
@@ -113,17 +134,17 @@ function integer(raw:string,label:string,min:number,max:number):number{
   if(!Number.isSafeInteger(n)||n<min||n>max)throw Error(label+': от '+min+' до '+max+'.');
   return n;
 }
-export function compileOptimization(definition:Definition,form:OptimizationForm){
+export function compileOptimization(definition:Definition,form:OptimizationForm,scenario?:Scenario){
   const max_trials=integer(form.maxTrials,'Лимит испытаний',1,MAX_TRIALS);
   const seed=integer(form.seed,'Seed',0,2**32-1);
   const min_trades=integer(form.minTrades,'Минимум сделок',0,1_000_000);
   if(form.axes.length<1||form.axes.length>MAX_AXES)throw Error('Выберите от 1 до 8 параметров.');
   if(new Set(form.axes.map(a=>a.target)).size!==form.axes.length)throw Error('Один параметр нельзя выбирать дважды.');
-  const targets=availableTargets(definition);
+  const targets=availableTargets(definition,scenario);
   const axes=form.axes.map(axis=>{
     const target=targets.find(t=>targetKey(t)===axis.target);
     if(!target)throw Error('Параметр отсутствует в выбранной версии.');
-    try{return {indicator_id:target.indicator_id,field:target.field,values:axisValues(axis,target)};}
+    try{return {indicator_id:target.indicator_id,field:target.field,values:axisValues(axis,target),...(target.scope==="scenario"?{scope:"scenario" as const}:{})};}
     catch(e){throw Error(target.label+': '+(e instanceof Error?e.message:String(e)));}
   });
   const cardinality=axes.reduce((count,axis)=>count*axis.values.length,1);
@@ -172,9 +193,10 @@ export function makeOptimizationRequest(id:string,revision:number,scenario:Scena
   // Leverage is a candidate parameter, so the template risk itself must not
   // block an otherwise valid sweep. Backend validates each candidate.
   const run=makeRun(id,revision,scenario);
-  const {spec,cardinality,trialCount}=compileOptimization(definition,form);
+  const {spec,cardinality,trialCount}=compileOptimization(definition,form,scenario);
   const holdout_start=holdoutBoundary(run.start,run.end,form.holdoutStart);
   const wf=walkForwardPlan(run,form,trialCount);
+  if(spec.axes.some(a=>a.scope==="scenario")&&(holdout_start||wf))throw Error("Оси сценария пока доступны только в In-Sample.");
   const maximumBars=wf?.maximumBars??evaluations(run,trialCount,holdout_start);
   return {body:{run,spec:{...spec,holdout_start,walk_forward:wf?.spec}},cardinality,trialCount:trialCount*(wf?.windows??1),maximumBars,windowCount:wf?.windows,unusedTail:wf?.unusedTail};
 }
@@ -184,12 +206,13 @@ export function rankedTrials(report:OptimizationReport):Trial[]{
   return [...report.trials].sort((a,b)=>(rank.get(a.index)??Infinity)-(rank.get(b.index)??Infinity)||a.index-b.index);
 }
 export function axisLabel(definition:Definition|PythonTemplate,axis:Axis):string{
+  if(axis.scope==="scenario")return scenarioNames[axis.field]??axis.field;
   if("kind" in definition)return axis.field;
   return availableTargets(definition).find(t=>targetKey(t)===targetKey(axis))?.label??[axis.indicator_id,axis.field].filter(Boolean).join(' · ');
 }
 
 
-export type PythonAxisInput=AxisInput&{valueType:"int"|"float"};
+export type PythonAxisInput=AxisInput&{scope?:AxisScope;valueType:"int"|"float"};
 export type PythonOptimizationForm=Omit<OptimizationForm,"axes">&{axes:PythonAxisInput[];optimizer:"platform"|"native";extendedBudget?:boolean;barBudget?:string;timeMinutes?:string;parallelWorkers?:string};
 export const MAX_PYTHON_TRIALS=32;
 export const MAX_PYTHON_BAR_EVALUATIONS=2_000_000;
@@ -217,15 +240,20 @@ export function makePythonOptimizationRequest(id:string,revision:number,scenario
   const max_trials=integer(form.maxTrials,"Лимит испытаний",1,research_budget?MAX_EXTENDED_PYTHON_TRIALS:MAX_PYTHON_TRIALS);
   const seed=integer(form.seed,"Seed",0,2**32-1),min_trades=integer(form.minTrades,"Минимум сделок",0,1_000_000);
   if(form.axes.length<1||form.axes.length>MAX_AXES)throw Error("Выберите от 1 до 8 параметров.");
-  if(new Set(form.axes.map(a=>a.target.trim())).size!==form.axes.length)throw Error("Один параметр нельзя выбирать дважды.");
+  if(new Set(form.axes.map(a=>(a.scope??"strategy")+":"+a.target.trim())).size!==form.axes.length)throw Error("Один параметр нельзя выбирать дважды.");
   const axes:PythonAxis[]=form.axes.map(a=>{
     const name=a.target.trim();
+    if(a.scope==="scenario"){
+      const target=scenarioTargets(draft.signal_timeframe,scenario,draft.engine==="backtesting").find(t=>t.field===name);
+      if(!target)throw Error("Недоступная ось сценария.");
+      return {scope:"scenario",indicator_id:null,field:name,value_type:target.integer?"int":"float",values:axisValues(a,target)};
+    }
     if(!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)||RESERVED.has(name))throw Error("Введите допустимое имя Python-параметра (без зарезервированных имён).");
     const values=axisValues(a,{indicator_id:null,field:name,label:name,current:null,integer:a.valueType==="int",min:-1e12,max:1e12});
     if(a.valueType==="float"&&new Set(values.map(Number)).size!==values.length)throw Error(name+": значения совпадают после преобразования в float.");
     return {indicator_id:null,field:name,value_type:a.valueType,values};
   });
-  const names=new Set([...Object.keys(draft.parameters??{}),...axes.map(a=>a.field)]);
+  const names=new Set([...Object.keys(draft.parameters??{}),...axes.filter(a=>a.scope!=="scenario").map(a=>a.field)]);
   if(names.size>8)throw Error("До 8 фиксированных и оптимизируемых Python-параметров суммарно.");
   const cardinality=axes.reduce((n,a)=>n*a.values.length,1);
   if(form.method==="grid"&&cardinality>max_trials)throw Error("Полный перебор превышает лимит испытаний.");
@@ -237,6 +265,7 @@ export function makePythonOptimizationRequest(id:string,revision:number,scenario
   const trialCount=Math.min(cardinality,max_trials);
   const holdout_start=holdoutBoundary(run.start,run.end,form.holdoutStart);
   const wf=walkForwardPlan(run,form,trialCount,true,form.optimizer==="native");
+  if(axes.some(a=>a.scope==="scenario")&&(holdout_start||wf||form.optimizer==="native"))throw Error("Оси сценария доступны только в платформенном In-Sample.");
   const maximumBars=wf?.maximumBars??evaluations(run,form.optimizer==="native"?2*trialCount+1:trialCount,holdout_start);
   const parallel_workers=integer(form.parallelWorkers??"1","Параллельные испытания",1,8);
   if(parallel_workers>1&&(form.optimizer!=="platform"||holdout_start||wf))throw Error("Параллельные испытания доступны только в платформенном режиме без OOS/Walk-Forward.");

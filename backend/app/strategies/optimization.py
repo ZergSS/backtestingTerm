@@ -9,9 +9,10 @@ from typing import Annotated, Callable, Literal
 
 from pydantic import AwareDatetime, Field, ValidationError, field_validator, model_validator
 
-from app.backtest.data import BacktestInput, FrozenModel, HistoricalDataset
+from app.backtest.data import BacktestInput, FrozenModel, HistoricalDataset, validate_account_settings
 from app.backtest.runner import BacktestCancelled
-from app.models.market import Exchange
+from app.models.market import Exchange, Timeframe
+from app.trading import AccountConfig
 from app.statistics import report
 from app.strategies.walk_forward_analytics import WalkForwardAnalytics
 from app.strategies.visual import VisualStrategyDefinition, run_visual
@@ -26,14 +27,87 @@ INDICATOR_FIELDS = {"period", "fast", "slow", "signal", "adx_period", "multiplie
 INTEGER_FIELDS = (INDICATOR_FIELDS - {"multiplier"}) | {"leverage"}
 
 
+# Stable numeric representation of fixed-duration signal frames. Monthly
+# buckets are intentionally not encoded as a fixed number of minutes.
+SIGNAL_FRAMES = {1:Timeframe.M1,5:Timeframe.M5,15:Timeframe.M15,30:Timeframe.M30,
+                 60:Timeframe.H1,240:Timeframe.H4,1440:Timeframe.D1,10080:Timeframe.W1}
+SCENARIO_FIELDS = {"signal_timeframe", "max_leverage", "fee_rate", "slippage_bps"}
+
+
+def validate_scenario_axis(axis):
+    if axis.indicator_id is not None or axis.field not in SCENARIO_FIELDS:
+        raise ValueError("Unsupported scenario axis")
+    if len(set(axis.values))!=len(axis.values):
+        raise ValueError("Duplicate scenario value")
+    for value in axis.values:
+        if axis.field=="signal_timeframe" and value not in SIGNAL_FRAMES:
+            raise ValueError("Signal timeframe requires supported whole minutes: 1, 5, 15, 30, 60, 240, 1440, 10080")
+        if axis.field=="max_leverage" and (value!=value.to_integral_value() or not 1<=value<=100):
+            raise ValueError("Account leverage limit requires integer 1..100")
+        if axis.field=="fee_rate" and not 0<=value<=Decimal("0.01"):
+            raise ValueError("Fee rate requires fraction 0..0.01")
+        if axis.field=="slippage_bps" and not 0<=value<=100:
+            raise ValueError("Slippage requires 0..100 bps")
+
+
+def has_scenario_axes(spec):
+    return any(axis.scope=="scenario" for axis in spec.axes)
+
+
+def validate_scenario_plan(spec,instrument,config,*,native_engine=False):
+    for axis in spec.axes:
+        if axis.scope!="scenario" or axis.field=="signal_timeframe":
+            continue
+        if axis.field=="max_leverage" and instrument.market in ("spot","futures"):
+            if any(value!=1 for value in axis.values):
+                raise ValueError("Spot and MOEX futures require account leverage 1")
+        if axis.field=="fee_rate" and (config.maker_fee is not None or config.taker_fee is not None):
+            raise ValueError("Fee rate axis requires no separate maker/taker fees")
+        if native_engine and axis.field in ("max_leverage","slippage_bps"):
+            raise ValueError("Backtesting.py scenario only supports signal timeframe and fee axes")
+        for value in axis.values:
+            candidate=AccountConfig.model_validate({**config.model_dump(),axis.field:value})
+            validate_account_settings(instrument,candidate)
+
+
+def candidate_timeframe(timeframe,spec,index):
+    for axis,value in zip(spec.axes,spec.values_at(index),strict=True):
+        if axis.scope=="scenario" and axis.field=="signal_timeframe":
+            return SIGNAL_FRAMES[int(value)]
+    return timeframe
+
+
+def candidate_config(config,spec,index):
+    overrides={a.field:v for a,v in zip(spec.axes,spec.values_at(index),strict=True)
+               if a.scope=="scenario" and a.field!="signal_timeframe"}
+    return AccountConfig.model_validate({**config.model_dump(),**overrides}) if overrides else config
+
+
+def candidate_inputs(inputs,spec,index):
+    config=inputs.account_config()
+    selected=candidate_config(config,spec,index)
+    return inputs if selected==config else BacktestInput.from_config(inputs.dataset,selected)
+
+
+class CandidateScenario(FrozenModel):
+    # Full validated account settings, not just displayed overrides.
+    input_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    signal_timeframe: Timeframe
+    config: AccountConfig
+
+
 class ParameterAxis(FrozenModel):
     # None addresses risk; otherwise use the exact indicator ID (not a dotted path).
+    scope: Literal["strategy","scenario"] = "strategy"
     indicator_id: str | None = Field(default=None, min_length=1, max_length=64)
     field: str = Field(min_length=1, max_length=32)
     values: tuple[Number, ...] = Field(min_length=1, max_length=64)
 
     @model_validator(mode="after")
     def check_axis(self):
+        if self.scope=="scenario":
+            validate_scenario_axis(self)
+            return self
         allowed = RISK_FIELDS if self.indicator_id is None else INDICATOR_FIELDS
         if self.field not in allowed:
             raise ValueError("Unsupported optimization field")
@@ -88,7 +162,9 @@ class OptimizationSpec(FrozenModel):
     def check_space(self):
         if self.holdout_start is not None and self.walk_forward is not None:
             raise ValueError("Holdout and Walk-Forward are mutually exclusive")
-        targets = [(axis.indicator_id, axis.field) for axis in self.axes]
+        if has_scenario_axes(self) and (self.holdout_start is not None or self.walk_forward is not None):
+            raise ValueError("Scenario axes require independent In-Sample trials; OOS/Walk-Forward not supported")
+        targets = [(axis.scope, axis.indicator_id, axis.field) for axis in self.axes]
         if len(set(targets)) != len(targets):
             raise ValueError("Duplicate optimization target")
         if self.method == "grid" and self.cardinality > self.max_trials:
@@ -131,6 +207,7 @@ class PythonResearchBudget(FrozenModel):
 class PythonParameterAxis(FrozenModel):
     # Same stable axis key as the visual API, but the field names a Python
     # constructor kwarg (SDK) or numeric class parameter (Backtesting.py).
+    scope: Literal["strategy","scenario"] = "strategy"
     indicator_id: Literal[None] = None
     field: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
     value_type: Literal["int", "float"]
@@ -138,6 +215,12 @@ class PythonParameterAxis(FrozenModel):
 
     @model_validator(mode="after")
     def check_values(self):
+        if self.scope=="scenario":
+            validate_scenario_axis(self)
+            expected="int" if self.field in ("signal_timeframe","max_leverage") else "float"
+            if self.value_type!=expected:
+                raise ValueError("Incorrect scenario axis type")
+            return self
         if self.field in {"environment", "self", "init", "next", "data", "orders", "trades",
                           "position", "equity", "closed_trades", "buy", "sell", "I"}:
             raise ValueError("Reserved Python parameter")
@@ -169,6 +252,8 @@ class PythonOptimizationSpec(OptimizationSpec):
             raise ValueError("Extended research budget is available for platform Grid/Random without Walk-Forward")
         if self.research_budget is None and self.max_trials > MAX_PYTHON_TRIALS:
             raise ValueError("More than 32 trials requires an explicit extended research budget")
+        if self.optimizer=="native" and has_scenario_axes(self):
+            raise ValueError("Scenario axes require platform optimizer")
         if self.optimizer == "native" and (self.method != "grid" or self.cardinality > MAX_PYTHON_TRIALS):
             raise ValueError("Backtest.optimize requires a full grid of at most 32 candidates")
         if self.optimizer == "native" and any(axis.field in {
@@ -179,7 +264,7 @@ class PythonOptimizationSpec(OptimizationSpec):
 
     def parameters_at(self, index: int) -> dict[str, int | float]:
         return {axis.field: int(value) if axis.value_type == "int" else float(value)
-                for axis, value in zip(self.axes, self.values_at(index), strict=True)}
+                for axis, value in zip(self.axes, self.values_at(index), strict=True) if axis.scope=="strategy"}
 
 
 class Trial(FrozenModel):
@@ -196,6 +281,7 @@ class Trial(FrozenModel):
     sharpe_ratio: Decimal | None = None
     max_drawdown_pct: Decimal | None = None
     reason: str | None = None
+    scenario: CandidateScenario | None = None
 
 
 class HoldoutResult(FrozenModel):
@@ -283,7 +369,7 @@ class OptimizationResult(FrozenModel):
 def validate_targets(template, spec):
     indicators = {indicator.id: indicator for indicator in template.indicators}
     for axis in spec.axes:
-        if axis.indicator_id is not None:
+        if axis.scope=="strategy" and axis.indicator_id is not None:
             indicator = indicators.get(axis.indicator_id)
             if indicator is None or axis.field not in type(indicator).model_fields:
                 raise ValueError(f"Unknown optimization target: {axis.indicator_id}/{axis.field}")
@@ -295,7 +381,9 @@ def candidate_definition(template: VisualStrategyDefinition, spec: OptimizationS
     validate_targets(template, spec)
     payload = deepcopy(template.model_dump(mode="python"))
     indicators = {indicator["id"]: indicator for indicator in payload["indicators"]}
+    payload["signal_timeframe"]=candidate_timeframe(template.signal_timeframe,spec,index)
     for axis, value in zip(spec.axes, spec.values_at(index), strict=True):
+        if axis.scope=="scenario": continue
         target = payload["risk"] if axis.indicator_id is None else indicators[axis.indicator_id]
         if axis.field in INTEGER_FIELDS:
             if value != value.to_integral_value():
@@ -320,6 +408,7 @@ def _trial(inputs, template, spec, index, cancelled, observer=None):
     values = spec.values_at(index)
     try:
         definition = candidate_definition(template, spec, index)
+        inputs=candidate_inputs(inputs,spec,index) if has_scenario_axes(spec) else inputs
         _check_market(inputs, definition)
     except ValidationError as exc:
         reason = "; ".join(e["msg"] for e in exc.errors(include_input=False, include_url=False))
@@ -337,7 +426,10 @@ def _trial(inputs, template, spec, index, cancelled, observer=None):
         stats = report(run.trades, run.equity_history, inputs.account_config().balance,
                        252 if moex else 365, "Europe/Moscow" if moex else "UTC",
                        curve_stride=max(1, len(run.equity_history)))
-    return score_trial(spec, index, values, run.run_id, stats)
+    trial=score_trial(spec, index, values, run.run_id, stats)
+    if has_scenario_axes(spec):
+        trial=trial.model_copy(update={"scenario":CandidateScenario(input_id=run.input_id,signal_timeframe=definition.signal_timeframe,config=inputs.account_config())})
+    return trial
 
 
 def score_trial(spec, index, values, run_id, stats):
@@ -364,6 +456,7 @@ def optimize_visual(inputs: BacktestInput, template: VisualStrategyDefinition,
         return optimize_walk_forward(inputs,template,spec,cancelled=cancelled,progress=progress)
     template = VisualStrategyDefinition.model_validate_json(template.model_dump_json())
     validate_targets(template, spec)
+    validate_scenario_plan(spec,inputs.dataset.instrument,inputs.account_config())
     indices = spec.indices()
     full=inputs
     validation=None

@@ -2,7 +2,7 @@ import {WalkForwardFields} from "./walk-forward-fields";
 import {useState} from 'react';
 import {metricLabels} from './metric-labels';
 import {errorText} from './strategy-api';
-import {defaultHoldout,makePythonOptimizationRequest,MAX_AXES,MAX_PYTHON_BAR_EVALUATIONS,MAX_PYTHON_TRIALS,MAX_EXTENDED_PYTHON_TRIALS,MAX_EXTENDED_PYTHON_BAR_EVALUATIONS,MAX_EXTENDED_PYTHON_MINUTES,newPythonAxis,newPythonForm,objectives,type Method,type Objective,type PythonAxisInput,type PythonOptimizationForm,type PythonTemplate} from './optimization-model';
+import {defaultHoldout,scenarioTargets,makePythonOptimizationRequest,MAX_AXES,MAX_PYTHON_BAR_EVALUATIONS,MAX_PYTHON_TRIALS,MAX_EXTENDED_PYTHON_TRIALS,MAX_EXTENDED_PYTHON_BAR_EVALUATIONS,MAX_EXTENDED_PYTHON_MINUTES,newPythonAxis,newPythonForm,objectives,type Method,type Objective,type PythonAxisInput,type PythonOptimizationForm,type PythonTemplate} from './optimization-model';
 import type {Scenario} from './strategy-model';
 
 type Plan=ReturnType<typeof makePythonOptimizationRequest>;
@@ -11,6 +11,7 @@ export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dir
   available:boolean;parallelLimit:number;onLaunch:(plan:Plan)=>void;
 }){
   const [form,setForm]=useState<PythonOptimizationForm>(newPythonForm);
+  const scenarioOptions=scenarioTargets(draft.signal_timeframe,scenario,draft.engine==="backtesting");
   const patch=(part:Partial<PythonOptimizationForm>)=>setForm(f=>({...f,...part}));
   const change=(index:number,part:Partial<PythonAxisInput>)=>setForm(f=>({...f,axes:f.axes.map((a,i)=>i===index?{...a,...part}:a)}));
   let plan:Plan|null=null,problem="";
@@ -46,14 +47,17 @@ export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dir
       </div>
       {form.holdoutStart&&<p className="sw-note">Подбор до указанной даты. После неё — независимая проверка только победителя платформы, с новым счётом.</p>}
 </>}
-      <div className="sw-row"><h3>Python-параметры</h3><button type="button" className="secondary" disabled={form.axes.length>=MAX_AXES} onClick={()=>patch({axes:[...form.axes,newPythonAxis()]})}>+ Параметр</button></div>
+      <div className="sw-row"><h3>Параметры стратегии и сценария</h3><button type="button" className="secondary" disabled={form.axes.length>=MAX_AXES} onClick={()=>patch({axes:[...form.axes,newPythonAxis()]})}>+ Параметр</button></div>
       {form.axes.map((axis,i)=><div className="sw-opt-axis" key={i}>
-        <div className="sw-fields"><label>Имя параметра<input aria-label={"Имя параметра "+(i+1)} value={axis.target} placeholder="period" onChange={e=>change(i,{target:e.target.value})}/></label>
-          <label>Тип<select value={axis.valueType} onChange={e=>change(i,{valueType:e.target.value as PythonAxisInput["valueType"]})}><option value="int">Целое (int)</option><option value="float">Дробное (float)</option></select></label>
-          <label>Способ задания<select value={axis.mode} onChange={e=>change(i,{mode:e.target.value as PythonAxisInput["mode"]})}><option value="list">Список</option><option value="range">Диапазон</option></select></label>
+        <div className="sw-fields"><label>Область<select value={axis.scope??"strategy"} onChange={e=>change(i,e.target.value==="scenario"?{scope:"scenario",target:"signal_timeframe",valueType:"int",mode:"list",values:"5m;15m;1h"}:{...newPythonAxis(),scope:"strategy"})}><option value="strategy">Python-параметр</option><option value="scenario">Сценарий исполнения</option></select></label>
+          {axis.scope==="scenario"?<label>Параметр<select value={axis.target} onChange={e=>{const t=scenarioOptions.find(t=>t.field===e.target.value)!;change(i,{target:t.field,valueType:t.integer?"int":"float",mode:"list",values:t.field==="signal_timeframe"?"5m;15m;1h":t.current??""});}}>{scenarioOptions.map(t=><option key={t.field} value={t.field}>{t.label}</option>)}</select></label>:<>
+          <label>Имя параметра<input aria-label={"Имя параметра "+(i+1)} value={axis.target} placeholder="period" onChange={e=>change(i,{target:e.target.value})}/></label>
+          <label>Тип<select value={axis.valueType} onChange={e=>change(i,{valueType:e.target.value as PythonAxisInput["valueType"]})}><option value="int">Целое (int)</option><option value="float">Дробное (float)</option></select></label></>}
+          <label>Способ задания<select value={axis.mode} onChange={e=>change(i,{mode:e.target.value as PythonAxisInput["mode"]})}><option value="list">Список</option><option value="range" disabled={axis.scope==="scenario"&&axis.target==="signal_timeframe"}>Диапазон</option></select></label>
           <button type="button" className="secondary" disabled={form.axes.length<=1} onClick={()=>patch({axes:form.axes.filter((_,j)=>i!==j)})} aria-label={"Удалить параметр "+(i+1)}>×</button></div>
-        {axis.mode==="range"?<div className="sw-fields">{([["from","От"],["to","До"],["step","Шаг"]] as const).map(([k,label])=><label key={k}>{label}<input inputMode="decimal" value={axis[k]} onChange={e=>change(i,{[k]:e.target.value})}/></label>)}</div>:<label>Значения<input value={axis.values} placeholder="5; 10; 20" onChange={e=>change(i,{values:e.target.value})}/></label>}
+        {axis.mode==="range"?<div className="sw-fields">{([["from","От"],["to","До"],["step","Шаг"]] as const).map(([k,label])=><label key={k}>{label}<input inputMode="decimal" value={axis[k]} onChange={e=>change(i,{[k]:e.target.value})}/></label>)}</div>:<label>Значения<input value={axis.values} placeholder={axis.scope==="scenario"&&axis.target==="signal_timeframe"?"5m; 15m; 1h":"5; 10; 20"} onChange={e=>change(i,{values:e.target.value})}/></label>}
       </div>)}
+      {form.axes.some(a=>a.scope==="scenario")&&<p className="sw-note">Оси сценария доступны в платформенном In-Sample. Макс. плечо счёта — только ограничение; фактическое плечо, маржа, SL и TP задаются Python-кодом. Комиссию и проскальзывание исследуйте как сценарии чувствительности.</p>}
       {form.optimizer==="native"&&<p className="sw-note">Нативный Grid Search без multiprocessing, затем независимая проверка всех кандидатов. Метрики библиотеки (с прогревом) и рейтинг платформы могут отличаться. Требуется backtesting==0.6.6 и заново подключённый проект.</p>}
       <p className="sw-note">{form.extendedBudget?"До 10 000 испытаний. Общий бюджет настраивается; каждый sandbox по-прежнему ограничен 15 минутами. Параллелизм ограничен настройкой брокера.":"До 32 испытаний, 2 млн базовых свечей × испытаний, до 15 минут на исследование."} В платформенном режиме без OOS/Walk-Forward завершённые испытания сохраняются. Имена и типы должны соответствовать коду стратегии. Ошибки исполнения останавливают исследование; используйте точку для дробных значений.</p>
     </fieldset>
