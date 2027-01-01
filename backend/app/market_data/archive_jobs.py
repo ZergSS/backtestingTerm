@@ -55,6 +55,9 @@ days = sa.Table(
     sa.Column("outcome", sa.String(10), nullable=False),
     sa.Column("block_id", sa.String(64), sa.ForeignKey("market_archive_blocks.id"), nullable=True),
     sa.Column("row_count", sa.Integer, nullable=False),
+    sa.Column("duplicate_count", sa.Integer, nullable=True),
+    sa.Column("observed_at", sa.DateTime(timezone=True), nullable=True),
+    sa.CheckConstraint("duplicate_count IS NULL OR duplicate_count >= 0", name="ck_archive_day_duplicates"),
     sa.CheckConstraint(
         "(outcome = 'empty' AND block_id IS NULL AND row_count = 0) OR "
         "(outcome IN ('fetched','reused') AND block_id IS NOT NULL AND row_count BETWEEN 1 AND 1440)",
@@ -275,7 +278,7 @@ class DownloadStore:
             raise LostClaim("Archive job claim lost")
         return row
 
-    async def checkpoint(self, job_id, owner, day, outcome, block_id, row_count):
+    async def checkpoint(self, job_id, owner, day, outcome, block_id, row_count, duplicate_count=None):
         # The day result and cursor commit together; a crash before this point
         # may leave a valid archive block, but cannot skip an unrecorded day.
         async with self.mutation() as conn:
@@ -286,7 +289,8 @@ class DownloadStore:
             status = ("completed" if next_day == row["end_day"] else
                       "cancelled" if row["cancel_requested"] else "running")
             await conn.execute(days.insert().values(job_id=job_id, day=day,
-                               outcome=outcome, block_id=block_id, row_count=row_count))
+                               outcome=outcome, block_id=block_id, row_count=row_count, duplicate_count=duplicate_count,
+                               observed_at=utcnow()))
             await conn.execute(jobs.update().where(jobs.c.id == job_id).values(
                 next_day=next_day, status=status, owner=owner if status == "running" else None,
                 updated_at=utcnow()))
@@ -394,6 +398,7 @@ class DownloadService:
                     await guard()
                 row = await self._check(row)
                 key = key_for(row)
+                duplicate_count = None
                 versions = (await self.archive.catalog.versions(key, limit=1)
                             if row["mode"] == "missing" else ())
                 if versions:
@@ -402,6 +407,7 @@ class DownloadService:
                     outcome, block_id, count = "reused", entry.id, entry.row_count
                 else:
                     rows = await self._download(row, key)
+                    duplicate_count = getattr(rows, "duplicate_count", None)
                     await self._check(row)
                     if rows:
                         entry = await self.archive.publish(key, rows, source=f"{key.instrument.exchange.value}:rest")
@@ -412,7 +418,7 @@ class DownloadService:
                         outcome, block_id, count = "empty", None, 0
                 if guard is not None:
                     await guard()
-                status = await self.store.checkpoint(job_id, owner, key.day, outcome, block_id, count)
+                status = await self.store.checkpoint(job_id, owner, key.day, outcome, block_id, count, duplicate_count)
                 if status != "running":
                     return
         except JobCancelled:

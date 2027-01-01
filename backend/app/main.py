@@ -30,6 +30,7 @@ from app.market_data.loader import HistoryLoader
 from app.market_data.archive import ArchiveStore
 from app.market_data.archive_jobs import DownloadStore, DownloadService
 from app.market_data.archive_http import router as archive_router
+from app.market_data.quality_http import router as quality_router
 from app.models.market import Exchange, Timeframe
 from app.providers.base import ProviderError
 from app.providers.bybit import BybitProvider
@@ -92,6 +93,7 @@ app = FastAPI(title="backtestingTerm", version="0.1.0", lifespan=lifespan)
 app.include_router(strategy_router)
 app.include_router(python_projects_router)
 app.include_router(archive_router)
+app.include_router(quality_router)
 
 
 @app.get("/api/health")

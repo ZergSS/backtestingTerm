@@ -1,12 +1,12 @@
-from decimal import Decimal, InvalidOperation
-from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo
 import re
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from app.models.market import Candle, Exchange, Timeframe
-from app.providers.base import Instrument, ProviderError
+from app.providers.base import CandleBatch, Instrument, ProviderError, merge_candle
 
 MSK = ZoneInfo("Europe/Moscow")
 MARKETS = {"shares": "stock/markets/shares/boards/TQBR",
@@ -151,6 +151,7 @@ class MoexProvider:
                                     "till": end.astimezone(MSK).strftime("%Y-%m-%d %H:%M:%S"),
                                 })
         candles = {}
+        duplicates = 0
         for row in rows:
             opened = datetime.fromisoformat(row["begin"]).replace(tzinfo=MSK)
             closed = datetime.fromisoformat(row["end"]).replace(tzinfo=MSK)
@@ -172,11 +173,11 @@ class MoexProvider:
                                               hour=0, minute=0, second=0)
                 closed = max(boundary, closed)
             if start <= opened and closed <= end:
-                candles[opened] = Candle(open_time=opened.astimezone(UTC),
+                duplicates += merge_candle(candles, Candle(open_time=opened.astimezone(UTC),
                                          close_time=closed.astimezone(UTC),
                                          open=row["open"], high=row["high"], low=row["low"],
-                                         close=row["close"], volume=row["volume"])
+                                         close=row["close"], volume=row["volume"]))
         result = [candles[key] for key in sorted(candles)]
         if timeframe in AGGREGATE:
             return aggregate(result, AGGREGATE[timeframe], start, end)
-        return result
+        return CandleBatch(result, duplicate_count=duplicates)

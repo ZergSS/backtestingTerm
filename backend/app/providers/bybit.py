@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 
 from app.models.market import Candle, Exchange, Timeframe
-from app.providers.base import Instrument, ProviderError
+from app.providers.base import CandleBatch, Instrument, ProviderError, merge_candle
 from app.providers.bybit_trades import archive_candles
 from app.providers.network import is_tls_failure
 
@@ -101,6 +101,7 @@ class BybitProvider:
         lower = int(start.timestamp() * 1000)
         upper = int(end.timestamp() * 1000) - 1
         candles = {}
+        duplicates = 0
         while upper >= lower:
             result = await self._get("/v5/market/kline", {
                 "category": market, "symbol": symbol.upper(),
@@ -115,15 +116,15 @@ class BybitProvider:
                 opened = datetime.fromtimestamp(int(row[0]) / 1000, UTC)
                 closed = candle_end(opened, timeframe)
                 if start <= opened and closed <= end:
-                    candles[opened] = Candle(
+                    duplicates += merge_candle(candles, Candle(
                         open_time=opened, close_time=closed,
                         open=row[1], high=row[2], low=row[3],
                         close=row[4], volume=row[5],
-                    )
+                    ))
             if oldest > upper:
                 raise ProviderError("Bybit candle pagination did not advance")
             upper = oldest - 1
             if len(rows) < KLINE_PAGE_SIZE:
                 break
-        return [candles[key] for key in sorted(candles)]
+        return CandleBatch((candles[key] for key in sorted(candles)), duplicate_count=duplicates)
 
