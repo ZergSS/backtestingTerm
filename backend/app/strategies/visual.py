@@ -163,17 +163,20 @@ class VisualStrategy(SignalStrategy):
         ))]
 
 
-def run_visual(inputs: BacktestInput, definition: VisualStrategyDefinition, *, cancelled=None, progress=None):
-    # Detach editable input and validate again before constructing fresh state.
-    definition = VisualStrategyDefinition.model_validate_json(definition.model_dump_json())
-    market = inputs.dataset.instrument.market
-    config=inputs.account_config()
+def validate_visual_account(definition: VisualStrategyDefinition, market: str, config):
+    """Shared market and leverage restrictions for Backtest and Replay."""
     if market=="spot" and (definition.short_entry is not None or definition.risk.leverage!=1):
         raise ValueError("Spot visual strategies support long entries with leverage 1 only")
     if market=="futures" and definition.risk.leverage!=1:
         raise ValueError("MOEX futures use contract guarantee margin, not leverage")
     if definition.risk.leverage>config.max_leverage:
         raise ValueError("Strategy leverage exceeds account limit")
+
+
+def run_visual(inputs: BacktestInput, definition: VisualStrategyDefinition, *, cancelled=None, progress=None):
+    # Detach editable input and validate again before constructing fresh state.
+    definition = VisualStrategyDefinition.model_validate_json(definition.model_dump_json())
+    validate_visual_account(definition, inputs.dataset.instrument.market, inputs.account_config())
     identity=StrategySpec.from_parameters("visual-rules",VISUAL_VERSION,definition.model_dump(mode="json"))
     return run_strategy(inputs,lambda environment:VisualStrategy(environment,definition),
                         signal_timeframe=definition.signal_timeframe,

@@ -33,15 +33,16 @@ from app.providers.bybit import BybitProvider
 from app.providers.bybit_risk import historical_risk, validate_marks
 from app.providers.moex import MoexProvider
 from app.providers.network import ReliableTransport, RequestPacer, bybit_verify
-from app.replay.clock import VirtualClock
+from app.replay.clock import ClockState, VirtualClock
 from app.replay.engine import ReplayEngine
 from app.replay.warmup import WARMUP_BARS, recent_closed, replay_context
 from app.replay.sessions import CreateReplay, ReplayCommand, SessionRegistry, apply_command, replay_deadline
-from app.strategies.http import router as strategy_router
+from app.strategies.http import call as strategy_call, router as strategy_router
 from app.python_projects_proxy import router as python_projects_router
 from app.strategies.service import StrategyService
 from app.strategies.store import StrategyStore
-from app.strategies.models import RunRequest
+from app.strategies.models import RunRequest, VisualDraft
+from app.replay.strategy import AttachVisualStrategy, attach_visual
 from app.backtest.preparation import prepare_backtest_input
 
 
@@ -533,6 +534,37 @@ async def instrument_limits(request, engine):
 @app.get("/api/replay/{session_id}/trading/specification")
 async def trading_specification(request: Request, session_id: str):
     return await instrument_limits(request, trading_replay(request, session_id))
+
+
+@app.post("/api/replay/{session_id}/strategy")
+async def attach_replay_strategy(request: Request, session_id: str, body: AttachVisualStrategy):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        if replay_engine(request, session_id) is not engine:
+            raise HTTPException(404, "Replay session expired or not found")
+        # A lost response can be retried without resetting or rerunning the
+        # strategy, even after playback or edits to the saved strategy.
+        if engine.strategy_attach_request == body and engine.strategy_attachment is not None:
+            return {"state": engine.snapshot()}
+        if engine.trading is not None:
+            raise HTTPException(409, "Reset existing trading account first")
+        clock = engine.clock.snapshot()
+        if clock.current != clock.start or clock.state not in (ClockState.PAUSED, ClockState.STOPPED):
+            raise HTTPException(409, "Attach strategy before starting replay")
+        row = await strategy_call(request.app.state.strategy_service.store.get(body.strategy_id, body.revision))
+        # Deletion/expiry may have occurred during the database await.
+        if replay_engine(request, session_id) is not engine:
+            raise HTTPException(404, "Replay session expired or not found")
+        if row["archived"]:
+            raise HTTPException(409, "Strategy is archived")
+        if row["draft"]["kind"] != "visual":
+            raise HTTPException(422, "Only saved visual strategies can be attached to Replay")
+        try:
+            draft = VisualDraft.model_validate(row["draft"])
+            attach_visual(engine, body, draft)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"state": engine.snapshot()}
 
 
 @app.post("/api/replay/{session_id}/trading/account")

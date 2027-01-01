@@ -13,6 +13,7 @@ from decimal import Decimal
 from app.replay.aggregator import ReplayBar, TimeframeAggregator, bucket_bounds
 from app.replay.clock import ClockSnapshot, ClockState, VirtualClock, utc
 from app.replay.history import ReplayHistory
+from app.replay.strategy import AttachVisualStrategy, ReplayStrategyInfo
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +33,7 @@ class ReplaySnapshot:
     strategy_active: bool = False
     strategy_processed_bars: int = 0
     strategy_error: str | None = None
+    strategy_attachment: ReplayStrategyInfo | None = None
 
 
 class ReplayEngine:
@@ -48,6 +50,8 @@ class ReplayEngine:
         self.trading: TradingEngine | None = None
         self.strategy_execution: StrategyExecution | None = None
         self.strategy_error: str | None = None
+        self.strategy_attachment: ReplayStrategyInfo | None = None
+        self.strategy_attach_request: AttachVisualStrategy | None = None
         self.trade_cursor = 0
         self.equity_history: list[EquityPoint] = []
         self.base_seconds = base_seconds
@@ -161,7 +165,7 @@ class ReplayEngine:
                               stalled, self.buffer_error,
                               self.strategy_execution is not None,
                               self.strategy_execution.processed_bars if self.strategy_execution else 0,
-                              self.strategy_error)
+                              self.strategy_error, self.strategy_attachment)
 
     def snapshot(self) -> ReplaySnapshot:
         state = self.clock.snapshot()
@@ -266,6 +270,8 @@ class ReplayEngine:
         self.trading = None
         self.strategy_execution = None
         self.strategy_error = None
+        self.strategy_attachment = None
+        self.strategy_attach_request = None
         self.trade_cursor = 0
         self.equity_history = []
 
