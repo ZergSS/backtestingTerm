@@ -38,6 +38,28 @@ class MyStrategy(SignalStrategy):
 export function references(def:Definition,id:string):boolean {
   return rules.some(([key])=>def[key]?.conditions.some(c=>[c.left,c.right].some(o=>o.kind==='indicator'&&o.indicator_id===id)));
 }
+/** Change type without deleting the indicator or invalidating its rule references.
+ * Compatible parameter names and output lines keep their existing values;
+ * new parameters/lines use the selected indicator's defaults.
+ */
+export function changeIndicatorKind(def:Definition,id:string,kind:string):Definition {
+  const current=def.indicators.find(i=>i.id===id);
+  if(!current||current.kind===kind||!Object.hasOwn(indicatorKinds,kind))return def;
+  const spec=indicatorKinds[kind];
+  const previous=indicatorKinds[current.kind];
+  const params=Object.fromEntries(Object.entries(spec.params).map(([key,fallback])=>{
+    const value=current[key];
+    return [key,previous&&Object.hasOwn(previous.params,key)&&typeof value==='number'&&Number.isFinite(value)?value:fallback];
+  }));
+  const next={...def,indicators:def.indicators.map(i=>i.id===id?{id,kind,...params}:i)};
+  const remap=(operand:Operand):Operand=>operand.kind==='indicator'&&operand.indicator_id===id&&!spec.lines.includes(operand.line)
+    ?{...operand,line:spec.lines[0]}:operand;
+  for(const [key] of rules){
+    const group=def[key];
+    if(group)next[key]={...group,conditions:group.conditions.map(c=>({...c,left:remap(c.left),right:remap(c.right)}))};
+  }
+  return next;
+}
 export type Scenario={exchange:string;market:string;symbol:string;start:string;end:string;warmupDays:number;config:Record<string,string>};
 export const marketOptions:Record<string,string[]>={bybit:['linear','spot','inverse'],moex:['shares','futures']};
 export function preset(exchange:string,market:string,symbol?:string):Scenario {

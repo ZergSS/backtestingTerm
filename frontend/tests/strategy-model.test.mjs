@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {template,blankPython,preset,makeRun,references,indicatorKinds,indicatorOperand,parseUtcMinute,normalizeUtcMinute,validatePeriod,endAfterDays,maxBacktestEnd} from '../src/strategy-model.ts';
+import {template,blankPython,preset,makeRun,references,indicatorKinds,indicatorOperand,parseUtcMinute,normalizeUtcMinute,validatePeriod,endAfterDays,maxBacktestEnd,changeIndicatorKind,rules} from '../src/strategy-model.ts';
 
 test('visual EMA template uses valid indicator references and an explicit scenario',()=>{
   const draft=template('moex');
@@ -78,4 +78,54 @@ test('Python run references saved revision, not source or runner options',()=>{
   assert.equal('source' in run,false);
   assert.equal('broker_socket' in run,false);
   assert.throws(()=>makeRun('a'.repeat(32),3,{...s,end:s.start}),/Конец должен быть позже/);
+});
+
+test('referenced EMA can change type without destroying rule references or its period',()=>{
+  const def=template('moex').definition;
+  const before=structuredClone(def);
+  const updated=changeIndicatorKind(def,'fast','sma');
+  assert.deepEqual(updated.indicators[0],{id:'fast',kind:'sma',period:9});
+  assert.deepEqual(updated.long_entry,def.long_entry);
+  assert.deepEqual(updated.long_exit,def.long_exit);
+  assert.deepEqual(def,before);
+  assert.equal(references(updated,'fast'),true);
+  assert.equal(changeIndicatorKind(updated,'fast','sma'),updated);
+  assert.equal(changeIndicatorKind(updated,'fast','unknown'),updated);
+});
+
+test('indicator replacement updates both operands in all four rule groups, removes obsolete parameters',()=>{
+  const def=template('moex').definition;
+  for(const [key] of rules){
+    def[key]={match:'any',conditions:[
+      {left:{kind:'indicator',indicator_id:'fast',line:'value'},operator:'cross_above',right:{kind:'indicator',indicator_id:'fast',line:'value'}},
+      {left:{kind:'price',field:'close'},operator:'gt',right:{kind:'indicator',indicator_id:'slow',line:'value'}},
+    ]};
+  }
+  const changed=changeIndicatorKind(def,'fast','macd');
+  assert.deepEqual(changed.indicators[0],{id:'fast',kind:'macd',fast:12,slow:26,signal:9});
+  for(const [key] of rules){
+    assert.equal(changed[key].match,'any');
+    assert.equal(changed[key].conditions[0].operator,'cross_above');
+    assert.equal(changed[key].conditions[0].left.line,'macd');
+    assert.equal(changed[key].conditions[0].right.line,'macd');
+    assert.deepEqual(changed[key].conditions[1],def[key].conditions[1]);
+  }
+  const volume=changeIndicatorKind(changed,'fast','volume');
+  assert.deepEqual(volume.indicators[0],{id:'fast',kind:'volume'});
+  assert.equal(volume.short_exit.conditions[0].left.line,'value');
+});
+
+test('every supported indicator can replace every other type and leave legal line references',()=>{
+  for(const [from,oldSpec] of Object.entries(indicatorKinds)){
+    const source=changeIndicatorKind(template('moex').definition,'fast',from);
+    source.long_entry.conditions[0].left={kind:'indicator',indicator_id:'fast',line:oldSpec.lines.at(-1)};
+    for(const [to,newSpec] of Object.entries(indicatorKinds)){
+      const result=changeIndicatorKind(source,'fast',to);
+      const oldLine=oldSpec.lines.at(-1);
+      const expected=newSpec.lines.includes(oldLine)?oldLine:newSpec.lines[0];
+      assert.equal(result.long_entry.conditions[0].left.line,expected);
+      assert.equal(result.indicators[0].kind,to);
+      assert.deepEqual(Object.keys(result.indicators[0]).sort(),['id','kind',...Object.keys(newSpec.params)].sort());
+    }
+  }
 });
