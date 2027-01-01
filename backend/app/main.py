@@ -589,9 +589,7 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
 async def reset_trading_account(request: Request, session_id: str):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
-        engine.pause()
-        engine.trading = None
-        engine.equity_history.clear()
+        engine.reset_trading()
         return {"deleted": True}
 
 
@@ -599,6 +597,12 @@ def active_account(engine):
     if engine.trading is None:
         raise HTTPException(409, "Initialize paper account first")
     return engine.trading
+
+
+def manual_account(engine):
+    if engine.strategy_execution is not None:
+        raise HTTPException(409, "Manual orders disabled while strategy controls the account")
+    return active_account(engine)
 
 
 @app.get("/api/replay/{session_id}/trading")
@@ -671,7 +675,7 @@ async def risk_preview(request: Request, session_id: str, body: RiskPreviewReque
 async def submit_paper_order(request: Request, session_id: str, body: OrderRequest):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
-        account = active_account(engine)
+        account = manual_account(engine)
         state = engine.snapshot()
         if state.clock.state == "finished":
             raise HTTPException(422, "Replay has finished")
@@ -686,7 +690,7 @@ async def submit_paper_order(request: Request, session_id: str, body: OrderReque
 async def cancel_paper_order(request: Request, session_id: str, order_id: str):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
-        account = active_account(engine)
+        account = manual_account(engine)
         engine.snapshot()
         try:
             account.cancel(order_id)
@@ -704,7 +708,7 @@ class ClosePosition(BaseModel):
 async def update_protection(request: Request, session_id: str, position_id: str, body: ProtectionLevels):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
-        account = active_account(engine)
+        account = manual_account(engine)
         state = engine.snapshot()
         if state.clock.state == "finished":
             raise HTTPException(422, "Replay has finished")
@@ -719,7 +723,7 @@ async def update_protection(request: Request, session_id: str, position_id: str,
 async def close_paper_position(request: Request, session_id: str, body: ClosePosition | None = None):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
-        account = active_account(engine)
+        account = manual_account(engine)
         state = engine.snapshot()
         if state.clock.state == "finished":
             raise HTTPException(422, "Replay has finished")
@@ -738,7 +742,7 @@ class AmendOrder(BaseModel):
 async def amend_paper_order(request: Request, session_id: str, order_id: str, body: AmendOrder):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
-        account = active_account(engine)
+        account = manual_account(engine)
         state = engine.snapshot()
         if state.clock.state == "finished":
             raise HTTPException(422, "Replay has finished")
@@ -806,7 +810,7 @@ async def technical_scan(request: Request, exchange: Exchange, market: str, body
 async def position_breakeven(request: Request, session_id: str, position_id: str):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
-        account = active_account(engine)
+        account = manual_account(engine)
         state = engine.snapshot()
         if state.clock.state != "paused":
             raise HTTPException(422, "Pause replay before moving stop")
@@ -825,7 +829,7 @@ class TrailingRequest(BaseModel):
 async def update_trailing(request: Request, session_id: str, position_id: str, body: TrailingRequest):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
-        account = active_account(engine)
+        account = manual_account(engine)
         state = engine.snapshot()
         if state.clock.state != "paused":
             raise HTTPException(422, "Pause replay before changing trailing stop")

@@ -5,7 +5,7 @@ The callback gets only the current closed candle and a read-only account view.
 """
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Context, Decimal as D, ROUND_HALF_EVEN, localcontext
 from itertools import count
 from hashlib import sha256
@@ -14,11 +14,11 @@ from typing import Protocol
 
 from pydantic import Field
 
-from app.backtest.data import BacktestInput, FrozenModel, InstrumentKey, StrategySpec
+from app.backtest.data import BacktestInput, FrozenModel, InstrumentKey, StrategySpec, validate_account_settings
 from app.execution import create_trading_engine, equity_point
 from app.models.market import Candle, Timeframe
 from app.statistics import EquityPoint
-from app.trading import OrderRequest, ProtectionMode, TradingEngine
+from app.trading import AccountConfig, OrderRequest, ProtectionMode, TradingEngine
 
 EXECUTION_VERSION = "candle-v1"
 
@@ -223,6 +223,96 @@ def _apply(account: TradingEngine, command: Command, now: datetime, index: int) 
     return CommandOutcome(now, index, action, target, True, parameters_json=parameters_json)
 
 
+class StrategyExecution:
+    """Trusted, incremental closed-bar execution shared by Backtest and Replay.
+
+    Owns the strategy, virtual account and journals. The caller supplies only
+    a validated warmup prefix and then one closed base candle at a time.
+    No clock, history provider, HTTP, untrusted code or future tape is passed
+    to the strategy. A failed execution cannot resume from partially mutated
+    state; callers must discard it.
+    """
+
+    def __init__(self, instrument: InstrumentKey, config: AccountConfig,
+                 start: datetime, warmup: Iterable[Candle],
+                 strategy_factory: Callable[[], ClosedBarStrategy], *,
+                 risk_inputs=None, cancelled: Callable[[], bool] | None = None):
+        if start.utcoffset() is None or start.microsecond or start.second % instrument.base_seconds:
+            raise ValueError("Strategy start must align to the base timeframe")
+        validate_account_settings(instrument, config)
+        if config.historical_risk and risk_inputs is None:
+            raise ValueError("Historical risk requires fixed Mark Price and funding inputs")
+        self.instrument = instrument
+        self.start = start
+        self.processed_bars = 0
+        self.warmup_bars = 0
+        self.observed_through = start
+        self.failed = False
+        self.command_log: list[CommandOutcome] = []
+        with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
+            with localcontext():
+                self._strategy = strategy_factory()
+            mark = None
+            previous = None
+            for candle in warmup:
+                if cancelled is not None and cancelled():
+                    raise BacktestCancelled()
+                self._validate_bar(candle)
+                if candle.close_time > start or (previous is not None and candle.open_time < previous):
+                    raise ValueError("Invalid strategy warmup history")
+                with localcontext():
+                    if self._strategy.on_warmup(candle) is not None:
+                        raise ValueError("Warmup must not return trading commands")
+                mark = D(str(candle.close))
+                previous = candle.close_time
+                self.warmup_bars += 1
+            sequence = count(1)
+            # Detach scenario settings and keep identifiers deterministic for
+            # chart-independent parity. Manual Replay keeps its own UUIDs.
+            owned_config = AccountConfig.model_validate(config.model_dump())
+            self.account = create_trading_engine(instrument.market, owned_config, start, mark,
+                                                order_id_factory=lambda: f"{next(sequence):032x}")
+            if owned_config.historical_risk:
+                marks, funding = risk_inputs
+                self.account.risk_marks = dict(marks)
+                self.account.risk_funding = dict(funding)
+            self.equity_history = [equity_point(self.account, start)]
+
+    def _validate_bar(self, candle: Candle):
+        if (candle.close_time-candle.open_time != timedelta(seconds=self.instrument.base_seconds)
+                or candle.open_time.microsecond or candle.open_time.second % self.instrument.base_seconds
+                or min(candle.open, candle.high, candle.low, candle.close) <= 0):
+            raise ValueError("Invalid strategy base candle")
+
+    def advance(self, candle: Candle):
+        """Apply fills/protection first, then sample equity, then issue commands.
+
+        All new commands see the same closed-bar context; orders cannot fill on
+        the candle that generated them. Gaps do not generate synthetic signals.
+        """
+        if self.failed:
+            raise RuntimeError("Strategy execution failed; reset required")
+        self._validate_bar(candle)
+        if candle.open_time < self.observed_through:
+            raise ValueError("Strategy candle already processed or out of order")
+        index = self.processed_bars
+        try:
+            with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
+                self.account.on_candle(candle)
+                point = equity_point(self.account, candle.close_time)
+                self.equity_history.append(point)
+                context = _context(self.account, candle, index, point)
+                with localcontext():
+                    commands = tuple(self._strategy.on_bar(context) or ())
+                for command in commands:
+                    self.command_log.append(_apply(self.account, command, candle.close_time, index))
+        except Exception:
+            self.failed = True
+            raise
+        self.observed_through = candle.close_time
+        self.processed_bars += 1
+
+
 def run_backtest(inputs: BacktestInput, strategy_factory: Callable[[], ClosedBarStrategy],
                  *, strategy_spec: StrategySpec | None = None,
                  signal_timeframe: Timeframe | None = None,
@@ -238,58 +328,28 @@ def run_backtest(inputs: BacktestInput, strategy_factory: Callable[[], ClosedBar
     signal_timeframe = Timeframe(signal_timeframe or dataset.instrument.base_timeframe)
     if signal_timeframe == Timeframe.S30 and dataset.instrument.base_timeframe != Timeframe.S30:
         raise ValueError("Signal timeframe cannot be smaller than base timeframe")
-    # Match the default Decimal precision of Replay, independent of caller context.
-    with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
-        with localcontext():
-            strategy = strategy_factory()
-        warmup_bars = 0
-        mark = None
-        for candle in dataset.warmup_candles():
-            if cancelled is not None and cancelled():
-                raise BacktestCancelled()
-            with localcontext():
-                if strategy.on_warmup(candle) is not None:
-                    raise ValueError("Warmup must not return trading commands")
-            mark = D(str(candle.close))
-            warmup_bars += 1
-
-        # IDs are deterministic within a run; Replay still uses random UUIDs.
-        sequence = count(1)
-        account = create_trading_engine(dataset.instrument.market, inputs.account_config(),
-                                        dataset.start, mark,
-                                        order_id_factory=lambda: f"{next(sequence):032x}")
-        if account.config.historical_risk:
-            account.risk_marks, account.risk_funding = dataset.risk_inputs()
-
-        equity = [equity_point(account, dataset.start)]
-        outcomes = []
-        processed_bars = 0
-        for index, candle in enumerate(dataset.trading_candles()):
-            if cancelled is not None and cancelled():
-                raise BacktestCancelled()
-            account.on_candle(candle)
-            point = equity_point(account, candle.close_time)
-            equity.append(point)
-            context = _context(account, candle, index, point)
-            # Materialize before execution so all commands see the same closed-bar context.
-            # Do not let a strategy's changes to Decimal context alter account arithmetic.
-            with localcontext():
-                commands = tuple(strategy.on_bar(context) or ())
-            for command in commands:
-                outcomes.append(_apply(account, command, candle.close_time, index))
-            processed_bars += 1
-            if progress is not None and processed_bars % 256 == 0:
-                progress(processed_bars)
-
+    config = inputs.account_config()
+    execution = StrategyExecution(dataset.instrument, config, dataset.start,
+                                  dataset.warmup_candles(), strategy_factory,
+                                  risk_inputs=dataset.risk_inputs() if config.historical_risk else None,
+                                  cancelled=cancelled)
+    for candle in dataset.trading_candles():
         if cancelled is not None and cancelled():
             raise BacktestCancelled()
-        if progress is not None:
-            progress(processed_bars)
-        dataset_id, input_id = inputs.identities()
+        execution.advance(candle)
+        if progress is not None and execution.processed_bars % 256 == 0:
+            progress(execution.processed_bars)
+    if cancelled is not None and cancelled():
+        raise BacktestCancelled()
+    if progress is not None:
+        progress(execution.processed_bars)
+    dataset_id, input_id = inputs.identities()
+    account = execution.account
+    with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
         return BacktestRun(
             dataset_id, input_id, EXECUTION_VERSION, dataset.instrument.base_timeframe,
-            dataset.start, dataset.end, equity[-1].time, warmup_bars, processed_bars,
-            tuple(equity), tuple({**asdict(o), "request": o.request.model_dump()} for o in account.orders),
-            tuple(dict(t) for t in account.trades), account.snapshot(), tuple(outcomes),
+            dataset.start, dataset.end, execution.observed_through, execution.warmup_bars, execution.processed_bars,
+            tuple(execution.equity_history), tuple({**asdict(o), "request": o.request.model_dump()} for o in account.orders),
+            tuple(dict(t) for t in account.trades), account.snapshot(), tuple(execution.command_log),
             dataset.instrument, dataset.warmup_start, inputs.account_config_json, strategy_spec, signal_timeframe,
         )

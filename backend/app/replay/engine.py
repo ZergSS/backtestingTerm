@@ -1,8 +1,10 @@
 """In-memory replay core. Input is a fixed, validated minute history."""
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
+from app.backtest.data import InstrumentKey, normalize_period
+from app.backtest.runner import ClosedBarStrategy, StrategyExecution
 from app.models.market import Candle, Exchange, Timeframe
 from app.trading import TradingEngine, AccountConfig
 from app.statistics import EquityPoint
@@ -27,6 +29,9 @@ class ReplaySnapshot:
     buffer_loading: bool = False
     buffer_stalled: bool = False
     buffer_error: str | None = None
+    strategy_active: bool = False
+    strategy_processed_bars: int = 0
+    strategy_error: str | None = None
 
 
 class ReplayEngine:
@@ -41,6 +46,8 @@ class ReplayEngine:
                  timeframe: Timeframe, minutes: Iterable[Candle], base_seconds: int = 60,
                  *, snapshot_limit: int | None = None):
         self.trading: TradingEngine | None = None
+        self.strategy_execution: StrategyExecution | None = None
+        self.strategy_error: str | None = None
         self.trade_cursor = 0
         self.equity_history: list[EquityPoint] = []
         self.base_seconds = base_seconds
@@ -118,8 +125,21 @@ class ReplayEngine:
         if self.trading is not None:
             while self.trade_cursor < target:
                 candle = self._minutes[self.trade_cursor]
-                self.trading.on_candle(candle)
-                self.record_equity(candle.close_time)
+                if self.strategy_execution is None:
+                    self.trading.on_candle(candle)
+                    self.record_equity(candle.close_time)
+                else:
+                    try:
+                        self.strategy_execution.advance(candle)
+                    except Exception:
+                        # The account and strategy may already have mutated.
+                        # Do not retry the same candle or continue with future
+                        # bars. Keep the failed session observable until reset.
+                        self.strategy_error = "Strategy execution failed; reset account required"
+                        self.trade_cursor += 1
+                        clock = self.clock.seek(candle.close_time)
+                        target = self.trade_cursor
+                        break
                 self.trade_cursor += 1
         if target < self._cursor:
             self._reset()
@@ -138,7 +158,10 @@ class ReplayEngine:
                               self._aggregator.snapshot(clock.current, self.snapshot_limit), self._cursor,
                               self.buffered_until, self.skip_gaps, self.skipped_seconds, self.revision,
                               waiting, self.buffer_task is not None and not self.buffer_task.done(),
-                              stalled, self.buffer_error)
+                              stalled, self.buffer_error,
+                              self.strategy_execution is not None,
+                              self.strategy_execution.processed_bars if self.strategy_execution else 0,
+                              self.strategy_error)
 
     def snapshot(self) -> ReplaySnapshot:
         state = self.clock.snapshot()
@@ -157,7 +180,12 @@ class ReplayEngine:
         self.skip_gaps = enabled
         return self.snapshot()
 
+    def _require_strategy_ready(self):
+        if self.strategy_error is not None:
+            raise ValueError(self.strategy_error)
+
     def play(self) -> ReplaySnapshot:
+        self._require_strategy_ready()
         self.clock.play()
         return self.snapshot()
 
@@ -171,6 +199,7 @@ class ReplayEngine:
         return self._sync(self.clock.stop())
 
     def seek(self, position: datetime) -> ReplaySnapshot:
+        self._require_strategy_ready()
         if self.trading is not None and position < self.clock.snapshot().current:
             raise ValueError("Backward seek disabled while trading account is active")
         return self._sync(self.clock.seek(position))
@@ -182,6 +211,8 @@ class ReplayEngine:
         self.equity_history.append(equity_point(account, time))
 
     def initialize_trading(self, config: AccountConfig):
+        if self.strategy_execution is not None:
+            raise ValueError("Reset strategy account before manual trading")
         state = self.snapshot()
         self.trade_cursor = self._minutes.index_at(state.clock.current)
         mark = Decimal(str(self._minutes[self.trade_cursor - 1].close)) if self.trade_cursor else None
@@ -191,7 +222,55 @@ class ReplayEngine:
         self.record_equity(state.clock.current)
         return self.trading.snapshot()
 
+    def initialize_strategy(self, instrument: InstrumentKey, config: AccountConfig,
+                            strategy_factory: Callable[[], ClosedBarStrategy], *,
+                            warmup_start: datetime | None = None):
+        """Internal trusted attachment, not an HTTP or user-code interface.
+
+        Only attach at the start of a fresh/pause-reset session. Strategy
+        warmup uses the base tape, never chart context or buffered future rows.
+        Historical-risk data provisioning for strategy sessions is deferred.
+        """
+        state = self.clock.snapshot()
+        if self.trading is not None or self.strategy_execution is not None:
+            raise ValueError("Reset existing trading account first")
+        if state.current != state.start or state.state not in (ClockState.PAUSED, ClockState.STOPPED):
+            raise ValueError("Attach strategy before starting replay")
+        if instrument.exchange != self.exchange or instrument.base_seconds != self.base_seconds:
+            raise ValueError("Strategy instrument does not match replay base tape")
+        spec = getattr(self, "stream_spec", None)
+        if spec is not None and (instrument.market != spec.market or instrument.symbol != spec.symbol.upper()):
+            raise ValueError("Strategy instrument does not match replay instrument")
+        if config.historical_risk:
+            raise ValueError("Historical risk is not supported for strategy Replay yet")
+        first = self._minutes[0].open_time if len(self._minutes) else state.start
+        begin = warmup_start if warmup_start is not None else getattr(self, "warmup_start", min(first, state.start))
+        begin, _, _ = normalize_period(instrument, begin, state.start, state.end)
+        if hasattr(self, "warmup_start") and begin < self.warmup_start:
+            raise ValueError("Strategy warmup precedes available base history")
+        cursor = self._minutes.index_at(state.start)
+        execution = StrategyExecution(instrument, config, state.start,
+                                      (self._minutes[i] for i in range(cursor)
+                                       if self._minutes[i].open_time >= begin),
+                                      strategy_factory)
+        # Publish only after all warmup and validation completed successfully.
+        self.strategy_execution = execution
+        self.trading = execution.account
+        self.equity_history = execution.equity_history
+        self.trade_cursor = cursor
+        self.strategy_error = None
+        return self.trading.snapshot()
+
+    def reset_trading(self):
+        self.pause()
+        self.trading = None
+        self.strategy_execution = None
+        self.strategy_error = None
+        self.trade_cursor = 0
+        self.equity_history = []
+
     def step(self, delta: timedelta = timedelta(minutes=1)) -> ReplaySnapshot:
+        self._require_strategy_ready()
         return self._sync(self.clock.step(delta))
 
     def step_bar(self) -> ReplaySnapshot:
@@ -200,6 +279,7 @@ class ReplayEngine:
         A partial current bucket closes at its calendar boundary. When
         already between trading buckets, find the next observed minute.
         """
+        self._require_strategy_ready()
         state = self.clock.snapshot()
         if state.state == ClockState.PLAYING:
             raise RuntimeError("Pause before stepping")
