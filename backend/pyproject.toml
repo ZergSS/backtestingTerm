@@ -15,6 +15,7 @@ dependencies = [
   "polars>=1,<2",
   "numpy>=2,<3",
   "optuna==4.6.0",
+  "openpyxl==3.1.5",
 ]
 
 [dependency-groups]

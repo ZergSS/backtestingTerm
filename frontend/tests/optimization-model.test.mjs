@@ -149,7 +149,7 @@ test('extended Python budget admits a complete grid beyond 32, with explicit bud
   assert.equal(plan().trialCount,40);
   assert.deepEqual(plan().body.spec.research_budget,{bar_evaluations:20000000,time_limit_seconds:0});
   assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,extendedBudget:true,barBudget:'0',timeMinutes:'0'}));
-  assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,extendedBudget:true,barBudget:'20000000',timeMinutes:'0',walkForward:{trainHours:'24',testHours:'24',mode:'rolling'}}),/Расширенный бюджет/);
+  assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...form,extendedBudget:true,barBudget:'20000000',timeMinutes:'0',walkForward:{trainHours:'24',testHours:'24',mode:'rolling'}}),/2 до 16/);
 });
 
 test('parallel Python workers are explicit and restricted to independent platform trials',async()=>{
@@ -161,7 +161,7 @@ test('parallel Python workers are explicit and restricted to independent platfor
   assert.equal(plan({parallelWorkers:'2'}).body.spec.parallel_workers,2);
   assert.equal(plan({parallelWorkers:'2'}).maximumBars,plan({}).maximumBars);
   assert.throws(()=>plan({parallelWorkers:'9'}));
-  assert.throws(()=>plan({parallelWorkers:'2',holdoutStart:'2025-01-03'}),/Параллельные/);
+  assert.equal(plan({parallelWorkers:'2',holdoutStart:'2025-01-03'}).body.spec.parallel_workers,2);
 });
 
 test('scenario timeframe labels, mixed axes and validation are consistent across editors',async()=>{
@@ -176,7 +176,7 @@ test('scenario timeframe labels, mixed axes and validation are consistent across
   assert.deepEqual(plan.body.spec.axes[1].values,['5','15','60']);
   assert.equal(axisValueLabel(plan.body.spec.axes[1],'60'),'1h');
   assert.equal(plan.body.spec.axes[2].scope,'scenario');
-  assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...python,holdoutStart:'2025-01-03'}),/In-Sample/);
+  assert.ok(makePythonOptimizationRequest('x',1,scenario,draft,{...python,holdoutStart:'2025-01-03'}).body.spec.holdout_start);
   assert.throws(()=>makePythonOptimizationRequest('x',1,scenario,draft,{...python,axes:[{...frame,values:'2m'}]}));
   const visualAxis={...newAxis(scenarioTargets('5m',scenario)[0]),values:'5m; 1h'};
   const v=makeOptimizationRequest('x',1,scenario,definition,form([visualAxis]));
@@ -192,5 +192,16 @@ test('TPE uses pinned configuration and bounded unique trial plan; Pareto requir
   assert.deepEqual(plan.spec.tpe,{version:'4.6.0',algorithm:'1',startup_trials:2});
   assert.equal(plan.spec.pareto,true);
   assert.throws(()=>compileOptimization(definition,form(axes,{...options,objective:'profit_factor'})),/Pareto/);
-  assert.throws(()=>compileOptimization(definition,form(axes,{...options,holdoutStart:'2025-12-01'})),/In-Sample/);
+  assert.equal(compileOptimization(definition,form(axes,{...options,holdoutStart:'2025-12-01',holdoutSelection:'pareto_min_drawdown',holdoutMaxDrawdown:'5'})).spec.holdout_max_drawdown_pct,'5');
+});
+
+test('parallel TPE Walk-Forward accepts extended budget and automatic windows',async()=>{
+  const {newPythonForm,newPythonAxis,makePythonOptimizationRequest,autoWalkForward}=await import('../src/optimization-model.ts');
+  const scenario={...preset('bybit','linear','ENAUSDT'),start:'2025-01-01',end:'2025-01-09',warmupDays:1};
+  const draft={kind:'python',name:'SDK',source:'pass',signal_timeframe:'15m',engine:'sdk'};
+  const plan=makePythonOptimizationRequest('x',1,scenario,draft,{...newPythonForm(),axes:[{...newPythonAxis(),target:'period',values:'5;9;13'}],method:'tpe',pareto:true,holdoutSelection:'pareto_min_drawdown',parallelWorkers:'3',walkForward:autoWalkForward(scenario),extendedBudget:true,barBudget:'20000000',timeMinutes:'60'});
+  assert.equal(plan.windowCount,4);
+  assert.equal(plan.body.spec.parallel_workers,3);
+  assert.equal(plan.body.spec.holdout_selection,'pareto_min_drawdown');
+  assert.equal(plan.body.spec.research_budget.time_limit_seconds,3600);
 });

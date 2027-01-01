@@ -178,7 +178,7 @@ class StrategyService:
         if trial.run_id is None or trial.status=="invalid":
             raise Conflict("Invalid candidate cannot be saved")
         original=await self.store.get(source["strategy_id"],expected_revision)
-        origin=ResearchOrigin(optimization_id=key,candidate_index=index,scenario=trial.scenario) if trial.scenario else None
+        origin=ResearchOrigin(optimization_id=key,candidate_index=index,scenario=trial.scenario,window=window) if trial.scenario else None
         if has_scenario_axes(report.spec) and origin is None:
             raise Conflict("Candidate scenario missing")
         if isinstance(report.template,PythonDraft):
@@ -323,19 +323,9 @@ class StrategyService:
                 snapshot=await self.store.artifact(source_key,"input",job_kind="optimization")
                 inputs=await asyncio.to_thread(
                     lambda: BacktestInput.model_validate_json(gzip.decompress(snapshot)))
-                if scenario_axes:
-                    def selected_scenario_input():
-                        if inputs.input_id!=source.input_id:
-                            raise ValueError("Frozen optimization base identity changed")
-                        selected=candidate_inputs(inputs,source.spec,selection["candidate_index"])
-                        if (selected.input_id!=expected_input or selected.account_config()!=expected.scenario.config
-                            or selected.account_config()!=request.config or definition.signal_timeframe!=expected.scenario.signal_timeframe):
-                            raise ValueError("Candidate scenario snapshot mismatch")
-                        return selected,pack_input(selected,event)
-                    inputs,snapshot=await asyncio.to_thread(selected_scenario_input)
-                if context.holdout:
-                    def selected_input():
-                        original=inputs
+                def frozen_candidate():
+                    original=inputs
+                    if context.holdout:
                         if window is not None:
                             if original.input_id!=source.input_id:
                                 raise ValueError("Walk-Forward full history identity changed")
@@ -345,10 +335,22 @@ class StrategyService:
                             raise ValueError("Optimization window history identity changed")
                         training,holdout=split_inputs(original,context.holdout.start)
                         subset=holdout if segment=="holdout" else training
-                        if subset.input_id!=expected_input:
+                        base_expected=context.holdout.input_id if segment=="holdout" else context.input_id
+                        if subset.input_id!=base_expected:
                             raise ValueError("Optimization segment identity changed")
-                        return subset,pack_input(subset,event)
-                    inputs,snapshot=await asyncio.to_thread(selected_input)
+                        original=subset
+                    elif original.input_id!=source.input_id:
+                        raise ValueError("Frozen optimization base identity changed")
+                    if scenario_axes:
+                        original=candidate_inputs(original,source.spec,selection["candidate_index"])
+                        if (original.account_config()!=expected.scenario.config
+                            or original.account_config()!=request.config or definition.signal_timeframe!=expected.scenario.signal_timeframe):
+                            raise ValueError("Candidate scenario snapshot mismatch")
+                    if original.input_id!=expected_input:
+                        raise ValueError("Candidate input identity changed")
+                    return original,pack_input(original,event)
+                if scenario_axes or context.holdout:
+                    inputs,snapshot=await asyncio.to_thread(frozen_candidate)
             else:
                 self.preparation=asyncio.create_task(self.prepare(request))
                 try:

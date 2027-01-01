@@ -29,7 +29,7 @@ class TPEPlanner:
         self.study=optuna.create_study(sampler=self.sampler,directions=directions,
                                       study_name="local-research")
         self.seen=set()
-        self.pending=None
+        self.pending=[]
         self.fallback_cursor=0
         self.fallback_rng=Random(spec.seed ^ 0x54_50_45)
 
@@ -47,7 +47,7 @@ class TPEPlanner:
         return params
 
     def ask(self,check=lambda:None):
-        if self.pending is not None or len(self.seen)>=self.spec.trial_count:
+        if len(self.seen)>=self.spec.trial_count:
             raise ValueError("Unexpected adaptive proposal")
         # A dense search space can produce repeated categorical suggestions.
         # Reject duplicates without executing a sandbox, and use a bounded
@@ -57,8 +57,9 @@ class TPEPlanner:
             handle=self.study.ask()
             index=self._index(handle)
             if index not in self.seen:
-                self.pending=(handle,index,SamplingTrace(proposal_number=handle.number,
-                                     duplicate_attempts=duplicates,fallback=False))
+                self.pending.append((handle,index,SamplingTrace(proposal_number=handle.number,
+                                     duplicate_attempts=duplicates,fallback=False)))
+                self.seen.add(index)
                 return index
             self.study.tell(handle,state=self.optuna.trial.TrialState.FAIL)
         check()
@@ -78,14 +79,15 @@ class TPEPlanner:
         handle=self.study.ask()
         if self._index(handle)!=index:
             raise ValueError("Unexpected queued TPE fallback")
-        self.pending=(handle,index,SamplingTrace(proposal_number=handle.number,
-                             duplicate_attempts=DUPLICATE_LIMIT,fallback=True))
+        self.pending.append((handle,index,SamplingTrace(proposal_number=handle.number,
+                             duplicate_attempts=DUPLICATE_LIMIT,fallback=True)))
+        self.seen.add(index)
         return index
 
     def tell(self,trial):
-        if self.pending is None:
+        if not self.pending:
             raise ValueError("Missing adaptive proposal")
-        handle,index,trace=self.pending
+        handle,index,trace=self.pending[0]
         if trial.index!=index or trial.values!=self.spec.values_at(index):
             raise ValueError("Adaptive trial does not match pending proposal")
         if trial.sampling is not None and trial.sampling!=trace:
@@ -96,12 +98,27 @@ class TPEPlanner:
         else:
             # Ineligible candidates do not provide optimization targets.
             self.study.tell(handle,state=self.optuna.trial.TrialState.FAIL)
-        self.seen.add(index)
-        self.pending=None
+        self.pending.pop(0)
         return trial.model_copy(update={"sampling":trace})
 
+    def ask_wave(self,check=lambda:None):
+        if self.pending:
+            raise ValueError("Previous TPE wave not completed")
+        width=min(getattr(self.spec,"parallel_workers",1),self.spec.trial_count-len(self.seen))
+        return tuple(self.ask(check) for _ in range(width))
+
     def restore(self,trials,check=lambda:None):
-        for trial in trials:
-            if trial.sampling is None or self.ask(check)!=trial.index:
-                raise ValueError("Saved Optuna candidate sequence changed")
-            self.tell(trial)
+        # The frozen requested width, never the runtime worker limit, determines
+        # ask/tell order. A crash may leave a partially committed wave.
+        position=0
+        while position<len(trials):
+            wave=self.ask_wave(check)
+            for index in wave:
+                if position==len(trials):
+                    return tuple(item[1] for item in self.pending)
+                trial=trials[position]
+                if trial.sampling is None or index!=trial.index:
+                    raise ValueError("Saved Optuna candidate sequence changed")
+                self.tell(trial)
+                position+=1
+        return ()

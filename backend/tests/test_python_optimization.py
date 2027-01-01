@@ -210,7 +210,7 @@ def test_extended_python_research_budget_is_explicit_and_preserves_old_modes():
                                   max_trials=40, research_budget=budget)
     assert len(spec.indices()) == 40
     assert PythonOptimizationSpec.model_validate_json(spec.model_dump_json()) == spec
-    for extra in ({"optimizer": "native"}, {"walk_forward": WalkForwardSpec(train_minutes=1,test_minutes=1)}):
+    for extra in ({"optimizer": "native"},):
         with pytest.raises(ValidationError, match="Extended research budget"):
             PythonOptimizationSpec(kind="python", axes=(parameter(),), research_budget=budget, **extra)
     for kwargs in ({"bar_evaluations": 0, "time_limit_seconds": 0},

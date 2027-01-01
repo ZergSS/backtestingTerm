@@ -1,12 +1,13 @@
 import {OptimizationHeatmap} from "./optimization-heatmap";
 import {OptimizationComparison} from "./optimization-comparison";
 import {WalkForwardAnalyticsView} from "./walk-forward-analytics";
+import {HoldoutSelectionFields} from "./holdout-selection-fields";
 import {WalkForwardFields} from "./walk-forward-fields";
 import {useEffect,useRef,useState,type Dispatch,type SetStateAction} from 'react';
 import {PythonOptimizationBuilder} from "./python-optimization-builder";
 import {api,errorText} from './strategy-api';
 import {metricLabels} from './metric-labels';
-import {availableTargets,axisLabel,axisValueLabel,defaultHoldout,isActive,makeOptimizationRequest,makePythonOptimizationRequest,MAX_AXES,MAX_BAR_EVALUATIONS,newAxis,newForm,objectives,rankedTrials,targetKey,type AxisInput,type Method,type Objective,type OptimizationForm,type OptimizationJob,type OptimizationReport,type Trial} from './optimization-model';
+import {availableTargets,axisLabel,axisValueLabel,autoWalkForward,defaultHoldout,isActive,makeOptimizationRequest,makePythonOptimizationRequest,MAX_AXES,MAX_BAR_EVALUATIONS,newAxis,newForm,objectives,rankedTrials,targetKey,type AxisInput,type Method,type Objective,type OptimizationForm,type OptimizationJob,type OptimizationReport,type Trial} from './optimization-model';
 import type {Definition,Draft,Scenario} from './strategy-model';
 
 const stateLabels:Record<string,string>={queued:'В очереди',preparing:'Загрузка истории',running:'Расчёт',reporting:'Отчёт',completed:'Готово',failed:'Ошибка',cancelled:'Отменён',paused:'Пауза'};
@@ -26,18 +27,18 @@ function WalkForwardTable({report,jobId,locked,onCandidate,onSave}:{report:Optim
   const [selected,setSelected]=useState(0);
   const window=wf.windows[selected];
   const winner=window.holdout.trial;
-  const win=window.ranking.length?window.trials.find(t=>t.index===window.ranking[0]):undefined;
+  const win=winner?window.trials.find(t=>t.index===winner.index):undefined;
   return <section><h3>Walk-Forward Analysis</h3>
     <p className="sw-note">Проверено {wf.evaluated_windows} из {wf.windows.length} окон · пропущено {wf.skipped_windows} · хвост {wf.unused_tail_minutes} мин. Счёт независим в каждом окне; единого рейтинга нет.</p>
     <div className="sw-table-wrap"><table><thead><tr><th>Окно</th><th>In-Sample (UTC)</th><th>Out-of-Sample (UTC)</th><th>Параметры</th><th>Доходность IS, %</th><th>Доходность OOS, %</th><th>Сделок OOS</th></tr></thead><tbody>
-      {wf.windows.map(w=><tr key={w.index} className={selected===w.index?"sw-opt-selected":""}><td><button className="secondary" onClick={()=>setSelected(w.index)}>{w.index+1}</button></td><td>{when(w.holdout.training_start)} — {when(w.holdout.start)}</td><td>{when(w.holdout.start)} — {when(w.holdout.end)}</td><td>{w.holdout.trial?report.spec.axes.map((a,i)=>a.field+"="+w.holdout.trial!.values[i]).join("; "):"Нет кандидата"}</td><td>{format(w.trials.find(t=>t.index===w.ranking[0])?.return_pct)}</td><td>{format(w.holdout.trial?.return_pct)}</td><td>{format(w.holdout.trial?.trade_count)}</td></tr>)}
+      {wf.windows.map(w=><tr key={w.index} className={selected===w.index?"sw-opt-selected":""}><td><button className="secondary" onClick={()=>setSelected(w.index)}>{w.index+1}</button></td><td>{when(w.holdout.training_start)} — {when(w.holdout.start)}</td><td>{when(w.holdout.start)} — {when(w.holdout.end)}</td><td>{w.holdout.trial?report.spec.axes.map((a,i)=>a.field+"="+axisValueLabel(a,w.holdout.trial!.values[i])).join("; "):"Нет кандидата"}</td><td>{format(w.trials.find(t=>t.index===w.holdout.trial?.index)?.return_pct)}</td><td>{format(w.holdout.trial?.return_pct)}</td><td>{format(w.holdout.trial?.trade_count)}</td></tr>)}
     </tbody></table></div>
     <WalkForwardAnalyticsView report={report} jobId={jobId}/>
     <h3>Окно {window.index+1}</h3>
     {winner?<><div className="sw-table-wrap"><table><thead><tr><th>Метрика</th><th>In-Sample</th><th>Out-of-Sample</th></tr></thead><tbody>{metricColumns.map(k=><tr key={k}><td>{metricLabels[k]}</td><td>{format(win?.[k])}</td><td>{format(winner[k])}</td></tr>)}</tbody></table></div><Reason trial={winner}/>
     <button disabled={locked||!winner.run_id} onClick={()=>onCandidate(window.index,winner.index,"holdout")}>Backtest Out-of-Sample</button></>:<p className="sw-note">Нет подходящего кандидата In-Sample.</p>}
-    {window.native_result&&<p className="sw-note">Нативный победитель: {window.native_result.best_index==null?"—":report.spec.axes.map((a,i)=>a.field+"="+window.trials.find(t=>t.index===window.native_result!.best_index)?.values[i]).join("; ")}. OOS проверяет победителя платформы.</p>}
-    <TrialTable key={window.index} report={{...report,input_id:window.input_id,trials:window.trials,ranking:window.ranking}} locked={locked} onCandidate={index=>onCandidate(window.index,index,"training")} onSave={onSave?index=>onSave(window.index,index):undefined}/>
+    {window.native_result&&<p className="sw-note">Нативный победитель: {window.native_result.best_index==null?"—":report.spec.axes.map((a,i)=>a.field+"="+window.trials.find(t=>t.index===window.native_result!.best_index)?.values[i]).join("; ")}. OOS проверяет выбранного на IS кандидата.</p>}
+    <TrialTable key={window.index} report={{...report,input_id:window.input_id,trials:window.trials,ranking:window.ranking,pareto_front:window.pareto_front}} locked={locked} onCandidate={index=>onCandidate(window.index,index,"training")} onSave={onSave?index=>onSave(window.index,index):undefined}/>
   </section>;
 }
 type Props={draft:Draft;scenario:Scenario;strategyId:string;version?:number;dirty:boolean;archived:boolean;busy:boolean;pythonAvailable:boolean;parallelLimit:number;selectedId:string;setSelectedId:Dispatch<SetStateAction<string>>;revisions:{revision:number}[];onRevision:(v:number)=>void;strategyNames:Record<string,string>;onBacktest:(id:string)=>void;latestVersion?:number;onSaved:(id:string,revision:number)=>void};
@@ -57,24 +58,23 @@ function Builder({definition,scenario,strategyId,version,dirty,archived,locked,o
   return <form className="sw-opt-builder" onSubmit={e=>{e.preventDefault();if(!locked&&plan)onLaunch(plan);}}>
     <fieldset disabled={locked||archived} className="sw-opt-fieldset">
       <div className="sw-fields">
-        <label>Метод<select value={form.method} onChange={e=>patch({method:e.target.value as Method,...(e.target.value==="tpe"?{holdoutStart:"",walkForward:undefined}:{})})}>{Object.entries(methodLabels).map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label>
+        <label>Метод<select value={form.method} onChange={e=>patch({method:e.target.value as Method})}>{Object.entries(methodLabels).map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label>
         <label>Целевая метрика<select value={form.objective} disabled={form.pareto} onChange={e=>patch({objective:e.target.value as Objective})}>{objectives.map(key=><option key={key} value={key}>{metricLabels[key]}</option>)}</select></label>
         <label>Лимит испытаний<input type="number" min={1} max={128} step={1} value={form.maxTrials} onChange={e=>patch({maxTrials:e.target.value})}/></label>
         <label>Мин. закрытых сделок<input type="number" min={0} max={1_000_000} step={1} value={form.minTrades} onChange={e=>patch({minTrades:e.target.value})}/></label>
         {form.method!=='grid'&&<label>Случайное зерно (Seed)<input type="number" min={0} max={2**32-1} step={1} value={form.seed} onChange={e=>patch({seed:e.target.value})}/></label>}
       </div>
-      {form.method==="tpe"&&<div className="sw-fields"><label>Стартовых испытаний TPE<input type="number" min={1} max={100} value={form.tpeStartup??"10"} onChange={e=>patch({tpeStartup:e.target.value})}/></label><p className="sw-note">Optuna 4.6.0: последовательный адаптивный поиск, повторные комбинации не исполняются.</p></div>}
-      <label className="sw-check"><input type="checkbox" checked={!!form.pareto} onChange={e=>patch(e.target.checked?{pareto:true,objective:"return_pct",holdoutStart:"",walkForward:undefined}:{pareto:false})}/>Pareto: максимум доходности, минимум просадки</label>
-      {(form.method==="tpe"||form.pareto)?<p className="sw-note">Режим In-Sample; проверку вне выборки выполняйте отдельно.</p>:<>
-      <WalkForwardFields value={form.walkForward} onChange={walkForward=>patch({walkForward,holdoutStart:""})}/>
+      {form.method==="tpe"&&<div className="sw-fields"><label>Стартовых испытаний TPE<input type="number" min={1} max={100} value={form.tpeStartup??"10"} onChange={e=>patch({tpeStartup:e.target.value})}/></label><p className="sw-note">Optuna 4.6.0: адаптивный поиск фиксированными группами; число workers влияет на последовательность, скорость завершения контейнеров — нет.</p></div>}
+      <label className="sw-check"><input type="checkbox" checked={!!form.pareto} onChange={e=>patch(e.target.checked?{pareto:true,objective:"return_pct"}:{pareto:false})}/>Pareto: максимум доходности, минимум просадки</label>
+            <WalkForwardFields onAuto={()=>patch({walkForward:autoWalkForward(scenario),holdoutStart:""})} value={form.walkForward} onChange={walkForward=>patch({walkForward,holdoutStart:""})}/>
       {!form.walkForward&&<>      <div className="sw-fields">
         <label>Начало Out-of-Sample (UTC, необязательно)<input value={form.holdoutStart??""} onChange={e=>patch({holdoutStart:e.target.value})} placeholder="ГГГГ-ММ-ДД ЧЧ:ММ"/></label>
         <button type="button" className="secondary" onClick={()=>patch({holdoutStart:defaultHoldout(scenario)})}>Разделить 70 / 30</button>
         <button type="button" className="secondary" disabled={!form.holdoutStart} onClick={()=>patch({holdoutStart:""})}>Только In-Sample</button>
       </div>
-      {form.holdoutStart&&<p className="sw-note">Подбор до указанной даты. После неё — независимая проверка только победителя платформы, с новым счётом.</p>}
+      {form.holdoutStart&&<p className="sw-note">Подбор до указанной даты. После неё — независимая проверка только кандидата, выбранного на IS, с новым счётом.</p>}
 </>}
-</>}
+      <HoldoutSelectionFields form={form} onChange={patch}/>
       <div className="sw-row"><h3>Оптимизируемые параметры</h3><button type="button" className="secondary" disabled={!unused.length||form.axes.length>=MAX_AXES} onClick={()=>unused[0]&&patch({axes:[...form.axes,newAxis(unused[0])]})}>+ Параметр</button></div>
       {form.axes.map((axis,i)=><div className="sw-opt-axis" key={i}>
         <div className="sw-opt-axis-head">
@@ -85,12 +85,12 @@ function Builder({definition,scenario,strategyId,version,dirty,archived,locked,o
         {axis.mode==='range'?<div className="sw-fields">{([['from','От'],['to','До'],['step','Шаг']] as const).map(([key,title])=><label key={key}>{title}<input aria-label={title+' '+(i+1)} inputMode="decimal" value={axis[key]} onChange={e=>changeAxis(i,{[key]:e.target.value})}/></label>)}</div>:<label>Значения<input aria-label={'Значения '+(i+1)} value={axis.values} onChange={e=>changeAxis(i,{values:e.target.value})} placeholder={targets.find(t=>targetKey(t)===axis.target)?.field==="signal_timeframe"?"5m; 15m; 1h":"5; 9; 12"}/></label>}
         <small className="sw-note">Текущее значение: {targets.find(t=>targetKey(t)===axis.target)?.current??'не задано'}</small>
       </div>)}
-      {form.axes.some(a=>targets.find(t=>targetKey(t)===a.target)?.scope==="scenario")&&<p className="sw-note">Оси сценария доступны в In-Sample. Прогрев должен быть достаточным для самого длинного таймфрейма. Лимит плеча счёта не изменяет плечо заявки.</p>}
+      {form.axes.some(a=>targets.find(t=>targetKey(t)===a.target)?.scope==="scenario")&&<p className="sw-note">Оси сценария применяются к IS и к выбранному кандидату OOS. Прогрев должен быть достаточным для самого длинного таймфрейма. Лимит плеча счёта не изменяет плечо заявки.</p>}
       <p className="sw-note">До 8 параметров, 64 значений на параметр. Для дробных чисел используйте точку; список разделяйте пробелом, запятой или точкой с запятой. Диапазон включает конечное значение, если оно попадает на шаг.</p>
     </fieldset>
     {problem&&<p className="sw-error" role="alert">{problem}</p>}
     {plan&&<div className="sw-opt-plan"><div><span>Всего комбинаций</span><strong>{format(plan.cardinality)}</strong></div><div><span>Будет проверено</span><strong>{format(plan.trialCount)}</strong></div><div><span>Свечей × испытаний (макс.)</span><strong>{format(plan.maximumBars)}</strong></div></div>}
-    {plan?.windowCount&&<p className="sw-note">Окон: {plan.windowCount}. Дополнительно одна проверка победителя на окно. Неиспользованный хвост: {plan.unusedTail} мин.</p>}
+    {plan?.windowCount&&<p className="sw-note">Окон: {plan.windowCount}. Дополнительно до одной OOS-проверки на окно. Неиспользованный хвост: {plan.unusedTail} мин.</p>}
     {plan&&plan.maximumBars>MAX_BAR_EVALUATIONS&&<p className="sw-note">Оценка превышает лимит 20 млн свечей. Сервер проверит фактическое количество с учётом торговых сессий; расчёт может быть отклонён.</p>}
     <div className="sw-row"><p className="sw-note">Период, инструмент и счёт — в правой панели. Подбор выполняется на выбранной истории (in-sample).</p><button disabled={locked||!plan} type="submit">Запустить оптимизацию</button></div>
   </form>;
@@ -222,7 +222,7 @@ export function OptimizationView(props:Props){
         </table></div><p className="sw-note">Итоговый рейтинг и сохранение кандидата доступны после завершения всего исследования.</p>
       </section>}
       {current.error&&<p className="sw-error" role="alert">{current.error}</p>}{actionError?.area==='result'&&<p className="sw-error" role="alert">{actionError.message}</p>}
-      {current.status==='completed'&&<><div className="sw-exports">{['report','input'].map(k=><a key={k} href={'/api/optimizations/'+current.id+'/export/'+k} download>{k}.json</a>)}</div>
+      {current.status==='completed'&&<><div className="sw-exports">{['report','input','trials-csv','trials-xlsx'].map(k=><a key={k} href={'/api/optimizations/'+current.id+'/export/'+k} download>{k==="trials-csv"?"Испытания CSV":k==="trials-xlsx"?"Испытания Excel":k+".json"}</a>)}</div>
         {!report&&!jobError&&<p>Загрузка результатов…</p>}
         {savedNotice&&<p className="sw-note" role="status">{savedNotice}</p>}
         {report&&baseline&&baseline.job.id!==current.id&&<OptimizationComparison current={{job:current,report}} baseline={baseline} onClear={()=>setBaseline(null)}/>}
@@ -242,12 +242,12 @@ export function OptimizationView(props:Props){
             {report.holdout.trial?<><div className="sw-table-wrap"><table><thead><tr><th>Метрика</th><th>In-Sample</th><th>Out-of-Sample</th></tr></thead><tbody>
               {metricColumns.map(k=><tr key={k}><td>{metricLabels[k]}</td><td>{format(report.trials.find(t=>t.index===report.holdout!.trial!.index)?.[k])}</td><td>{format(report.holdout!.trial![k])}</td></tr>)}
             </tbody></table></div><Reason trial={report.holdout.trial}/>
-            <div className="sw-row"><span>{report.spec.axes.map((a,i)=>a.field+"="+report.holdout!.trial!.values[i]).join("; ")}</span>
+            <div className="sw-row"><span>{report.spec.axes.map((a,i)=>a.field+"="+axisValueLabel(a,report.holdout!.trial!.values[i])).join("; ")}</span>
             <button type="button" disabled={locked||!report.holdout.trial.run_id} onClick={()=>void action(async()=>{
               const run=await api<{id:string}>('/optimizations/'+current.id+'/trials/'+report.holdout!.trial!.index+'/backtest?segment=holdout','POST');
               if(mounted.current)onBacktest(run.id);
-            })}>Backtest Out-of-Sample</button></div></>:<p className="sw-note">Проверка пропущена: нет подходящего кандидата In-Sample.</p>}
-            <p className="sw-note">Рейтинг построен только на In-Sample; контрольный период не использовался при подборе.</p>
+            })}>Backtest Out-of-Sample</button></div></>:<p className="sw-note">Проверка пропущена: нет подходящего кандидата по правилам IS.</p>}
+            <p className="sw-note">Отбор: {report.spec.holdout_selection==="pareto_min_drawdown"?"минимум просадки на фронте Pareto":"основная метрика"}{report.spec.holdout_max_drawdown_pct!=null?", лимит просадки IS "+report.spec.holdout_max_drawdown_pct+"%":""}. OOS не использовался при подборе.</p>
           </section>}
           <TrialTable key={current.id} report={report} locked={locked} onSave={canSave?index=>saveCandidate(index):undefined} onCandidate={index=>void action(async()=>{
             const run=await api<{id:string}>('/optimizations/'+current.id+'/trials/'+index+'/backtest','POST');

@@ -19,7 +19,7 @@ def progress_total(spec, start, end):
     return (count+1)*len(spec.walk_forward.periods(start,end))
 
 
-def optimize_walk_forward(inputs, definition, spec, *, broker_socket=None, cancelled=None, progress=None):
+def optimize_walk_forward(inputs, definition, spec, *, broker_socket=None, cancelled=None, progress=None,worker_limit=None):
     if spec.walk_forward is None:
         raise ValueError("Missing Walk-Forward specification")
     dataset=inputs.dataset
@@ -31,9 +31,12 @@ def optimize_walk_forward(inputs, definition, spec, *, broker_socket=None, cance
     native=is_python and spec.optimizer=="native"
     count_factor=2*trials+1 if native else trials
     cap=MAX_PYTHON_WALK_FORWARD_TRIALS if is_python else MAX_VISUAL_WALK_FORWARD_TRIALS
+    extended=spec.research_budget if is_python else None
+    if extended: cap=visual.MAX_EXTENDED_PYTHON_TRIALS
     if len(windows)*(count_factor+1)>cap:
         raise ValueError("Walk-Forward exceeds total run budget")
-    deadline=monotonic()+python.MAX_PYTHON_SECONDS if is_python else None
+    seconds=extended.time_limit_seconds if extended else python.MAX_PYTHON_SECONDS
+    deadline=monotonic()+seconds if is_python and seconds else (float("inf") if is_python else None)
     def check():
         if cancelled and cancelled():
             raise BacktestCancelled()
@@ -52,7 +55,7 @@ def optimize_walk_forward(inputs, definition, spec, *, broker_socket=None, cance
         if not count(window.start,window.split) or not count(window.split,window.end):
             raise ValueError(f"Walk-Forward window {window.index+1} has no trading candles in a segment")
         budget+=count(window.start-duration,window.split)*count_factor+count(window.split-duration,window.end)
-    if budget>(python.MAX_PYTHON_BAR_EVALUATIONS if is_python else visual.MAX_BAR_EVALUATIONS):
+    if budget>(extended.bar_evaluations if extended else python.MAX_PYTHON_BAR_EVALUATIONS if is_python else visual.MAX_BAR_EVALUATIONS):
         raise ValueError("Walk-Forward exceeds total candle-evaluation budget")
     results=[]
     analytics=OOSAccumulator()
@@ -69,12 +72,12 @@ def optimize_walk_forward(inputs, definition, spec, *, broker_socket=None, cance
             analytics.add(window.index,points,balance,cancelled)
         if is_python:
             result=python.optimize_python(segment,definition,child,broker_socket=broker_socket,
-                cancelled=cancelled,progress=update,deadline=deadline,holdout_observer=observe)
+                cancelled=cancelled,progress=update,deadline=deadline,holdout_observer=observe,worker_limit=worker_limit)
         else:
             result=visual.optimize_visual(segment,definition,child,cancelled=cancelled,progress=update,holdout_observer=observe)
         results.append(visual.WalkForwardWindow(index=window.index,input_id=result.input_id,
             training_warmup_start=warmup,trials=result.trials,ranking=result.ranking,holdout=result.holdout,
-            native_result=getattr(result,"native_result",None)))
+            native_result=getattr(result,"native_result",None),pareto_front=result.pareto_front))
     check()
     evaluated=sum(w.holdout.trial is not None for w in results)
     wf=visual.WalkForwardResult(windows=tuple(results),evaluated_windows=evaluated,

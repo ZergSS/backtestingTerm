@@ -162,6 +162,8 @@ class OptimizationSpec(FrozenModel):
     walk_forward: WalkForwardSpec | None = None
     tpe: TPEConfig | None = None
     pareto: bool = Field(default=False,strict=True)
+    holdout_selection: Literal["primary","pareto_min_drawdown"] = "primary"
+    holdout_max_drawdown_pct: Number | None = Field(default=None,ge=0,le=100)
 
     @field_validator("holdout_start")
     @classmethod
@@ -172,14 +174,14 @@ class OptimizationSpec(FrozenModel):
     def check_space(self):
         if (self.method=="tpe") != (self.tpe is not None):
             raise ValueError("Explicit pinned TPE configuration is required only for TPE")
-        if (self.method=="tpe" or self.pareto) and (self.holdout_start is not None or self.walk_forward is not None):
-            raise ValueError("TPE and Pareto require independent In-Sample trials")
+        if self.holdout_selection=="pareto_min_drawdown" and not self.pareto:
+            raise ValueError("Pareto selection requires Pareto objectives")
+        if (self.holdout_selection!="primary" or self.holdout_max_drawdown_pct is not None) and not (self.holdout_start or self.walk_forward):
+            raise ValueError("Holdout selection requires Out-of-Sample or Walk-Forward")
         if self.pareto and self.objective!="return_pct":
             raise ValueError("Pareto uses return_pct as the primary display objective")
         if self.holdout_start is not None and self.walk_forward is not None:
             raise ValueError("Holdout and Walk-Forward are mutually exclusive")
-        if has_scenario_axes(self) and (self.holdout_start is not None or self.walk_forward is not None):
-            raise ValueError("Scenario axes require independent In-Sample trials; OOS/Walk-Forward not supported")
         targets = [(axis.scope, axis.indicator_id, axis.field) for axis in self.axes]
         if len(set(targets)) != len(targets):
             raise ValueError("Duplicate optimization target")
@@ -268,14 +270,12 @@ class PythonOptimizationSpec(OptimizationSpec):
 
     @model_validator(mode="after")
     def check_native_mode(self):
-        if self.method=="tpe" and self.parallel_workers!=1:
-            raise ValueError("Reproducible TPE requires one worker")
         if self.optimizer=="native" and (self.method=="tpe" or self.pareto):
             raise ValueError("TPE and Pareto require platform optimizer")
-        if self.parallel_workers > 1 and (self.optimizer != "platform" or self.walk_forward is not None or self.holdout_start is not None):
-            raise ValueError("Parallel trials require platform Grid/Random without holdout or Walk-Forward")
-        if self.research_budget is not None and (self.optimizer != "platform" or self.walk_forward is not None):
-            raise ValueError("Extended research budget is available for platform optimization without Walk-Forward")
+        if self.parallel_workers > 1 and self.optimizer != "platform":
+            raise ValueError("Parallel trials require platform optimizer")
+        if self.research_budget is not None and self.optimizer != "platform":
+            raise ValueError("Extended research budget is available for platform optimization")
         if self.research_budget is None and self.max_trials > MAX_PYTHON_TRIALS:
             raise ValueError("More than 32 trials requires an explicit extended research budget")
         if self.optimizer=="native" and has_scenario_axes(self):
@@ -377,6 +377,7 @@ class WalkForwardWindow(FrozenModel):
     trials: tuple[Trial, ...]
     ranking: tuple[int, ...]
     holdout: HoldoutResult
+    pareto_front: tuple[int, ...] = ()
     native_result: NativeOptimizationSummary | None = None
 
 
@@ -523,7 +524,7 @@ def optimize_visual(inputs: BacktestInput, template: VisualStrategyDefinition,
     ranking=rank_trials(spec,trials)
     holdout=None
     if validation is not None:
-        holdout=complete_holdout(full,validation,ranking,
+        holdout=complete_holdout(full,validation,select_holdout(spec,trials,ranking),
             lambda segment,index:_trial(segment,template,spec,index,cancelled,holdout_observer),cancelled)
         if progress: progress(total,total)
     return OptimizationResult(input_id=inputs.input_id, template=template, spec=spec,
@@ -558,3 +559,16 @@ def pareto_front(spec,trials):
             front.extend(t.index for t in rows if t.max_drawdown_pct==lowest)
             best_drawdown=lowest
     return tuple(front)
+
+
+def select_holdout(spec,trials,ranking):
+    """Select exactly one candidate from IS, before any OOS execution."""
+    eligible={t.index:t for t in trials if t.status=="completed"}
+    if spec.holdout_max_drawdown_pct is not None:
+        eligible={i:t for i,t in eligible.items() if t.max_drawdown_pct is not None
+                  and t.max_drawdown_pct<=spec.holdout_max_drawdown_pct}
+    if spec.holdout_selection=="pareto_min_drawdown":
+        front=pareto_front(spec,eligible.values())
+        return tuple(sorted(front,key=lambda i:(eligible[i].max_drawdown_pct,
+                           eligible[i].return_pct.copy_negate(),i)))
+    return tuple(i for i in ranking if i in eligible)

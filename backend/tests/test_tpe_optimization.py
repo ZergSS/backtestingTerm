@@ -63,8 +63,7 @@ def test_tpe_python_checkpoint():
         assert full==resumed
         assert runner.call_count-before==2
         assert len(full.pareto_front)==4
-    with pytest.raises(ValidationError):
-        PythonOptimizationSpec.model_validate({**spec.model_dump(),"parallel_workers":2})
+    assert PythonOptimizationSpec.model_validate({**spec.model_dump(),"parallel_workers":2}).parallel_workers==2
 
 
 def test_tpe_visual():
@@ -74,5 +73,41 @@ def test_tpe_visual():
     result=optimize_visual(inputs,visual().definition,spec)
     assert result==optimize_visual(inputs,visual().definition,spec)
     assert len(result.trials)==3 and result.pareto_front
-    with pytest.raises(ValidationError):
-        OptimizationSpec.model_validate({**spec.model_dump(),"holdout_start":"2025-12-01T00:02:00Z"})
+    assert OptimizationSpec.model_validate({**spec.model_dump(),"holdout_start":"2025-12-01T00:02:00Z"}).holdout_start is not None
+
+
+def test_parallel_tpe_partial_wave_restart():
+    from threading import Barrier, Lock
+    from time import sleep
+    inputs=asyncio.run(prepare(request("a"*32)))
+    draft=PythonDraft(kind="python",name="Code",source="pass")
+    spec=PythonOptimizationSpec(kind="python",method="tpe",tpe=TPEConfig(startup_trials=2),
+        axes=(python_axis("period",(1,2,3,4,5,6,7),scope="strategy"),),
+        pareto=True,min_trades=0,max_trials=7,parallel_workers=3)
+    with patch("app.strategies.python_optimization.run_isolated",side_effect=fake_runner):
+        full=optimize_python(inputs,draft,spec,broker_socket="/fake",worker_limit=1)
+    barrier=Barrier(3); lock=Lock(); active=peak=0; saved=[]
+    def parallel_runner(*args,**kwargs):
+        nonlocal active,peak
+        with lock:
+            active+=1; peak=max(peak,active)
+        try:
+            barrier.wait(timeout=5)
+            if kwargs["parameters"]["period"]==int(full.trials[0].values[0]): sleep(.05)
+            return fake_runner(*args,**kwargs)
+        finally:
+            with lock: active-=1
+    def crash(*args):
+        saved.append(args)
+        raise RuntimeError("simulated crash after durable first row")
+    with patch("app.strategies.python_optimization.run_isolated",side_effect=parallel_runner):
+        with pytest.raises(RuntimeError,match="simulated crash"):
+            optimize_python(inputs,draft,spec,broker_socket="/fake",checkpoint=crash)
+    assert peak==3 and active==0 and len(saved)==1
+    with patch("app.strategies.python_optimization.run_isolated",side_effect=fake_runner) as runner:
+        resumed=optimize_python(inputs,draft,spec,broker_socket="/fake",worker_limit=2,
+            checkpoint=lambda *a:False,resume_trials=(saved[0][1],),resume_identity=saved[0][2],elapsed_ms=saved[0][3])
+        assert runner.call_count==6
+        assert resumed==full
+        again=optimize_python(inputs,draft,spec,broker_socket="/fake",worker_limit=3)
+        assert again==full

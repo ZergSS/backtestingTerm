@@ -38,8 +38,7 @@ def test_typed_axes_validation():
                              ("slippage_bps",(101,),"float"),("price_step",(1,),"int")]:
         with pytest.raises(ValidationError):
             python_axis(field,values,kind)
-    for kwargs in ({"optimizer":"native"},{"holdout_start":"2025-12-01T00:02:00Z"},
-                   {"walk_forward":{"train_minutes":1,"test_minutes":1}}):
+    for kwargs in ({"optimizer":"native"},):
         with pytest.raises(ValidationError):
             PythonOptimizationSpec(kind="python",axes=(python_axis("signal_timeframe",(1,5)),),**kwargs)
     # A legitimate Python kwarg with the same spelling is not an account override.

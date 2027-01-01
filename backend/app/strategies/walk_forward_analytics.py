@@ -147,7 +147,7 @@ class OOSAccumulator:
         else: status="complete"
         available=status in ("complete","partial")
         oos=[w.holdout.trial.return_pct for w in evaluated]
-        training=[next(t for t in w.trials if t.index==w.ranking[0]).return_pct for w in evaluated]
+        training=[next(t for t in w.trials if t.index==w.holdout.trial.index).return_pct for w in evaluated]
         def mean(values): return sum(values,D(0))/len(values) if values else None
         def daily(values,minutes): return sum(values,D(0))*1440/sum(minutes) if minutes else None
         def duration(a,b): return D((b-a)//timedelta(minutes=1))
@@ -190,7 +190,7 @@ def analytics_csv(wf, kind):
                       "is_return_pct","oos_return_pct","oos_drawdown_pct","oos_trade_count","oos_status"])
         for w in wf.windows:
             t=w.holdout.trial
-            train=next((x for x in w.trials if w.ranking and x.index==w.ranking[0]),None)
+            train=next((x for x in w.trials if w.holdout.trial and x.index==w.holdout.trial.index),None)
             out.writerow([w.index+1,w.holdout.training_start.isoformat(),w.holdout.start.isoformat(),w.holdout.end.isoformat(),
                 t.index if t else None,json.dumps([str(v) for v in t.values]) if t else None,
                 train.return_pct if train else None,t.return_pct if t else None,t.max_drawdown_pct if t else None,

@@ -249,6 +249,14 @@ async def get_optimization_report(request:Request,key:str):
 
 @router.get("/optimizations/{key}/export/{kind}")
 async def export_optimization(request:Request,key:str,kind:str):
+    if kind in ("trials-csv","trials-xlsx"):
+        from app.strategies.research_export import research_export
+        report=await call(service(request).optimization_result(key))
+        data=await asyncio.to_thread(research_export,report,kind)
+        extension="csv" if kind=="trials-csv" else "xlsx"
+        media="text/csv" if extension=="csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        return Response(data,media_type=media,headers={
+            "Content-Disposition":f'attachment; filename="optimization-trials.{extension}"',"Cache-Control":"no-store"})
     if kind in ("walk-forward","oos-curve","walk-forward-summary"):
         from app.strategies.walk_forward_analytics import analytics_csv
         result=await call(service(request).optimization_result(key))

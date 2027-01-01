@@ -16,6 +16,7 @@ from app.project_snapshot import SHA,MODULE,CLASS,Engine,strategy_wrapper
 class ResearchOrigin(FrozenModel):
     optimization_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     candidate_index: int = Field(ge=0)
+    window: int | None = Field(default=None,ge=0,le=15)
     scenario: CandidateScenario
 
 

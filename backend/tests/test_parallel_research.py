@@ -36,8 +36,7 @@ def test_parallel_validation_and_operator_limit(monkeypatch):
             plan(parallel_workers=bad)
     with pytest.raises(ValidationError,match="Parallel trials"):
         plan(parallel_workers=2,optimizer="native")
-    with pytest.raises(ValidationError,match="Parallel trials"):
-        plan(parallel_workers=2,holdout_start="2025-12-01T12:00:00Z")
+    assert plan(parallel_workers=2,holdout_start="2025-12-01T12:00:00Z").parallel_workers==2
     monkeypatch.setenv("STRATEGY_MAX_PARALLEL","2")
     assert runner_slots()==2
     service=StrategyService(None,None)

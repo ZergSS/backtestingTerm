@@ -25,3 +25,8 @@ test('equal scores are neutral and no OOS or global walk-forward winner is fabri
   assert.equal(comparisonValues(wf).oosReturn,'1.2');
   assert.equal(comparisonValues(wf).curveStatus,'partial');
 });
+test('comparison pairs the selected IS candidate with the actual OOS trial',()=>{
+  const selected={...report,holdout:{trial:{index:2,return_pct:'1'}}};
+  assert.equal(comparisonValues(selected).best.index,2);
+  assert.equal(comparisonValues({...selected,holdout:{trial:null}}).best,undefined);
+});

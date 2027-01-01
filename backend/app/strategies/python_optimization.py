@@ -17,7 +17,7 @@ from app.strategies.isolated.native_host import run_native, NativeRun, optimize_
 from app.strategies.isolated.protocol import SandboxError
 from app.strategies.models import PythonDraft
 from app.strategies.optimization import (OptimizationResult, PythonOptimizationSpec,
-                                         Trial, HoldoutResult, WalkForwardResult, NativeOptimizationSummary, split_inputs, complete_holdout, rank_trials, score_trial, pareto_front,
+                                         Trial, HoldoutResult, WalkForwardResult, NativeOptimizationSummary, split_inputs, complete_holdout, rank_trials, score_trial, pareto_front, select_holdout,
                                          CandidateScenario, candidate_inputs, candidate_timeframe, has_scenario_axes, validate_scenario_plan)
 
 MAX_PYTHON_BAR_EVALUATIONS = 2_000_000
@@ -76,7 +76,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
         raise ValueError("Missing optimization checkpoint callback")
     if spec.walk_forward is not None:
         from app.strategies.walk_forward import optimize_walk_forward
-        return optimize_walk_forward(inputs,definition,spec,broker_socket=broker_socket,cancelled=cancelled,progress=progress)
+        return optimize_walk_forward(inputs,definition,spec,broker_socket=broker_socket,cancelled=cancelled,progress=progress,worker_limit=worker_limit)
     adaptive=spec.method=="tpe"
     indices=spec.indices() if not adaptive else None
     if (len(resume_trials)>spec.trial_count or len({t.index for t in resume_trials})!=len(resume_trials)
@@ -99,8 +99,12 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
     evaluations=2*spec.trial_count+1 if native else spec.trial_count
     full=inputs
     validation=None
+    validation_dataset_id=None
     if spec.holdout_start is not None:
         inputs,validation=split_inputs(full,spec.holdout_start)
+        if scenario_axes:
+            dataset_id,base_input_id=inputs.identities()
+            validation_dataset_id=validation.dataset.dataset_id
     total=spec.trial_count+int(validation is not None)
     budget = spec.research_budget
     max_evaluations = budget.bar_evaluations if budget is not None else MAX_PYTHON_BAR_EVALUATIONS
@@ -112,8 +116,6 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
         deadline = started+seconds-elapsed_ms/1000 if seconds else float("inf")
     identity=resume_identity
     workers=min(spec.parallel_workers, worker_limit if worker_limit is not None else spec.parallel_workers)
-    if adaptive and workers!=1:
-        raise ValueError("Reproducible TPE requires one worker")
     if not 1 <= workers <= 8:
         raise ValueError("Invalid research worker limit")
     stop_workers=Event()
@@ -133,6 +135,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
         params=definition.candidate_parameters(spec,index)
         candidate=definition
         if scenario_axes:
+            segment_dataset_id=validation_dataset_id if inputs is validation else dataset_id
             inputs=candidate_inputs(inputs,spec,index)
             candidate=definition.model_copy(update={"signal_timeframe":candidate_timeframe(definition.signal_timeframe,spec,index)})
         remaining=trial_seconds()
@@ -149,7 +152,7 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
                 cancelled=check,total_seconds=remaining)
         current=research_identity(run) if resumable else None
         if scenario_axes:
-            if run.input_id!=inputs.input_id_for_dataset(dataset_id):
+            if run.input_id!=inputs.input_id_for_dataset(segment_dataset_id):
                 raise ValueError("Candidate input identity mismatch")
             if current is not None: current={**current,"input_id":base_input_id}
         if isinstance(run,NativeRun):
@@ -200,65 +203,64 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
         if pause_requested and pause_requested():
             raise ResearchPaused()
 
-    if adaptive:
-        from app.strategies.tpe import TPEPlanner
-        planner=TPEPlanner(spec)
-        # Replay every completed ask/tell transition in order, including
-        # rejected proposals. Pause/restart never re-executes saved trials.
-        def replay_check():
-            if cancelled and cancelled():
-                raise BacktestCancelled()
-            if pause_requested and pause_requested():
-                raise ResearchPaused()
-        planner.restore(resume_trials,replay_check)
-        for _ in range(len(trials),spec.trial_count):
-            before_batch()
-            index=planner.ask(before_batch)
-            trial,current=evaluate(inputs,index)
-            paused=commit((planner.tell(trial),current))
-            if paused or (pause_requested and pause_requested()):
-                raise ResearchPaused()
-    remaining_indices=indices[len(trials):] if indices is not None else ()
-    if workers==1:
-        for index in remaining_indices:
-            before_batch()
-            paused=commit(evaluate(inputs,index))
-            if paused or (pause_requested and pause_requested()):
-                raise ResearchPaused()
-    else:
-        # Fixed-size waves bound both sandbox count and buffered results.
-        # Commit in candidate order regardless of completion order. Pause
-        # drains the admitted wave, never schedules another wave.
-        with ThreadPoolExecutor(max_workers=workers,thread_name_prefix="research") as pool:
-            try:
-                for start in range(0,len(remaining_indices),workers):
+    def run_wave(pool, wave, planner=None):
+        """Bounded execution; ordered tell/commit even for out-of-order results."""
+        def accept(result):
+            trial,current=result
+            return commit((planner.tell(trial) if planner else trial,current))
+        if pool is None:
+            paused=False
+            for index in wave:
+                if check(): raise BacktestCancelled()
+                paused=accept(evaluate(inputs,index)) or paused
+            return paused
+        futures=[pool.submit(evaluate,inputs,index) for index in wave]
+        paused=False
+        position=0
+        pending=set(futures)
+        while position<len(futures):
+            done,pending=wait(pending,return_when=FIRST_COMPLETED)
+            while position<len(futures) and futures[position].done():
+                paused=accept(futures[position].result()) or paused
+                position+=1
+            for future in done:
+                if future.exception() is not None:
+                    future.result()
+        return paused
+
+    from contextlib import nullcontext
+    with (ThreadPoolExecutor(max_workers=workers,thread_name_prefix="research") if workers>1
+          else nullcontext()) as pool:
+        try:
+            if adaptive:
+                from app.strategies.tpe import TPEPlanner
+                planner=TPEPlanner(spec)
+                def replay_check():
+                    if cancelled and cancelled(): raise BacktestCancelled()
+                    if pause_requested and pause_requested(): raise ResearchPaused()
+                remaining=planner.restore(resume_trials,replay_check)
+                while len(trials)<spec.trial_count:
                     before_batch()
-                    futures=[pool.submit(evaluate,inputs,index) for index in remaining_indices[start:start+workers]]
-                    paused=False
-                    position=0
-                    pending=set(futures)
-                    while position<len(futures):
-                        done,pending=wait(pending,return_when=FIRST_COMPLETED)
-                        # Persist any contiguous prefix; a later failure stops
-                        # siblings promptly instead of waiting for an earlier slow trial.
-                        while position<len(futures) and futures[position].done():
-                            paused=commit(futures[position].result()) or paused
-                            position+=1
-                        for future in done:
-                            if future.exception() is not None:
-                                future.result()
-                    if paused or (pause_requested and pause_requested()):
-                        raise ResearchPaused()
-            except BaseException:
-                stop_workers.set()
-                raise
+                    wave=remaining or planner.ask_wave(before_batch)
+                    remaining=()
+                    paused=run_wave(pool,wave,planner)
+                    if paused or (pause_requested and pause_requested()): raise ResearchPaused()
+            else:
+                remaining=indices[len(trials):]
+                for start in range(0,len(remaining),workers):
+                    before_batch()
+                    paused=run_wave(pool,remaining[start:start+workers])
+                    if paused or (pause_requested and pause_requested()): raise ResearchPaused()
+        except BaseException:
+            stop_workers.set()
+            raise
     # If all trials were checkpointed, assembling the report consumes no new trial time.
     if (cancelled and cancelled()) or (not resumable and check()):
         raise BacktestCancelled()
     ranking=rank_trials(spec,trials)
     holdout=None
     if validation is not None:
-        holdout=complete_holdout(full,validation,ranking,lambda segment,index:evaluate(segment,index,holdout_observer)[0],check)
+        holdout=complete_holdout(full,validation,select_holdout(spec,trials,ranking),lambda segment,index:evaluate(segment,index,holdout_observer)[0],check)
         if progress: progress(total,total)
     return PythonOptimizationResult(input_id=inputs.input_id,template=definition,spec=spec,
                                     trials=tuple(trials),ranking=ranking,native_result=native_result,holdout=holdout,

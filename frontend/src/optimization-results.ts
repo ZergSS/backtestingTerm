@@ -23,7 +23,7 @@ export function comparisonMode(report:OptimizationReport){
   return report.walk_forward_result?'Walk-Forward':report.holdout?'IS / OOS':'In-Sample';
 }
 export function comparisonValues(report:OptimizationReport){
-  const best=report.trials.find(t=>t.index===report.ranking[0]);
+  const best=report.trials.find(t=>t.index===(report.holdout?report.holdout.trial?.index:report.ranking[0]));
   const wf=report.walk_forward_result;
   const a=wf?.analytics;
   return {best,holdout:report.holdout?.trial,windows:wf?.evaluated_windows,
