@@ -35,15 +35,18 @@ function tickPrice(value:number,tickValue:string|number|undefined){
   return (Math.round(value/tick)*tick).toFixed(digits);
 }
 const fmt=(n:string|number|null|undefined,digits=4)=>n==null?'—':Number(n).toLocaleString('ru-RU',{maximumFractionDigits:digits});
-type Props={riskDraft?:{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string};futures?:boolean;moex?:boolean;spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
-export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=false,symbol="",session,host,chart,bottom,prices,playing,current,onActive}:Props){
+type Props={automatic?:boolean;locked?:boolean;processed?:number;riskDraft?:{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string};futures?:boolean;moex?:boolean;spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
+export function Trading({automatic=false,locked=false,processed=0,riskDraft,futures=false,moex=false,spot=false,inverse=false,symbol="",session,host,chart,bottom,prices,playing,current,onActive}:Props){
   const paneHeight=()=>chart.current?.panes()[0]?.getHeight()??host.current?.clientHeight??0;
   const priceAtY=(y:number)=>y>=0&&y<paneHeight()?prices.current?.coordinateToPrice(y):null;
   const currency=moex?'RUB':inverse?symbol.toUpperCase().replace(/USD$/,''):'USDT';
   const priceCurrency=moex?'RUB':inverse?'USD':'USDT';
   const [portal,setPortal]=useState<HTMLDivElement|null>(null);
   useEffect(()=>{setPortal(bottom.current);},[bottom]);
-  const [account,setAccount]=useState<Account|null>(null);
+  const [manualAccount,setAccount]=useState<Account|null>(null);
+  const [strategyAccount,setStrategyAccount]=useState<Account|null>(null);
+  const [strategyAccountError,setStrategyAccountError]=useState('');
+  const account=automatic?strategyAccount:manualAccount;
   const [balance,setBalance]=useState(moex?'100000':inverse?'0.01':'1000');
   const [fee,setFee]=useState(moex?'0.05':spot?'0.1':'0.055');
   const [makerFee,setMakerFee]=useState(moex?'0.05':spot?'0.1':'0.02');
@@ -65,7 +68,8 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
   const [tp,setTp]=useState('');
   const [slMode,setSlMode]=useState<ProtectionMode>('price_pct');
   const [tpMode,setTpMode]=useState<ProtectionMode>('price_pct');
-  const [busy,setBusy]=useState(false);
+  const [actionBusy,setBusy]=useState(false);
+  const busy=actionBusy||locked;
   const [error,setError]=useState('');
   const [tab,setTab]=useState('positions');
   const [fraction,setFraction]=useState('1');
@@ -76,12 +80,12 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
   const [editTPMode,setEditTPMode]=useState<ProtectionMode>('price');
   const [expanded,setExpanded]=useState(true);
   useEffect(()=>{
-    if(!riskDraft||riskDraft.session!==session)return;
+    if(automatic||!riskDraft||riskDraft.session!==session)return;
     setSide(riskDraft.side);setKind('market');setPrice('');
     setMargin(String(riskDraft.margin));setLeverage(String(riskDraft.leverage));
     setSl(String(riskDraft.stop_loss));setTp(String(riskDraft.take_profit));
     setSlMode('price_pct');setTpMode('price_pct');setExpanded(true);
-  },[riskDraft,session,spot,inverse,futures,moex]);
+  },[riskDraft,session,spot,inverse,futures,moex,automatic]);
   const lines=useRef<IPriceLine[]>([]);
   const pending=useRef(false);
   const generation=useRef(0);
@@ -99,18 +103,37 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
     return()=>controller.abort();
   },[session,specRetry]);
   async function action(path:string,method:string,body?:object,reset=false){
-    if(pending.current)return;
+    if(automatic||locked||pending.current)return;
     pending.current=true;generation.current++;setBusy(true);setError('');
     try{const result=await request(path,method,body);setAccount(reset?null:result);onActive(!reset);}
     catch(e){setError(String(e));}
     finally{pending.current=false;setBusy(false);}
   }
   useEffect(()=>{
-    if(!account||pending.current)return;
+    if(automatic||!manualAccount||pending.current)return;
     const controller=new AbortController(),g=generation.current;
     request('','GET',undefined,controller.signal).then(result=>{if(!controller.signal.aborted&&g===generation.current)setAccount(result);}).catch(e=>{if(!controller.signal.aborted&&g===generation.current)setError(String(e));});
     return()=>controller.abort();
-  },[current,session,!!account]);
+  },[current,session,!!manualAccount,automatic]);
+  // Automatic ownership comes from the Replay snapshot, not from a local
+  // manual-account action. Poll sequentially to avoid starving slow responses.
+  useEffect(()=>{
+    if(!automatic){setStrategyAccount(null);setStrategyAccountError('');return;}
+    if(locked)return;
+    const controller=new AbortController();let timer:number|undefined;
+    async function refresh(){
+      try{
+        const result=await request('','GET',undefined,controller.signal);
+        if(!controller.signal.aborted){setStrategyAccount(result);setStrategyAccountError('');}
+      }catch(e){if(!controller.signal.aborted)setStrategyAccountError(String(e));}
+      finally{if(!controller.signal.aborted)timer=window.setTimeout(refresh,playing?500:1000);}
+    }
+    void refresh();
+    return()=>{controller.abort();if(timer!==undefined)clearTimeout(timer);};
+  },[automatic,session,playing,locked]);
+  useEffect(()=>{
+    if(automatic){setMenu(null);setEditing(null);dragRef.current=null;setDragged(null);}
+  },[automatic]);
   useEffect(()=>{
     const series=prices.current;if(!series)return;
     const add=(price:string|null,title:string,color:string,style=LineStyle.Dashed)=>{
@@ -154,7 +177,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
     frame=requestAnimationFrame(update);return()=>cancelAnimationFrame(frame);
   },[host,prices,chart]);
   useEffect(()=>{
-    const node=host.current;if(!node||!account)return;
+    const node=host.current;if(automatic||!node||!account)return;
     function context(e:MouseEvent){
       if(pending.current)return;
       const rect=node!.getBoundingClientRect();
@@ -163,20 +186,20 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
       e.preventDefault();setMenu({x:Math.min(e.clientX-rect.left,Math.max(0,rect.width-220)),y:Math.min(e.clientY-rect.top,Math.max(0,rect.height-220)),price:p});
     }
     node.addEventListener('contextmenu',context);return()=>node.removeEventListener('contextmenu',context);
-  },[host,prices,chart,!!account,playing]);
+  },[host,prices,chart,!!account,playing,automatic]);
 
   function changeProtection(p:Position,kind:'sl'|'tp',value:string|null){
     return action('/positions/'+p.order_id,'PATCH',{stop_loss:kind==='sl'?value:p.stop_loss,take_profit:kind==='tp'?value:p.take_profit});
   }
   function finishHandle(h:Handle,cancel=false){
     const d=dragRef.current;dragRef.current=null;setDragged(null);
-    if(cancel||!d||d.key!==handleKey(h)||d.price===h.price)return;
+    if(automatic||cancel||!d||d.key!==handleKey(h)||d.price===h.price)return;
     const value=tickPrice(d.price,spec?.price_step);
     if(h.kind==='order')void action('/orders/'+h.id,'PATCH',{price:value});
     else if(h.position&&(h.kind==='sl'||h.kind==='tp'))void changeProtection(h.position,h.kind,value);
   }
   // Capture before the chart library or drawing canvas consumes the pointer.
-  const dragHandlers=useRef({playing,busy,finishHandle});dragHandlers.current={playing,busy,finishHandle};
+  const dragHandlers=useRef({playing,busy,automatic,finishHandle});dragHandlers.current={playing,busy,automatic,finishHandle};
   useEffect(()=>{
     const node=host.current,workspace=node?.parentElement;
     if(!node||!workspace)return;
@@ -194,7 +217,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
       return best;
     }
     function down(e:PointerEvent){
-      if(e.button!==0||dragHandlers.current.busy)return;
+      if(e.button!==0||dragHandlers.current.busy||dragHandlers.current.automatic)return;
       const target=e.target;
       if(target instanceof Element&&target.closest('button,input,select,.drawing-style,.drawing-list,.drawing-hint,.paper-context'))return;
       const h=hit(e);if(!h)return;
@@ -241,21 +264,21 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
   }
   const [chartLayer,setChartLayer]=useState<HTMLElement|null>(null);
   useEffect(()=>{setChartLayer(host.current?.parentElement??null);},[host]);
-  const chartControls=account&&chartLayer?createPortal(<div className="paper-chart-controls" onPointerDown={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}>
-    {dragged&&coords[dragged.key]!==undefined&&<div className="paper-drag-preview" style={{top:coords[dragged.key]}}/>}
+  const chartControls=account&&chartLayer?createPortal(<div className={'paper-chart-controls'+(automatic?' paper-chart-readonly':'')} onPointerDown={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}>
+    {!automatic&&dragged&&coords[dragged.key]!==undefined&&<div className="paper-drag-preview" style={{top:coords[dragged.key]}}/>}
     {handles.map(h=>{
       const key=handleKey(h),y=coords[key];if(y===undefined)return null;
       return <div key={key} className="paper-chart-tag" style={{top:y,borderColor:h.color,color:h.color}}>
-        {h.kind!=='entry'&&<div className="paper-level-drag" style={{borderColor:h.color}} title="Перетащите уровень" onPointerDown={e=>{if(e.button!==0||busy)return;e.preventDefault();e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId);dragRef.current={key,price:h.price,pointer:e.pointerId};setDragged({key,price:h.price});}} onPointerMove={e=>{const d=dragRef.current,rect=host.current?.getBoundingClientRect();if(!d||d.key!==key||d.pointer!==e.pointerId||!rect)return;const v=priceAtY(e.clientY-rect.top);if(v!=null&&v>0&&Number.isFinite(v)){d.price=v;setDragged({key,price:v});}}} onPointerUp={e=>{e.preventDefault();e.stopPropagation();finishHandle(h);}} onPointerCancel={()=>finishHandle(h,true)} onLostPointerCapture={()=>finishHandle(h,true)}/>}
-        <button type="button" className="paper-tag-grip" disabled={busy||h.kind==='entry'} title={h.kind==='entry'?'Цена входа':'Перетащите метку для изменения цены'}
+        {!automatic&&h.kind!=='entry'&&<div className="paper-level-drag" style={{borderColor:h.color}} title="Перетащите уровень" onPointerDown={e=>{if(e.button!==0||busy)return;e.preventDefault();e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId);dragRef.current={key,price:h.price,pointer:e.pointerId};setDragged({key,price:h.price});}} onPointerMove={e=>{const d=dragRef.current,rect=host.current?.getBoundingClientRect();if(!d||d.key!==key||d.pointer!==e.pointerId||!rect)return;const v=priceAtY(e.clientY-rect.top);if(v!=null&&v>0&&Number.isFinite(v)){d.price=v;setDragged({key,price:v});}}} onPointerUp={e=>{e.preventDefault();e.stopPropagation();finishHandle(h);}} onPointerCancel={()=>finishHandle(h,true)} onLostPointerCapture={()=>finishHandle(h,true)}/>}
+        {automatic?<span className="paper-auto-tag">{h.label} {fmt(h.price,10)}</span>:<button type="button" className="paper-tag-grip" disabled={busy||h.kind==='entry'} title={h.kind==='entry'?'Цена входа':'Перетащите метку для изменения цены'}
           onPointerDown={e=>{if(e.button!==0||busy||h.kind==='entry')return;e.preventDefault();e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId);dragRef.current={key,price:h.price,pointer:e.pointerId};setDragged({key,price:h.price});}}
           onPointerMove={e=>{const d=dragRef.current,rect=host.current?.getBoundingClientRect();if(!d||d.pointer!==e.pointerId||!rect)return;const value=priceAtY(e.clientY-rect.top);if(value!=null&&value>0&&Number.isFinite(value)){d.price=value;setDragged({key,price:value});}}}
-          onPointerUp={e=>{e.preventDefault();e.stopPropagation();finishHandle(h);}} onPointerCancel={()=>finishHandle(h,true)} onLostPointerCapture={()=>finishHandle(h,true)}>{handleText(h)}</button>
-        {h.kind==='entry'&&h.position&&<><button disabled={playing||busy} title="Расчётный безубыток с комиссиями, funding и проскальзыванием" onClick={()=>void action('/positions/'+h.id+'/breakeven','POST')}>BE</button><button disabled={busy||h.position.close_pending} title="Закрыть позицию" onClick={()=>{if(window.confirm('Закрыть позицию на следующей базовой свече?'))void action('/close','POST',{position_id:h.id,fraction:1});}}>×</button></>}
-        {h.kind!=='entry'&&<button disabled={busy} title={h.kind==='order'?'Отменить заявку':'Удалить защитный уровень'} onClick={()=>{if(h.kind==='order')void action('/orders/'+h.id,'DELETE');else if(h.position&&(h.kind==='sl'||h.kind==='tp'))void changeProtection(h.position,h.kind,null);}}>×</button>}
+          onPointerUp={e=>{e.preventDefault();e.stopPropagation();finishHandle(h);}} onPointerCancel={()=>finishHandle(h,true)} onLostPointerCapture={()=>finishHandle(h,true)}>{handleText(h)}</button>}
+        {!automatic&&h.kind==='entry'&&h.position&&<><button disabled={playing||busy} title="Расчётный безубыток с комиссиями, funding и проскальзыванием" onClick={()=>void action('/positions/'+h.id+'/breakeven','POST')}>BE</button><button disabled={busy||h.position.close_pending} title="Закрыть позицию" onClick={()=>{if(window.confirm('Закрыть позицию на следующей базовой свече?'))void action('/close','POST',{position_id:h.id,fraction:1});}}>×</button></>}
+        {!automatic&&h.kind!=='entry'&&<button disabled={busy} title={h.kind==='order'?'Отменить заявку':'Удалить защитный уровень'} onClick={()=>{if(h.kind==='order')void action('/orders/'+h.id,'DELETE');else if(h.position&&(h.kind==='sl'||h.kind==='tp'))void changeProtection(h.position,h.kind,null);}}>×</button>}
       </div>;
     })}
-    {menu&&<div className="paper-context" style={{left:menu.x,top:menu.y}}><strong>{fmt(menu.price,10)} {priceCurrency}</strong><button className="secondary" onClick={()=>setMenu(null)}>Закрыть меню</button>
+    {!automatic&&menu&&<div className="paper-context" style={{left:menu.x,top:menu.y}}><strong>{fmt(menu.price,10)} {priceCurrency}</strong><button className="secondary" onClick={()=>setMenu(null)}>Закрыть меню</button>
       {(['long','short'] as const).map(s=><button key={s} onClick={()=>{setSide(s);setKind((s==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'limit':'stop');setPrice(tickPrice(menu.price,spec?.price_step));setExpanded(true);setMenu(null);}}>Подготовить {spot?(s==="long"?"BUY":"SELL"):s.toUpperCase()}</button>)}
       {account.positions.map(p=><button key={p.order_id} className="secondary" onClick={()=>{const k=(p.side==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'sl':'tp';void changeProtection(p,k,tickPrice(menu.price,spec?.price_step));setMenu(null);}}>{p.side.toUpperCase()} {p.order_id.slice(0,4)} · {(p.side==='long'?menu.price<Number(account.mark):menu.price>Number(account.mark))?'SL':'TP'}</button>)}
     </div>}
@@ -276,7 +299,8 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
   return <><section className="paper-panel">
     <div className="paper-heading"><h2>Торговый симулятор</h2><button className="secondary" onClick={()=>setExpanded(!expanded)}>{expanded?'−':'+'}</button></div>
     {expanded&&<>
-      {!account?<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/account','POST',{balance,taker_fee:String(Number(fee)/100),maker_fee:String(Number(makerFee)/100),fee_rate:String(Number(fee)/100),margin_mode:marginMode,use_risk_tiers:useRiskTiers,maintenance_rate:String(Number(maintenance)/100),slippage_bps:slippage,historical_risk:historicalRisk,funding_rate:String(Number(funding)/100)});}}>
+      {automatic&&<div className="paper-auto-note"><b>Автоматический режим</b><small>Стратегия управляет заявками и защитными уровнями. Свечей обработано: {processed}.</small></div>}
+      {automatic&&!account?<small>{strategyAccountError||'Получение виртуального счёта…'}</small>:!account?<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/account','POST',{balance,taker_fee:String(Number(fee)/100),maker_fee:String(Number(makerFee)/100),fee_rate:String(Number(fee)/100),margin_mode:marginMode,use_risk_tiers:useRiskTiers,maintenance_rate:String(Number(maintenance)/100),slippage_bps:slippage,historical_risk:historicalRisk,funding_rate:String(Number(funding)/100)});}}>
         <label>Депозит {currency}<input required type="number" min={inverse?0.00000001:0.01} step="any" value={balance} onChange={e=>setBalance(e.target.value)}/></label>
         <label>Taker, %<input required type="number" min="0" max="1" step="any" value={fee} onChange={e=>setFee(e.target.value)}/></label>
         <label>Maker, %<input required type="number" min="0" max="1" step="any" value={makerFee} onChange={e=>setMakerFee(e.target.value)}/></label>
@@ -295,7 +319,7 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
         <small>Параметры модели, не исторические тарифы биржи.</small>
       </form>:<>
         <dl className="paper-summary"><dt>Режим маржи</dt><dd>{futures?"MOEX ГО":spot?"Spot":(moex?"MOEX · ":"")+(account.margin_mode==="cross"?"Cross":"Isolated")}</dd>{account.margin_mode==="cross"&&<><dt>Поддерж. маржа + комиссия</dt><dd>{fmt(account.maintenance_margin)}</dd></>}{spot&&<><dt>{moex?"Акции":"Актив"}</dt><dd>{fmt(account.base_balance,10)}</dd><dt>{moex?"Доступные акции":"Доступный актив"}</dt><dd>{fmt(account.base_available,10)}</dd><dt>{moex?"Резерв акций":"Резерв актива"}</dt><dd>{fmt(account.base_reserved,10)}</dd><dt>Средняя цена</dt><dd>{fmt(account.average_entry,10)}</dd></>}{futures&&<><dt>ГО позиций</dt><dd>{fmt(account.guarantee_margin)}</dd><dt>Дефицит ГО</dt><dd>{fmt(account.margin_shortfall)}</dd><dt>Расчётная переоценка</dt><dd>{fmt(account.variation_margin)}</dd></>}<dt>Капитал</dt><dd>{fmt(account.equity,inverse?10:4)} {currency}</dd>{inverse&&<><dt>Капитал USD</dt><dd>{fmt(account.equity_usd,2)}</dd></>}<dt>Доступно</dt><dd>{fmt(account.available,inverse?10:4)}</dd><dt>Резерв заявок</dt><dd>{fmt(account.reserved,inverse?10:4)}</dd><dt>Реализ. PnL</dt><dd>{fmt(account.realized_pnl,inverse?10:4)}</dd><dt>Нереализ. PnL</dt><dd>{fmt(account.unrealized_pnl,inverse?10:4)}</dd><dt>Последняя цена</dt><dd>{fmt(account.mark,10)}</dd>{account.mark_price!=null&&<><dt>Mark Price</dt><dd>{fmt(account.mark_price,10)}</dd></>}</dl>
-        <form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/orders','POST',{side,kind,margin,leverage:spot||futures?1:Number(leverage),price:kind==='market'?null:price,stop_loss:spot&&side==='short'?null:sl||null,take_profit:spot&&side==='short'?null:tp||null,sl_mode:slMode,tp_mode:tpMode});}}>
+        {!automatic&&<><form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/orders','POST',{side,kind,margin,leverage:spot||futures?1:Number(leverage),price:kind==='market'?null:price,stop_loss:spot&&side==='short'?null:sl||null,take_profit:spot&&side==='short'?null:tp||null,sl_mode:slMode,tp_mode:tpMode});}}>
           <div className="paper-side"><button type="button" className={side==='long'?'paper-long':'secondary'} onClick={()=>setSide('long')}>{spot?'BUY':'LONG'}</button><button type="button" className={side==='short'?'paper-short':'secondary'} onClick={()=>setSide('short')}>{spot?'SELL':'SHORT'}</button></div>
           <label>Тип ордера<select value={kind} onChange={e=>setKind(e.target.value)}><option value="market">Market</option><option value="limit">Limit</option><option value="stop">Stop</option></select></label>
           {kind!=='market'&&<label>Цена<input required type="number" min={spec?.min_price??spec?.price_step??"0.000000000001"} max={spec?.max_price??undefined} step="any" value={price} onChange={e=>setPrice(e.target.value)}/><small>Шаг цены: {spec?.price_step??'—'}. <button type="button" className="secondary" disabled={!price||!spec} onClick={()=>setPrice(tickPrice(Number(price),spec?.price_step))}>Округлить к шагу</button></small></label>}
@@ -310,14 +334,14 @@ export function Trading({riskDraft,futures=false,moex=false,spot=false,inverse=f
           <small>Проценты и PnL до комиссий, funding и проскальзывания. Итоговые уровни — от фактического входа.</small></>}
           <button disabled={busy||notional<=0}>Выставить ордер</button>
         </form>
-        <button className="secondary" disabled={busy} onClick={()=>{if(window.confirm('Удалить виртуальный счёт и историю сделок?'))void action('/account','DELETE',undefined,true);}}>Сбросить счёт</button>
+        <button className="secondary" disabled={busy} onClick={()=>{if(window.confirm('Удалить виртуальный счёт и историю сделок?'))void action('/account','DELETE',undefined,true);}}>Сбросить счёт</button></>}
       </>}
-      {error&&<small role="alert">{error.replace(/^Error: /,'')}</small>}
+      {(automatic?strategyAccountError:error)&&<small role="alert">{(automatic?strategyAccountError:error).replace(/^Error: /,'')}</small>}
     </>}
-  </section>{chartControls}{account&&portal&&createPortal(<div className="paper-bottom-content">        <div className="paper-tabs">{[['positions','Позиции'],['orders','Ордера'],['trades','Сделки'],['statistics','Статистика']].map(([id,label])=><button key={id} className={tab===id?'active':'secondary'} onClick={()=>setTab(id)}>{label}</button>)}</div>
-        {tab==='positions'&&<><label>Доля закрытия<select value={fraction} onChange={e=>setFraction(e.target.value)}><option value="1">100%</option><option value=".5">50%</option><option value=".25">25%</option></select></label>{account.positions.map(p=><article key={p.order_id} className="paper-item"><strong>{spot?"BUY":futures?p.side.toUpperCase():p.side.toUpperCase()+" · "+p.leverage+"×"}</strong><span>Вход {fmt(p.entry,10)} · Кол-во {fmt(p.quantity,8)}</span><span>{spot?"Себестоимость":futures?"ГО":"Маржа"} {fmt(p.margin,inverse?10:4)} {currency} · PnL {fmt(p.unrealized_pnl,inverse?10:4)}</span><span>SL {fmt(p.stop_loss,10)} · TP {fmt(p.take_profit,10)}</span><span>{futures?"Сценарное ГО":spot?"Без ликвидации":account.margin_mode==="cross"?"Общая ликвидация":"Ликвидация ≈ "+fmt(p.liquidation_price,10)} · BE {fmt(p.breakeven_price,10)}</span><span>{!spot&&!futures&&<>MMR {fmt(Number(p.maintenance_rate)*100,4)}% · </>}TS {fmt(p.trailing_pct)}% / {fmt(p.trailing_stop,10)}</span><button className="secondary" disabled={busy||playing} onClick={()=>{const v=window.prompt("Trailing Stop: расстояние в % от цены. Пустое поле — отключить.",p.trailing_pct??"1");if(v===null)return;const value=v.trim().replace(",",".");if(value&&(!Number.isFinite(Number(value))||Number(value)<=0||Number(value)>=100)){setError("Введите процент между 0 и 100");return;}void action("/positions/"+p.order_id+"/trailing","PATCH",{percent:value||null});}}>Trailing Stop</button><button className="secondary" disabled={busy||p.close_pending} onClick={()=>void action('/close','POST',{position_id:p.order_id,fraction})}>{p.close_pending?'Закрытие ожидается':'Закрыть'}</button><button className="secondary" disabled={busy} onClick={()=>{setEditing(p.order_id);setEditSL(p.stop_loss??'');setEditTP(p.take_profit??'');setEditSLMode('price');setEditTPMode('price');}}>Изменить SL/TP</button>{editing===p.order_id&&<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/positions/'+p.order_id,'PATCH',{stop_loss:editSL||null,take_profit:editTP||null,sl_mode:editSLMode,tp_mode:editTPMode});setEditing(null);}}><ProtectionInput currency={currency} priceCurrency={priceCurrency} label="SL" value={editSL} mode={editSLMode} onValue={setEditSL} onMode={setEditSLMode}/><ProtectionInput currency={currency} priceCurrency={priceCurrency} label="TP" value={editTP} mode={editTPMode} onValue={setEditTP} onMode={setEditTPMode}/><small>От цены входа позиции, до расходов.</small><button>Применить</button></form>}</article>)}{!account.positions.length&&<small>Нет открытых позиций</small>}</>}
-        {tab==='orders'&&<>{!account.orders.length&&<small>Нет заявок</small>}{[...account.pending_orders,...account.orders.filter(o=>o.status!=='pending').slice().reverse()].map(o=><article className="paper-item" key={o.id}><strong>{spot?(o.request.side==="long"?"BUY":"SELL"):o.request.side.toUpperCase()} {o.request.kind}</strong><span>{o.status} · {fmt(o.request.price,10)} · {fmt(o.request.margin,8)} {futures?"контр.":spot&&o.request.side==="short"?"ед. актива":currency}</span>{o.reason&&<small>{o.reason}</small>}{o.status==='pending'&&<button className="secondary" disabled={busy} onClick={()=>void action('/orders/'+o.id,'DELETE')}>Отменить</button>}</article>)}</>}
-        {error&&<small className="paper-action-error" role="alert">{error}</small>}
+  </section>{chartControls}{automatic&&!account&&portal&&createPortal(<div className="paper-bottom-content"><span role="status">{strategyAccountError||'Получение виртуального счёта…'}</span></div>,portal)}{account&&portal&&createPortal(<div className="paper-bottom-content">        <div className="paper-tabs">{[['positions','Позиции'],['orders','Ордера'],['trades','Сделки'],['statistics','Статистика']].map(([id,label])=><button key={id} className={tab===id?'active':'secondary'} onClick={()=>setTab(id)}>{label}</button>)}</div>
+        {tab==='positions'&&<>{!automatic&&<label>Доля закрытия<select value={fraction} onChange={e=>setFraction(e.target.value)}><option value="1">100%</option><option value=".5">50%</option><option value=".25">25%</option></select></label>}{account.positions.map(p=><article key={p.order_id} className="paper-item"><strong>{spot?"BUY":futures?p.side.toUpperCase():p.side.toUpperCase()+" · "+p.leverage+"×"}</strong><span>Вход {fmt(p.entry,10)} · Кол-во {fmt(p.quantity,8)}</span><span>{spot?"Себестоимость":futures?"ГО":"Маржа"} {fmt(p.margin,inverse?10:4)} {currency} · PnL {fmt(p.unrealized_pnl,inverse?10:4)}</span><span>SL {fmt(p.stop_loss,10)} · TP {fmt(p.take_profit,10)}</span><span>{futures?"Сценарное ГО":spot?"Без ликвидации":account.margin_mode==="cross"?"Общая ликвидация":"Ликвидация ≈ "+fmt(p.liquidation_price,10)} · BE {fmt(p.breakeven_price,10)}</span><span>{!spot&&!futures&&<>MMR {fmt(Number(p.maintenance_rate)*100,4)}% · </>}TS {fmt(p.trailing_pct)}% / {fmt(p.trailing_stop,10)}</span>{!automatic&&<><button className="secondary" disabled={busy||playing} onClick={()=>{const v=window.prompt("Trailing Stop: расстояние в % от цены. Пустое поле — отключить.",p.trailing_pct??"1");if(v===null)return;const value=v.trim().replace(",",".");if(value&&(!Number.isFinite(Number(value))||Number(value)<=0||Number(value)>=100)){setError("Введите процент между 0 и 100");return;}void action("/positions/"+p.order_id+"/trailing","PATCH",{percent:value||null});}}>Trailing Stop</button><button className="secondary" disabled={busy||p.close_pending} onClick={()=>void action('/close','POST',{position_id:p.order_id,fraction})}>{p.close_pending?'Закрытие ожидается':'Закрыть'}</button><button className="secondary" disabled={busy} onClick={()=>{setEditing(p.order_id);setEditSL(p.stop_loss??'');setEditTP(p.take_profit??'');setEditSLMode('price');setEditTPMode('price');}}>Изменить SL/TP</button>{editing===p.order_id&&<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/positions/'+p.order_id,'PATCH',{stop_loss:editSL||null,take_profit:editTP||null,sl_mode:editSLMode,tp_mode:editTPMode});setEditing(null);}}><ProtectionInput currency={currency} priceCurrency={priceCurrency} label="SL" value={editSL} mode={editSLMode} onValue={setEditSL} onMode={setEditSLMode}/><ProtectionInput currency={currency} priceCurrency={priceCurrency} label="TP" value={editTP} mode={editTPMode} onValue={setEditTP} onMode={setEditTPMode}/><small>От цены входа позиции, до расходов.</small><button disabled={busy}>Применить</button></form>}</>}</article>)}{!account.positions.length&&<small>Нет открытых позиций</small>}</>}
+        {tab==='orders'&&<>{!account.orders.length&&<small>Нет заявок</small>}{[...account.pending_orders,...account.orders.filter(o=>o.status!=='pending').slice().reverse()].map(o=><article className="paper-item" key={o.id}><strong>{spot?(o.request.side==="long"?"BUY":"SELL"):o.request.side.toUpperCase()} {o.request.kind}</strong><span>{o.status} · {fmt(o.request.price,10)} · {fmt(o.request.margin,8)} {futures?"контр.":spot&&o.request.side==="short"?"ед. актива":currency}</span>{o.reason&&<small>{o.reason}</small>}{!automatic&&o.status==='pending'&&<button className="secondary" disabled={busy} onClick={()=>void action('/orders/'+o.id,'DELETE')}>Отменить</button>}</article>)}</>}
+        {(automatic?strategyAccountError:error)&&<small className="paper-action-error" role="alert">{automatic?strategyAccountError:error}</small>}
         {tab==='statistics'&&<TradingStatistics session={session} current={current} currency={currency} spot={spot}/>}
         {tab==='trades'&&<><small>Сделок: {account.trade_count} · последние 100</small>{account.trades.slice().reverse().map((t,i)=><article className="paper-item" key={t.order_id+i}><strong>{t.side.toUpperCase()} · {fmt(t.net_pnl,inverse?10:4)} {currency}</strong><span>{fmt(t.entry,10)} → {fmt(t.exit,10)}</span><span>{t.reason} · {t.closed_at}</span></article>)}</>}
 </div>,portal)}</>;
