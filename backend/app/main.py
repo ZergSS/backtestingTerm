@@ -27,7 +27,10 @@ from decimal import Decimal
 from app.cache.candles import CandleCache
 from app.cache.parquet import ParquetCache
 from app.market_data.loader import HistoryLoader
-from app.market_data.archive import ArchiveStore
+from app.market_data.archive import ArchiveStore, ArchiveNotFound, ArchiveIntegrityError
+from app.market_data.dataset_http import router as dataset_router
+from app.market_data.datasets import DatasetStore, DatasetReader
+from app.backtest.data import InstrumentKey, validate_account_settings
 from app.market_data.archive_jobs import DownloadStore, DownloadService
 from app.market_data.archive_http import router as archive_router
 from app.market_data.quality_http import router as quality_router
@@ -40,7 +43,7 @@ from app.providers.moex import MoexProvider
 from app.providers.network import ReliableTransport, RequestPacer, bybit_verify
 from app.replay.clock import ClockState, VirtualClock
 from app.replay.engine import ReplayEngine
-from app.replay.warmup import WARMUP_BARS, recent_closed, replay_context
+from app.replay.warmup import WARMUP_BARS, recent_closed, replay_context, history_begin
 from app.replay.sessions import CreateReplay, ReplayCommand, SessionRegistry, apply_command, replay_deadline, engine_call
 from app.strategies.http import call as strategy_call, router as strategy_router
 from app.python_projects_proxy import router as python_projects_router
@@ -66,6 +69,7 @@ async def lifespan(app: FastAPI):
     )
     archive_directory = os.getenv("HISTORY_ARCHIVE_DIR")
     app.state.market_archive = ArchiveStore(app.state.db, archive_directory) if archive_directory else None
+    app.state.history.archive = app.state.market_archive
     app.state.strategy_service = StrategyService(
         StrategyStore(app.state.db), lambda body: prepare_strategy_run(app, body),
         broker_socket=os.getenv("STRATEGY_BROKER_SOCKET"),
@@ -96,6 +100,7 @@ app.include_router(python_projects_router)
 app.include_router(archive_router)
 app.include_router(quality_router)
 app.include_router(inventory_router)
+app.include_router(dataset_router)
 
 
 @app.get("/api/health")
@@ -129,11 +134,36 @@ async def bybit_instruments(request: Request, market: str = "linear"):
             raise HTTPException(502, str(exc)) from exc
 
 
+async def frozen_reader(app, archive_dataset_id):
+    archive = getattr(app.state, "market_archive", None)
+    worker = getattr(app.state, "archive_downloads", None)
+    if archive is None or worker is None:
+        raise ValueError("Permanent archive is not configured")
+    try:
+        manifest = await DatasetStore(archive, worker.store).get(archive_dataset_id)
+        return DatasetReader(archive, manifest)
+    except (ArchiveNotFound, ArchiveIntegrityError) as exc:
+        raise ValueError(str(exc)) from exc
+
+
+async def frozen_chart(request, archive_dataset_id, exchange, market, symbol, timeframe, start, end):
+    try:
+        reader = await frozen_reader(request.app, archive_dataset_id)
+        reader.validate(InstrumentKey(exchange=exchange, market=market, symbol=symbol), start, end)
+        return await until_disconnect(request, reader.aggregate(start, end, timeframe))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except ProviderError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @app.get("/api/market/bybit/candles")
 async def bybit_candles(
     request: Request, symbol: str, timeframe: Timeframe, start: datetime, end: datetime,
-    market: str = "linear",
+    market: str = "linear", archive_dataset_id: str | None = Query(None, pattern=r"^[a-f0-9]{64}$"),
 ):
+    if archive_dataset_id:
+        return await frozen_chart(request, archive_dataset_id, Exchange.BYBIT, market, symbol, timeframe, start, end)
     async with bybit_client(request.app) as client:
         try:
             return await until_disconnect(request, request.app.state.history.load(
@@ -191,6 +221,11 @@ async def fetch_archive_day(app: FastAPI, key):
 
 async def prepare_strategy_run(app: FastAPI, body: RunRequest):
     instrument=body.instrument
+    if body.archive_dataset_id:
+        reader = await frozen_reader(app, body.archive_dataset_id)
+        return await prepare_backtest_input(
+            reader, None, instrument=instrument, warmup_start=body.warmup_start,
+            start=body.start, end=body.end, config=body.config)
     try:
         client = (moex_client_for_app(app) if instrument.exchange == Exchange.MOEX
                   else bybit_client(app, timeout=30))
@@ -217,8 +252,10 @@ async def moex_instruments(request: Request, market: str = "shares"):
 @app.get("/api/market/moex/candles")
 async def moex_candles(
     request: Request, symbol: str, timeframe: Timeframe, start: datetime, end: datetime,
-    market: str = "shares",
+    market: str = "shares", archive_dataset_id: str | None = Query(None, pattern=r"^[a-f0-9]{64}$"),
 ):
+    if archive_dataset_id:
+        return await frozen_chart(request, archive_dataset_id, Exchange.MOEX, market, symbol, timeframe, start, end)
     async with moex_client(request) as client:
         try:
             return await until_disconnect(request, request.app.state.history.load(
@@ -232,9 +269,27 @@ async def moex_candles(
 
 @app.get("/api/market/{exchange}/indicator-history")
 async def indicator_history(request: Request, exchange: Exchange, market: str,
-                            symbol: str, timeframe: Timeframe, before: datetime):
+                            symbol: str, timeframe: Timeframe, before: datetime,
+                            archive_dataset_id: str | None = Query(None, pattern=r"^[a-f0-9]{64}$")):
     if before.utcoffset() is None or before > datetime.now(UTC):
         raise HTTPException(422, "Expected historical timezone-aware cutoff")
+    if archive_dataset_id:
+        try:
+            reader = await frozen_reader(request.app, archive_dataset_id)
+            if reader.instrument != InstrumentKey(exchange=exchange, market=market, symbol=symbol):
+                raise ValueError("Instrument does not match frozen dataset")
+            if before <= reader.start:
+                return []
+            if before > reader.end:
+                raise ValueError("Indicator cutoff is outside frozen dataset")
+            start = max(reader.start, history_begin(exchange, timeframe, before))
+            if start >= before:
+                return []
+            return await until_disconnect(request, reader.aggregate(start, before, timeframe, limit=WARMUP_BARS))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except ProviderError as exc:
+            raise HTTPException(409, str(exc)) from exc
     if timeframe == Timeframe.S30:
         return []  # archived 30-second history already comes from chart pages
     try:
@@ -301,25 +356,39 @@ async def create_replay(request: Request, body: CreateReplay):
     except RuntimeError as exc:
         raise HTTPException(429, str(exc)) from exc
     try:
-        # Fixed minute history for reproducible replay. No future OHLC is returned.
-        client = (moex_client(request) if body.exchange == Exchange.MOEX else
-                  bybit_client(request.app))
-        async with client:
-            provider = MoexProvider(client) if body.exchange == Exchange.MOEX else BybitProvider(client)
-            minutes = await until_disconnect(request, request.app.state.history.load(
-                provider, body.exchange, body.market, body.symbol, base,
-                body.start, first_end,
-            ))
-        # Keep the execution tape on the base resolution; higher-timeframe
-        # warmup is separate and does not expand the execution tape by months.
+        reader = None
         warmup = body.start - timedelta(days=2)
-        async with (moex_client(request) if body.exchange == Exchange.MOEX else
-                    bybit_client(request.app)) as warm_client:
-            warm_provider = MoexProvider(warm_client) if body.exchange == Exchange.MOEX else BybitProvider(warm_client)
-            prior = await until_disconnect(request, request.app.state.history.load(
-                warm_provider, body.exchange, body.market, body.symbol, base,
-                warmup, body.start,
-            ))
+        if body.archive_dataset_id:
+            if base != Timeframe.M1:
+                raise ValueError("Frozen dataset supports 1m base only")
+            reader = await frozen_reader(request.app, body.archive_dataset_id)
+            reader.validate(InstrumentKey(exchange=body.exchange, market=body.market, symbol=body.symbol),
+                            body.start, body.end)
+            warmup = max(warmup, reader.start)
+            minutes = await until_disconnect(request, reader.load(None, body.exchange, body.market,
+                body.symbol, base, body.start, first_end))
+            prior = (await until_disconnect(request, reader.load(None, body.exchange, body.market,
+                body.symbol, base, warmup, body.start))) if warmup < body.start else []
+        else:
+            # Fixed minute history for reproducible replay. No future OHLC is returned.
+            client = (moex_client(request) if body.exchange == Exchange.MOEX else
+                      bybit_client(request.app))
+            async with client:
+                provider = MoexProvider(client) if body.exchange == Exchange.MOEX else BybitProvider(client)
+                minutes = await until_disconnect(request, request.app.state.history.load(
+                    provider, body.exchange, body.market, body.symbol, base,
+                    body.start, first_end,
+                ))
+            # Keep the execution tape on the base resolution; higher-timeframe
+            # warmup is separate and does not expand the execution tape by months.
+            warmup = body.start - timedelta(days=2)
+            async with (moex_client(request) if body.exchange == Exchange.MOEX else
+                        bybit_client(request.app)) as warm_client:
+                warm_provider = MoexProvider(warm_client) if body.exchange == Exchange.MOEX else BybitProvider(warm_client)
+                prior = await until_disconnect(request, request.app.state.history.load(
+                    warm_provider, body.exchange, body.market, body.symbol, base,
+                    warmup, body.start,
+                ))
         # Fetch a minute spanning a non-aligned start as part of the replay,
         # not as warmup; normal UI uses minute-aligned dates.
         engine = ReplayEngine(VirtualClock(body.start, body.end, body.speed),
@@ -327,6 +396,7 @@ async def create_replay(request: Request, body: CreateReplay):
                               snapshot_limit=5000)
         engine.initialize_buffer(first_end)
         engine.stream_spec = body
+        engine.dataset_reader = reader
         engine.warmup_start = warmup
         engine.stream_lock = asyncio.Lock()
         await prepare_replay_chart(request,engine,body.timeframe)
@@ -347,6 +417,13 @@ async def prepare_replay_chart(request,engine,timeframe):
     base = Timeframe.S30 if engine.base_seconds==30 else Timeframe.M1
     if timeframe==Timeframe.S30 and base!=Timeframe.S30:
         raise ValueError("Restart replay in 30s mode to use archived trades")
+    reader = getattr(engine, "dataset_reader", None)
+    if reader is not None:
+        start = max(reader.start, history_begin(engine.exchange, timeframe, engine.clock.start))
+        context = (await until_disconnect(request, reader.aggregate(start, engine.clock.start,
+                   timeframe, context=True, limit=WARMUP_BARS+1))) if start < engine.clock.start else ()
+        engine.install_chart_context(timeframe, context)
+        return
     rows = engine.prestart_rows()
     if timeframe==base and (timeframe==Timeframe.S30 or len(rows)>=WARMUP_BARS):
         return  # full original base tape is already available
@@ -463,15 +540,21 @@ async def extend_replay(app: FastAPI, engine: ReplayEngine):
     need_risk=account is not None and account.config.historical_risk
     marks,funding={},{}
     try:
-        async with (moex_client_for_app(app) if spec.exchange==Exchange.MOEX else bybit_client(app)) as client:
-            provider=MoexProvider(client) if spec.exchange==Exchange.MOEX else BybitProvider(client)
-            rows=await app.state.history.load(provider,spec.exchange,spec.market,spec.symbol,
-                Timeframe.S30 if engine.base_seconds==30 else Timeframe.M1,begin,end)
+        reader = getattr(engine, "dataset_reader", None)
+        if reader is not None:
             if need_risk:
-                marks,funding=await historical_risk(provider,spec.symbol.upper(),begin,end)
-                validate_marks(marks,begin,end)
-                if any(t not in marks for t in funding):
-                    raise ProviderError("Missing Mark Price at funding timestamp")
+                raise ValueError("Frozen dataset contains OHLCV only; historical risk unavailable")
+            rows = await reader.load(None, spec.exchange, spec.market, spec.symbol, Timeframe.M1, begin, end)
+        else:
+            async with (moex_client_for_app(app) if spec.exchange==Exchange.MOEX else bybit_client(app)) as client:
+                provider=MoexProvider(client) if spec.exchange==Exchange.MOEX else BybitProvider(client)
+                rows=await app.state.history.load(provider,spec.exchange,spec.market,spec.symbol,
+                    Timeframe.S30 if engine.base_seconds==30 else Timeframe.M1,begin,end)
+                if need_risk:
+                    marks,funding=await historical_risk(provider,spec.symbol.upper(),begin,end)
+                    validate_marks(marks,begin,end)
+                    if any(t not in marks for t in funding):
+                        raise ProviderError("Missing Mark Price at funding timestamp")
         async with engine.stream_lock:
             if engine.buffered_until!=begin:
                 return
@@ -529,6 +612,14 @@ def trading_replay(request: Request, session_id: str):
 
 
 async def instrument_limits(request, engine):
+    if getattr(engine, "dataset_reader", None) is not None:
+        if engine.trading is None:
+            raise HTTPException(409, "Offline archive contains OHLCV only. Enter scenario instrument settings; live specifications are disabled.")
+        config = engine.trading.config
+        fields = ("price_step", "quantity_step", "min_quantity", "min_notional", "max_leverage",
+                  "leverage_step", "contract_margin", "tick_value", "min_price", "max_price",
+                  "max_quantity", "max_market_quantity")
+        return {name: getattr(config, name) for name in fields}
     if engine.stream_spec.exchange == Exchange.MOEX:
         async with moex_client(request) as client:
             try:
@@ -657,7 +748,24 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
         if engine.trading is not None:
             raise HTTPException(409, "Account already initialized")
         await engine_call(engine, engine.pause)
-        limits = await instrument_limits(request, engine)
+        offline = getattr(engine, "dataset_reader", None) is not None
+        if offline:
+            required = {"price_step", "quantity_step", "min_quantity", "min_notional", "max_leverage"}
+            if not required <= body.model_fields_set or body.price_step is None:
+                raise HTTPException(422, "Offline account requires explicit scenario price/quantity steps, minimums and leverage")
+            if body.historical_risk or body.use_risk_tiers or body.risk_tiers:
+                raise HTTPException(422, "Offline archive does not include historical Mark/Funding or exchange risk tiers")
+            try:
+                validate_account_settings(engine.dataset_reader.instrument, body)
+                if engine.stream_spec.market in ("spot", "futures") and body.max_leverage != 1:
+                    raise ValueError("Spot and MOEX futures scenario leverage must be 1")
+                if engine.stream_spec.market == "futures" and not {"contract_margin","tick_value"} <= body.model_fields_set:
+                    raise ValueError("MOEX futures require explicit GO and tick value")
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            limits = {}
+        else:
+            limits = await instrument_limits(request, engine)
         if engine.stream_spec.market == "spot" and (body.historical_risk or body.use_risk_tiers or body.margin_mode != "isolated" or body.funding_rate):
             raise HTTPException(422, "Spot does not support derivatives risk settings")
         if engine.stream_spec.market == "shares" and (body.historical_risk or body.use_risk_tiers or body.funding_rate):

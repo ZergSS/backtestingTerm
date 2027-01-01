@@ -2,6 +2,10 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+from app.backtest.data import InstrumentKey
+from app.market_data.archive import ArchiveIntegrityError, ArchiveNotFound
+from app.market_data.datasets import latest_blocks, midnight
+
 from app.cache.candles import CandleCache
 from app.models.market import Candle, Exchange, Timeframe
 from app.providers.base import MarketDataProvider, ProviderError
@@ -38,9 +42,10 @@ def windows(exchange: Exchange, timeframe: Timeframe,
 
 
 class HistoryLoader:
-    def __init__(self, cache: CandleCache, concurrency: int = 2, disk=None):
+    def __init__(self, cache: CandleCache, concurrency: int = 2, disk=None, archive=None):
         self.cache = cache
         self.disk = disk
+        self.archive = archive
         self.limits = {exchange: asyncio.Semaphore(concurrency) for exchange in Exchange}
         self.locks = {}
         self.generation = 0
@@ -105,6 +110,37 @@ class HistoryLoader:
         end = min(end, now)
         if end <= start:
             return []
+        instrument = None
+        if self.archive is not None and timeframe == Timeframe.M1:
+            # Unsupported permanent-archive instruments retain the original
+            # provider validation and temporary-cache path.
+            try:
+                instrument = InstrumentKey(exchange=exchange, market=market, symbol=symbol)
+            except ValueError:
+                pass
+        if instrument is not None:
+            last_day = end.date() + (timedelta(days=1) if end > midnight(end.date()) else timedelta())
+            archived = await latest_blocks(self.archive, instrument, start.date(), last_day)
+            if archived:
+                result = []
+                day = start.date()
+                while day < last_day:
+                    begin = midnight(day)
+                    finish = begin + timedelta(days=1)
+                    if day in archived:
+                        try:
+                            block = await self.archive.read(archived[day])
+                        except (ArchiveIntegrityError, ArchiveNotFound) as exc:
+                            raise ProviderError(f"Archive error on {day}: {exc}") from exc
+                        if block.key.instrument != instrument or block.key.day != day:
+                            raise ProviderError("Archive block key mismatch")
+                        rows = block.candles
+                    else:
+                        key = (exchange, market, instrument.symbol, timeframe, begin, finish)
+                        rows = await self._chunk(provider, key, finish <= now, now)
+                    result.extend(row for row in rows if start <= row.open_time and row.close_time <= end)
+                    day += timedelta(days=1)
+                return result
         result = []
         # Sequential chunks per request; semaphore bounds concurrent requests
         # across clients. Only completed historical windows are cached.

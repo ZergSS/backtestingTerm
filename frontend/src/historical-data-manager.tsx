@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
 import {api,errorText} from './strategy-api';
+import type {ArchiveDataset} from './archive-datasets';
 import {DateTimeField} from './date-time-field';
 import {Instrument,Period,markets,parseSessions,periodError,utcDay,validDay} from './historical-data-model';
 import './historical-data-manager.css';
@@ -15,24 +16,26 @@ type JobDay={day:string;outcome:string;row_count:number;duplicate_count:number|n
 type Totals={versions:number;file_bytes:number;stored_rows:number};
 type Group=Totals & {exchange:string;market:string;symbol:string;timeframe:string;days:number;first_day:string;last_day:string};
 type Inventory={summary:Totals;disk:{total:number;free:number};instruments:Group[]};
-type Block={id:string;day:string;row_count:number;file_bytes:number;source:string;published_at:string;references:number};
+type Block={id:string;day:string;row_count:number;file_bytes:number;source:string;published_at:string;references:number;dataset_references:number};
 type QualityDay={day:string;block_id:string|null;archive_status:string;calendar_basis:string;calendar_id:string|null;calendar_source:string|null;calendar_label:string|null;observed_candles:number|null;expected_missing_minutes:number;scheduled_closed_minutes:number;unknown_minutes:number;outside_schedule_minutes:number;calendar_conflict:boolean;scheduled_coverage_pct:number|null;last_observation:JobDay|null;intervals?:{start:number;end:number;kind:string}[]};
 type Quality={total_days:number;next_offset:number|null;page_summary:Record<string,number>;days:QualityDay[]};
-type Tab='jobs'|'archive'|'quality'|'calendar';
-const tabs:Record<Tab,string>={jobs:'Загрузки',archive:'Архив',quality:'Качество',calendar:'Календарь'};
+type Tab='jobs'|'archive'|'quality'|'calendar'|'datasets';
+const tabs:Record<Tab,string>={jobs:'Загрузки',archive:'Архив',quality:'Качество',calendar:'Календарь',datasets:'Наборы Offline'};
 const active=(j:Job)=>j.status==='queued'||j.status==='running';
 const clock=(m:number)=>String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');
 
 function Pager({offset,step,more,onChange}:{offset:number;step:number;more:boolean;onChange:(n:number)=>void}){
   return <div className="hd-pager"><button className="secondary" disabled={!offset} onClick={()=>onChange(Math.max(0,offset-step))}>‹ Назад</button><span>Страница {Math.floor(offset/step)+1}</span><button className="secondary" disabled={!more} onClick={()=>onChange(offset+step)}>Далее ›</button></div>;
 }
-export function HistoricalDataManager({exchange,market,symbol,onClose}:{exchange:string;market:string;symbol:string;onClose:()=>void}){
+export function HistoricalDataManager({exchange,market,symbol,onClose,onUseDataset}:{exchange:string;market:string;symbol:string;onClose:()=>void;onUseDataset:(dataset:ArchiveDataset)=>void}){
   const today=utcDay(), yesterday=utcDay(new Date(Date.now()-86400000));
   const [draft,setDraft]=useState<Period>(()=>({instrument:{exchange,market,symbol,base_timeframe:'1m'},start_day:yesterday,end_day:today}));
   const [filter,setFilter]=useState(draft);
   const [tab,setTab]=useState<Tab>('jobs');
   const [tick,setTick]=useState(0);
   const [jobs,setJobs]=useState<Job[]>([]);
+  const [datasets,setDatasets]=useState<ArchiveDataset[]>([]);
+  const [datasetOffset,setDatasetOffset]=useState(0);
   const [jobOffset,setJobOffset]=useState(0);
   const [selectedJob,setSelectedJob]=useState<string|null>(null);
   const [jobDays,setJobDays]=useState<JobDay[]>([]);
@@ -126,6 +129,23 @@ export function HistoricalDataManager({exchange,market,symbol,onClose}:{exchange
       setSource(saved?.source??'');setCalendarLabel(saved?.label??'');changeTab('calendar');
     });
   };
+  useEffect(()=>{
+    if(tab!=='datasets')return;
+    const c=new AbortController();setLoading(true);setLoadError('');
+    api<ArchiveDataset[]>(root+'/datasets?offset='+datasetOffset,'GET',undefined,c.signal)
+      .then(rows=>{if(!c.signal.aborted)setDatasets(rows);})
+      .catch(e=>{if(!c.signal.aborted)setLoadError(errorText(e));})
+      .finally(()=>{if(!c.signal.aborted)setLoading(false);});
+    return()=>c.abort();
+  },[tab,tick,datasetOffset]);
+  const freezeDataset=()=>{
+    if(!apply())return;
+    if(!window.confirm('Зафиксировать текущие версии дней в набор? Блоки будут защищены от удаления. Неполные наблюдаемые дни не становятся подтверждённым покрытием.'))return;
+    void mutate(async()=>{
+      const result=await api<{id:string}>(root+'/datasets','POST',{...draft,instrument:{...draft.instrument,symbol:draft.instrument.symbol.trim().toUpperCase()}});
+      setDatasetOffset(0);return 'Набор сохранён: '+result.id;
+    });
+  };
   const startJob=(mode:'missing'|'refresh')=>{
     if(!apply())return;
     if(mode==='refresh'&&!window.confirm('Повторно запросить все дни? Прежние версии останутся в архиве.'))return;
@@ -163,7 +183,7 @@ export function HistoricalDataManager({exchange,market,symbol,onClose}:{exchange
         {inventory&&<><div className="hd-metrics"><div>Версий блоков<strong>{num(inventory.summary.versions)}</strong></div><div>Объём по каталогу<strong>{size(inventory.summary.file_bytes)}</strong></div><div>Свободно на диске<strong>{size(inventory.disk.free)}</strong></div><div>Свечей во всех версиях<strong>{num(inventory.summary.stored_rows)}</strong></div></div><h3>Инструменты архива</h3><div className="hd-table"><table><thead><tr><th>Биржа</th><th>Рынок</th><th>Тикер</th><th>Дней / версий</th><th>Первый / последний день</th><th>Объём</th></tr></thead><tbody>{inventory.instruments.map(g=><tr key={[g.exchange,g.market,g.symbol].join('/')}><td>{exchangeName(g.exchange)}</td><td>{g.market}</td><td><button className="secondary" onClick={()=>{const p={...draft,instrument:{exchange:g.exchange,market:g.market,symbol:g.symbol,base_timeframe:'1m' as const}};setDraft(p);apply(p);}}>{g.symbol}</button></td><td>{g.days} / {g.versions}</td><td>{g.first_day} / {g.last_day}</td><td>{size(g.file_bytes)}</td></tr>)}</tbody></table></div><Pager offset={groupOffset} step={50} more={inventory.instruments.length===50} onChange={setGroupOffset}/></>}
         <h3>Блоки: {filter.instrument.symbol} · {filter.start_day} — {filter.end_day}</h3>
         <p className="hd-muted">Удаление отдельной версии необратимо. Блоки, связанные с заданиями, защищены. Сначала можно отдельно удалить историю завершённого задания (включая его наблюдения).</p>
-        <div className="hd-table"><table><thead><tr><th>День UTC</th><th>Версия (ID)</th><th>Свечей</th><th>Объём</th><th>Источник</th><th>Ссылок</th><th>Действия</th></tr></thead><tbody>{blocks.map(b=><tr key={b.id}><td>{b.day}</td><td title={b.id}>{b.id.slice(0,12)}<small>{b.published_at.slice(0,19).replace('T',' ')}</small></td><td>{b.row_count}</td><td>{size(b.file_bytes)}</td><td>{b.source}</td><td>{b.references}</td><td><div className="hd-actions"><button className="secondary" disabled={busy} onClick={()=>setInspectedId(b.id)}>Качество</button><button className="secondary hd-danger" disabled={busy||b.references>0} onClick={()=>{if(window.confirm('Удалить версию '+b.id+' за '+b.day+'?'))void mutate(async()=>{const r=await api<{file_removed:boolean}>(root+'/blocks/'+b.id,'DELETE');if(inspectedId===b.id)setInspectedId(null);return r.file_removed?'Версия удалена.':'Каталог очищен, файл остался на диске.';});}}>Удалить</button></div></td></tr>)}</tbody></table>{!loading&&!blocks.length&&<p>Нет блоков за выбранный период.</p>}</div>
+        <div className="hd-table"><table><thead><tr><th>День UTC</th><th>Версия (ID)</th><th>Свечей</th><th>Объём</th><th>Источник</th><th>Заданий / наборов</th><th>Действия</th></tr></thead><tbody>{blocks.map(b=><tr key={b.id}><td>{b.day}</td><td title={b.id}>{b.id.slice(0,12)}<small>{b.published_at.slice(0,19).replace('T',' ')}</small></td><td>{b.row_count}</td><td>{size(b.file_bytes)}</td><td>{b.source}</td><td>{b.references} / {b.dataset_references}</td><td><div className="hd-actions"><button className="secondary" disabled={busy} onClick={()=>setInspectedId(b.id)}>Качество</button><button className="secondary hd-danger" disabled={busy||b.references>0||b.dataset_references>0} onClick={()=>{if(window.confirm('Удалить версию '+b.id+' за '+b.day+'?'))void mutate(async()=>{const r=await api<{file_removed:boolean}>(root+'/blocks/'+b.id,'DELETE');if(inspectedId===b.id)setInspectedId(null);return r.file_removed?'Версия удалена.':'Каталог очищен, файл остался на диске.';});}}>Удалить</button></div></td></tr>)}</tbody></table>{!loading&&!blocks.length&&<p>Нет блоков за выбранный период.</p>}</div>
         <Pager offset={blockOffset} step={100} more={blocks.length===100} onChange={n=>{setInspectedId(null);setBlockOffset(n);}}/>
         {inspectedId&&<div className="hd-detail"><div className="hd-section"><h3>Качество версии {inspectedId.slice(0,12)}</h3><button className="secondary" onClick={()=>setInspectedId(null)}>Скрыть</button></div>{inspected?<><p>{inspected.day} · {label(inspected.archive_status)} · {label(inspected.calendar_basis)} · свечей: {num(inspected.observed_candles)} · пропущено: {num(inspected.expected_missing_minutes)} · покрытие сессий: {num(inspected.scheduled_coverage_pct)} %</p><p>Календарь: {inspected.calendar_id??'—'}</p><div className="hd-intervals">{inspected.intervals?.map(x=><span key={x.start}>{clock(x.start)}–{clock(x.end)} · {label(x.kind)}</span>)}</div></>:<p>{loadError?'Не удалось проверить версию.':'Проверка версии…'}</p>}</div>}
       </>}
@@ -173,8 +193,12 @@ export function HistoricalDataManager({exchange,market,symbol,onClose}:{exchange
         {quality.days.filter(d=>d.day===qualityDay).map(d=><div className="hd-detail" key={d.day}><h3>{d.day} · интервалы UTC</h3><p>Блок: {d.block_id??'—'}<br/>Календарь: {d.calendar_id??label(d.calendar_basis)} {d.calendar_label??''}<br/>Источник: {d.calendar_source??'—'}</p><div className="hd-segments">{d.intervals?.map(x=><span key={x.start} className={'hd-segment hd-'+x.kind} style={{left:x.start/14.4+'%',width:(x.end-x.start)/14.4+'%'}} title={clock(x.start)+'–'+clock(x.end)+' '+label(x.kind)}/>)}</div><div className="hd-intervals">{d.intervals?.map(x=><span key={x.start}>{clock(x.start)}–{clock(x.end)} · {label(x.kind)}</span>)}{!d.intervals?.length&&'Нет отклонений в сетке.'}</div><button className="secondary" disabled={busy} onClick={()=>editCalendar(d)}>{d.calendar_id?'Редактировать календарь дня':'Указать календарь дня'}</button></div> )}
         </>}
       </>}
+      {tab==='datasets'&&<><h3>Неизменяемые наборы данных</h3><p className="hd-muted">Набор фиксирует конкретные версии 1m блоков. Дни без блока требуют подтверждённого полностью закрытого календаря. Частичные дни сохраняют реальные пропуски; полнота торговых сессий не гарантируется. Наборы пока не удаляются, закреплённые версии защищены.</p>
+        <button disabled={busy} onClick={freezeDataset}>Создать набор из выбранного периода</button>
+        <div className="hd-table"><table><thead><tr><th>Инструмент</th><th>Период UTC</th><th>ID набора</th><th>Дней с блоками</th><th>Частичных / закрытых</th><th>Свечей</th><th>Действие</th></tr></thead><tbody>{datasets.map(d=><tr key={d.id}><td>{exchangeName(d.instrument.exchange)} / {d.instrument.symbol}</td><td>{d.start_day} — {d.end_day}</td><td><input aria-label="ID набора" readOnly value={d.id} onClick={e=>e.currentTarget.select()} style={{width:140}}/></td><td>{d.block_days}</td><td>{d.partial_days} / {d.closed_days}</td><td>{num(d.row_count)}</td><td><button className="secondary" disabled={busy} onClick={()=>onUseDataset(d)}>На график / Replay</button></td></tr>)}</tbody></table>{!datasets.length&&!loading&&<p>Нет наборов.</p>}</div><Pager offset={datasetOffset} step={50} more={datasets.length===50} onChange={setDatasetOffset}/>
+      </>}
       {tab==='calendar'&&<div className="hd-calendar"><h3>Подтверждённый оператором календарь</h3><p>Укажите все торговые сессии выбранного UTC-дня. Пустое поле сессий означает полностью закрытый день. Не сохраняйте неполные или неизвестные расписания.</p><label>День UTC<DateTimeField dateOnly value={calendarDay} max={yesterday} onChange={v=>{setCalendarDay(v);setConfirmed(false);}}/></label><label>Сессии (по одной на строку, например 07:00–15:50)<textarea rows={5} value={sessions} onChange={e=>{setSessions(e.target.value);setConfirmed(false);}}/></label><label>Источник расписания<input maxLength={500} value={source} onChange={e=>{setSource(e.target.value);setConfirmed(false);}} placeholder="Документ, ссылка или описание источника"/></label><label>Примечание<input maxLength={100} value={calendarLabel} onChange={e=>{setCalendarLabel(e.target.value);setConfirmed(false);}}/></label><label className="hd-check"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/> Подтверждаю полноту расписания для данного инструмента и дня</label><button disabled={busy||!confirmed} onClick={publishCalendar}>Сохранить версию календаря</button></div>}
-      {loading&&(tab==='archive'||tab==='quality')&&<p role="status">Загрузка данных архива…</p>}
+      {loading&&(tab==='archive'||tab==='quality'||tab==='datasets')&&<p role="status">Загрузка данных архива…</p>}
     </div>
   </section></div>;
 }

@@ -11,9 +11,9 @@ const keys:Key[]=['tenkan','kijun','span_a','span_b','chikou'];
 const names:Record<Key,string>={tenkan:'Tenkan-sen',kijun:'Kijun-sen',span_a:'Senkou Span A',span_b:'Senkou Span B',chikou:'Chikou Span'};
 const defaults={tenkan:9,kijun:26,span_b:52,displacement:26};
 const defaultStyles=()=>Object.fromEntries(keys.map((key,i)=>[key,{color:['#2962ff','#ef5350','#26a69a','#ef5350','#ab47bc'][i],width:1,visible:true}])) as Record<Key,{color:string;width:number;visible:boolean}>;
-type Props={host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;rows:RefObject<Map<number,IndicatorBar>>;version:number;scope:string;exchange:string;market:string;symbol:string;timeframe:string;asOf:string;replay:boolean;fib:()=>void};
+type Props={host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;rows:RefObject<Map<number,IndicatorBar>>;version:number;scope:string;exchange:string;market:string;symbol:string;timeframe:string;asOf:string;replay:boolean;datasetId?:string;fib:()=>void};
 
-export function Indicators({host,chart,prices,rows,version,scope,exchange,market,symbol,timeframe,asOf,replay,fib}:Props){
+export function Indicators({host,chart,prices,rows,version,scope,exchange,market,symbol,timeframe,asOf,replay,datasetId,fib}:Props){
   const base=useClosedIndicatorRows(rows,version,scope,asOf,replay);
   const [dialog,setDialog]=useState(false);
   const [settings,setSettings]=useState(false);
@@ -41,13 +41,14 @@ export function Indicators({host,chart,prices,rows,version,scope,exchange,market
     const c=new AbortController();
     setWarming(true);
     const query=new URLSearchParams({market,symbol:symbol.trim().toUpperCase(),timeframe,before});
+    if(datasetId)query.set("archive_dataset_id",datasetId);
     void fetch('/api/market/'+exchange+'/indicator-history?'+query,{signal:c.signal})
       .then(async r=>{if(!r.ok){const body=await r.json().catch(()=>null);throw Error(body?.detail??'HTTP '+r.status);}return r.json() as Promise<IndicatorBar[]>;})
       .then(bars=>{if(!c.signal.aborted)setWarmup({key:warmKey,bars});})
       .catch(e=>{if(!c.signal.aborted)setWarmupError('Предыстория: '+String(e));})
       .finally(()=>{if(!c.signal.aborted)setWarming(false);});
     return()=>c.abort();
-  },[needsHistory,warmKey,exchange,market,symbol,timeframe,before]);
+  },[needsHistory,warmKey,exchange,market,symbol,timeframe,before,datasetId]);
   const snapshot=useMemo(()=>!replay&&warmup?.key===warmKey?addWarmup(base,warmup.bars):base,[base,warmup,warmKey,replay]);
   const data=useRef<{times:number[];result:Result;scope:string;visibleIndex:number}|null>(null);
   const display=useRef({enabled,visible,styles,cloud,opacity,scope});

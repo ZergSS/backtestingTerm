@@ -60,7 +60,7 @@ export function changeIndicatorKind(def:Definition,id:string,kind:string):Defini
   }
   return next;
 }
-export type Scenario={exchange:string;market:string;symbol:string;start:string;end:string;warmupDays:number;config:Record<string,string>};
+export type Scenario={exchange:string;market:string;symbol:string;start:string;end:string;warmupDays:number;datasetId?:string;config:Record<string,string>};
 export const marketOptions:Record<string,string[]>={bybit:['linear','spot','inverse'],moex:['shares','futures']};
 export function preset(exchange:string,market:string,symbol?:string):Scenario {
   const moex=exchange==='moex';
@@ -115,6 +115,7 @@ export function endAfterDays(start:string,days:number,now=Date.now()):string|nul
 export function makeRun(id:string,revision:number,scenario:Scenario,definition?:Definition) {
   const {exchange,market,symbol,config}=scenario;
   if(!symbol.trim())throw Error('Введите тикер.');
+  if(scenario.datasetId&&!/^[a-f0-9]{64}$/.test(scenario.datasetId))throw Error('Некорректный ID набора Offline.');
   const period=validatePeriod(scenario);
   if(!period.ok)throw Error(period.message);
   const {from,to,warm}=period;
@@ -123,5 +124,5 @@ export function makeRun(id:string,revision:number,scenario:Scenario,definition?:
   if(definition&&market==='spot'&&(definition.short_entry||definition.risk.leverage!==1))throw Error('Спот: только Long и плечо 1.');
   if(definition&&market==='futures'&&definition.risk.leverage!==1)throw Error('Фьючерсы MOEX: плечо 1, укажите ГО и стоимость шага.');
   if(definition&&Number(config.max_leverage)<definition.risk.leverage)throw Error('Плечо стратегии больше лимита счёта.');
-  return {strategy_id:id,revision,instrument:{exchange,market,symbol:symbol.trim().toUpperCase(),base_timeframe:'1m'},start:from.toISOString(),end:to.toISOString(),warmup_start:warm.toISOString(),config};
+  return {strategy_id:id,revision,instrument:{exchange,market,symbol:symbol.trim().toUpperCase(),base_timeframe:'1m'},start:from.toISOString(),end:to.toISOString(),warmup_start:warm.toISOString(),config,...(scenario.datasetId?{archive_dataset_id:scenario.datasetId}:{})};
 }

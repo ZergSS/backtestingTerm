@@ -6,6 +6,7 @@ import sqlalchemy as sa
 
 from app.market_data.archive import ArchiveNotFound, blocks
 from app.market_data.archive_jobs import ACTIVE, JobConflict, days, jobs
+from app.market_data.datasets import members
 
 
 class InventoryService:
@@ -34,7 +35,9 @@ class InventoryService:
     async def versions(self, instrument, start_day, end_day, limit=100, offset=0):
         refs = sa.select(sa.func.count()).select_from(days).where(
             days.c.block_id == blocks.c.id).scalar_subquery().label("references")
-        query = sa.select(blocks, refs).where(
+        pins = sa.select(sa.func.count()).select_from(members).where(
+            members.c.block_id == blocks.c.id).scalar_subquery().label("dataset_references")
+        query = sa.select(blocks, refs, pins).where(
             blocks.c.exchange == instrument.exchange.value,
             blocks.c.market == instrument.market,
             blocks.c.symbol == instrument.symbol,
@@ -54,6 +57,9 @@ class InventoryService:
                 if (await conn.execute(sa.select(days.c.job_id).where(
                         days.c.block_id == block_id).limit(1))).first():
                     raise JobConflict("Block is referenced by download history")
+                if (await conn.execute(sa.select(members.c.dataset_id).where(
+                        members.c.block_id == block_id).limit(1))).first():
+                    raise JobConflict("Block is pinned by a frozen dataset")
                 active = sa.select(jobs.c.id).where(
                     jobs.c.status.in_(ACTIVE), jobs.c.exchange == row["exchange"],
                     jobs.c.market == row["market"], jobs.c.symbol == row["symbol"],

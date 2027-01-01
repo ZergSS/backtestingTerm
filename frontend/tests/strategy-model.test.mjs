@@ -129,3 +129,10 @@ test('every supported indicator can replace every other type and leave legal lin
     }
   }
 });
+
+test('frozen archive selection is explicit and independent of computed dataset identity',()=>{
+  const id='a'.repeat(64), s=scenario();
+  assert.equal(makeRun('a'.repeat(32),1,{...s,datasetId:id}).archive_dataset_id,id);
+  assert.equal(Object.hasOwn(makeRun('a'.repeat(32),1,s),'archive_dataset_id'),false);
+  assert.throws(()=>makeRun('a'.repeat(32),1,{...s,datasetId:'wrong'}),/ID набора/);
+});

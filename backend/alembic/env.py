@@ -7,6 +7,7 @@ from app.strategies.store import metadata
 from app.market_data.archive import metadata as archive_metadata
 import app.market_data.archive_jobs  # register archive job tables
 import app.market_data.archive_quality  # register versioned calendar table
+import app.market_data.datasets  # register immutable selections
 
 
 def migrate(connection):

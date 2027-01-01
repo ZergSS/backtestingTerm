@@ -1,3 +1,4 @@
+import type {ArchiveDataset} from './archive-datasets';
 import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
@@ -107,7 +108,7 @@ function App() {
   const prices = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volumes = useRef<ISeriesApi<'Histogram'> | null>(null);
   const pending = useRef<AbortController | null>(null);
-  const history = useRef<{from:number; cursor:number; end:number; span:number; exchange:string; market:string; symbol:string; timeframe:string; tick?:number|null} | null>(null);
+  const history = useRef<{from:number; cursor:number; end:number; span:number; exchange:string; market:string; symbol:string; timeframe:string; datasetId?:string; tick?:number|null} | null>(null);
   const earlier = useRef<()=>void>(()=>{});
   const replayId=useRef<string|null>(null);
   const replayPending=useRef<AbortController|null>(null);
@@ -160,7 +161,8 @@ function App() {
   const [exchange, setExchange] = useState(savedExchange);
   const [market, setMarket] = useState(savedMarket);
   const [symbol, setSymbol] = useState(savedExchange === 'moex' ? 'SBER' : 'BTCUSDT');
-  const supports30s=exchange==='bybit'&&market==='linear'&&symbol.trim().toUpperCase().endsWith('USDT');
+  const [archiveDataset,setArchiveDataset]=useState<ArchiveDataset|null>(null);
+  const supports30s=!archiveDataset&&exchange==='bybit'&&market==='linear'&&symbol.trim().toUpperCase().endsWith('USDT');
   const [timeframe, setTimeframe] = useState('1h');
   const [instruments, setInstruments] = useState<Instrument[]>([]);
   const [zone, setZone] = useState<Zone>(savedZone);
@@ -219,12 +221,13 @@ function App() {
   useEffect(() => {
     const controller = new AbortController();
     setInstruments([]);
+    if(archiveDataset){setCatalogStatus('Offline · '+archiveDataset.id.slice(0,12));return;}
     setCatalogStatus('Загрузка инструментов…');
     get<Instrument[]>('/api/market/' + exchange + '/instruments?market=' + market, controller.signal)
       .then(data => { if (!controller.signal.aborted) {setInstruments(data);setCatalogStatus('Инструментов: ' + data.length);} })
       .catch(error => { if (!controller.signal.aborted) setCatalogStatus('Справочник: ' + errorText(error)); });
     return () => controller.abort();
-  }, [exchange, market]);
+  }, [exchange, market, archiveDataset]);
   useEffect(() => {
     if (!host.current) return;
     const instance = createChart(host.current, {
@@ -285,6 +288,7 @@ function App() {
     else if(session.timeframe==='1w') boundary.setUTCDate(boundary.getUTCDate()-(boundary.getUTCDay()+6)%7);
     const begin=Math.max(session.from,+boundary-offset);
     const params=new URLSearchParams({market:session.market,symbol:session.symbol,timeframe:session.timeframe,start:new Date(begin).toISOString(),end:new Date(finish).toISOString()});
+    if(session.datasetId)params.set('archive_dataset_id',session.datasetId);
     return {begin,url:'/api/market/'+session.exchange+'/candles?'+params};
   }
   function prepareNext(session: NonNullable<typeof history.current>) {
@@ -369,11 +373,14 @@ function App() {
     }
   }
   earlier.current=()=>{void loadPage();};
-  async function load(selectedTimeframe = timeframe, selection = {exchange,market,symbol,start,end}) {
+  async function load(selectedTimeframe = timeframe, selection = {exchange,market,symbol,start,end}, dataset=archiveDataset) {
     const {exchange:targetExchange,market:targetMarket,symbol:targetSymbol,start:targetStart,end:targetEnd}=selection;
     const from=parseDate(targetStart,zone,targetExchange), to=parseDate(targetEnd,zone,targetExchange);
     if(!targetSymbol.trim() || !Number.isFinite(+from) || !Number.isFinite(+to) || from>=to){
       setStatus('Укажите инструмент и корректный период.');return;
+    }
+    if(dataset&&(targetExchange!==dataset.instrument.exchange||targetMarket!==dataset.instrument.market||targetSymbol.trim().toUpperCase()!==dataset.instrument.symbol||+from<Date.parse(dataset.start_day+'T00:00:00Z')||+to>Date.parse(dataset.end_day+'T00:00:00Z'))){
+      setStatus('Offline: диапазон или инструмент вне выбранного набора.');return;
     }
     clearChart();
     const minutes:Record<string,number>={'30s':0.5,'1m':1,'5m':5,'15m':15,'30m':30,'1h':60,'4h':240,'1d':1440,'1w':10080,'1M':43200};
@@ -383,7 +390,7 @@ function App() {
     const cursor=Math.min(+to,selectedTimeframe==='30s'?Math.floor(Date.now()/86400000)*86400000:Date.now());
     if(cursor<=+from){setStatus(selectedTimeframe==='30s'?'30s: доступны только завершённые UTC-дни с архивом сделок.':'Нет истории в будущем периоде.');return;}
     const span=Math.max(86400000,interval*60000*1000);
-    history.current={from:+from,cursor,end:cursor,span,exchange:targetExchange,market:targetMarket,symbol:targetSymbol.trim().toUpperCase(),timeframe:selectedTimeframe,tick:targetExchange===exchange&&targetMarket===market?instruments.find(x=>x.symbol===targetSymbol.trim().toUpperCase())?.tick_size:undefined};
+    history.current={from:+from,cursor,end:cursor,span,exchange:targetExchange,market:targetMarket,symbol:targetSymbol.trim().toUpperCase(),timeframe:selectedTimeframe,datasetId:dataset?.id,tick:targetExchange===exchange&&targetMarket===market?instruments.find(x=>x.symbol===targetSymbol.trim().toUpperCase())?.tick_size:undefined};
     setHasEarlier(true);
     chart.current?.priceScale('right').applyOptions({autoScale:true});
     await loadPage(true);
@@ -393,6 +400,18 @@ function App() {
     void load('1h');
   },[]);
 
+  function useArchiveDataset(dataset:ArchiveDataset){
+    if(replayId.current&&!window.confirm('Завершить текущий Replay и открыть набор Offline?'))return;
+    const {exchange:ex,market:mk,symbol:sy}=dataset.instrument;
+    const from=dateValue(new Date(dataset.start_day+'T00:00:00Z'),zone,ex);
+    const to=dateValue(new Date(dataset.end_day+'T00:00:00Z'),zone,ex);
+    setArchiveDataset(dataset);setScreenerOpen(false);setHistoryOpen(false);setExchange(ex);setMarket(mk);setSymbol(sy);setTimeframe('1h');setStart(from);setEnd(to);
+    void load('1h',{exchange:ex,market:mk,symbol:sy,start:from,end:to},dataset);
+  }
+  function exitOffline(){
+    if(replayId.current&&!window.confirm('Завершить Offline Replay?'))return;
+    setArchiveDataset(null);clearChart();setStatus('Режим Авто: загрузите историю.');
+  }
   function switchExchange(next:string){
     if(next===exchange)return;
     const nextMarket=next==='moex'?'shares':'linear',nextSymbol=next==='moex'?'SBER':'BTCUSDT';
@@ -484,17 +503,18 @@ function App() {
   async function startReplay(){
     cancelPick();setFollowReplay(true);
     const from=parseDate(replayDate,zone,exchange);
-    const to=replayEnd(from,timeframe);
+    const to=archiveDataset?new Date(Math.min(+replayEnd(from,timeframe),Date.parse(archiveDataset.end_day+"T00:00:00Z"))):replayEnd(from,timeframe);
     if(!symbol.trim()||!Number.isFinite(+from)||!Number.isFinite(+to)||from>=to||+to>Date.now()){
       setReplayError('Выберите инструмент и дату в прошлом.');return;
     }
+    if(archiveDataset&&+from<Date.parse(archiveDataset.start_day+'T00:00:00Z')){setReplayError('Начало вне набора Offline.');return;}
     setReplayDialog(false);
     clearChart();
     const controller=new AbortController();replayPending.current=controller;setReplayBusy(true);
     replayTick.current=instruments.find(x=>x.symbol===symbol.trim().toUpperCase())?.tick_size;
     setStatus('Подготовка базовых свечей и предыстории Replay…');
     try{
-      const result=await replayRequest<{id:string;state:ReplayState}>('/api/replay',controller.signal,{exchange,market,symbol:symbol.trim().toUpperCase(),timeframe,start:from.toISOString(),end:to.toISOString(),speed:replaySpeed,skip_gaps:skipGaps});
+      const result=await replayRequest<{id:string;state:ReplayState}>('/api/replay',controller.signal,{exchange,market,symbol:symbol.trim().toUpperCase(),timeframe,start:from.toISOString(),end:to.toISOString(),speed:replaySpeed,skip_gaps:skipGaps,...(archiveDataset?{archive_dataset_id:archiveDataset.id}:{})});
       if(controller.signal.aborted){void fetch('/api/replay/'+result.id,{method:'DELETE'}).catch(()=>{});return;}
       replayBase30s.current=timeframe==='30s';replayId.current=result.id;setLoaded('Replay · '+symbol.toUpperCase());showReplay(result.state,true);
     }catch(error){if(!controller.signal.aborted)setStatus('Replay: '+errorText(error));}
@@ -613,9 +633,9 @@ function App() {
 
   const strategySupported=supportedReplayStrategy(exchange,market,symbol);
   const strategyBlocked=replay?attachBlockReason(replay.clock,hasTrading,replayBusy):'Сначала запустите Replay.';
-  const replayLimit=replayDialog?replayEnd(parseDate(replayDate,zone,exchange),timeframe):new Date(NaN);
+  const replayLimit=replayDialog?new Date(Math.min(+replayEnd(parseDate(replayDate,zone,exchange),timeframe),archiveDataset?Date.parse(archiveDataset.end_day+"T00:00:00Z"):Infinity)):new Date(NaN);
   return <main>
-    <header><div><h1>ZergsTraidingView</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className={strategyOpen?"active":"secondary"} aria-expanded={strategyOpen} onClick={()=>setStrategyOpen(true)}>Стратегии</button><button className={historyOpen?"active":"secondary"} aria-expanded={historyOpen} onClick={()=>{setStrategyOpen(false);setHistoryOpen(true);}}>Исторические данные</button><button className={screenerOpen?"active":"secondary"} aria-expanded={screenerOpen} onClick={()=>setScreenerOpen(x=>!x)}>Скринер</button><button className={riskOpen?"active":"secondary"} aria-expanded={riskOpen} onClick={()=>setRiskOpen(x=>!x)}>Калькулятор риска</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
+    <header><div><h1>ZergsTraidingView</h1><span className="subtitle">Исторический рынок / MVP</span></div><div className="header-actions"><span className="badge">{archiveDataset?"Offline · ":""}{replay?"Симулятор":"История"} · {zoneLabel}</span><button className={replay?"active":"secondary"} disabled={replayBusy} onClick={openReplayDialog}>⏪ Симулятор рынка</button><button className={strategyOpen?"active":"secondary"} aria-expanded={strategyOpen} onClick={()=>setStrategyOpen(true)}>Стратегии</button><button className={historyOpen?"active":"secondary"} aria-expanded={historyOpen} onClick={()=>{setStrategyOpen(false);setHistoryOpen(true);}}>Исторические данные</button>{archiveDataset&&<button className="secondary" onClick={exitOffline}>Выйти из Offline</button>}<button disabled={!!archiveDataset} className={screenerOpen?"active":"secondary"} aria-expanded={screenerOpen} onClick={()=>setScreenerOpen(x=>!x)}>Скринер</button><button className={riskOpen?"active":"secondary"} aria-expanded={riskOpen} onClick={()=>setRiskOpen(x=>!x)}>Калькулятор риска</button><button className="secondary" aria-expanded={sidebarOpen} aria-controls="settings-panel" onClick={()=>setSidebarOpen(x=>!x)}>Параметры</button></div></header>
     <div ref={workspaceRef} className={"workspace" + (sidebarOpen ? "" : " collapsed")+(resizing?" resizing":"")} style={{'--sidebar-width':sidebarWidth+'px'} as CSSProperties}>
     {sidebarOpen&&<div className="workspace-splitter" role="separator" aria-label="Ширина правой панели" aria-controls="settings-panel" aria-orientation="vertical" aria-valuemin={230} aria-valuemax={900} aria-valuenow={sidebarWidth} tabIndex={0} title="Перетащите для изменения ширины; двойной клик — сброс"
       onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);resizeDrag.current={pointer:e.pointerId,startX:e.clientX,startWidth:document.getElementById('settings-panel')?.getBoundingClientRect().width??sidebarWidth};setResizing(true);}}
@@ -627,13 +647,13 @@ function App() {
       onKeyDown={e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='Home'){e.preventDefault();setSidebarWidth(e.key==='Home'?230:clampSidebar(sidebarWidth+(e.key==='ArrowLeft'?20:-20)));}}}/>}
     <aside id="settings-panel" className="toolbar" hidden={!sidebarOpen}>
       <h2>Параметры</h2>
-      <label>Биржа<select value={exchange} onChange={e=>switchExchange(e.target.value)}>
+      <label>Биржа<select disabled={!!archiveDataset} value={exchange} onChange={e=>switchExchange(e.target.value)}>
         {(options?.exchanges ?? ['bybit','moex']).map(x=><option key={x} value={x}>{x.toUpperCase()}</option>)}
       </select></label>
-      <label>Рынок<select value={market} onChange={e=>{clearChart();setMarket(e.target.value);if(timeframe==='30s')setTimeframe('1m');setSymbol('');}}>
+      <label>Рынок<select disabled={!!archiveDataset} value={market} onChange={e=>{clearChart();setMarket(e.target.value);if(timeframe==='30s')setTimeframe('1m');setSymbol('');}}>
         {markets[exchange].map(x=><option key={x.value} value={x.value}>{x.label}</option>)}
       </select></label>
-      <label>Инструмент<input list="symbols" placeholder="Тикер" value={symbol} onChange={e=>{clearChart();setSymbol(e.target.value);if(timeframe==='30s'&&!e.target.value.trim().toUpperCase().endsWith('USDT'))setTimeframe('1m');}}/>
+      <label>Инструмент<input disabled={!!archiveDataset} list="symbols" placeholder="Тикер" value={symbol} onChange={e=>{clearChart();setSymbol(e.target.value);if(timeframe==='30s'&&!e.target.value.trim().toUpperCase().endsWith('USDT'))setTimeframe('1m');}}/>
         <datalist id="symbols">{instruments.map(x=><option key={x.symbol} value={x.symbol}>{x.base_currency} {x.quote_currency}</option>)}</datalist>
       </label>
       <label>Таймфрейм<select disabled={replayBusy} value={timeframe} onChange={e=>chooseFrame(e.target.value)}>
@@ -657,10 +677,10 @@ function App() {
       <label className="check"><input type="checkbox" checked={showGrid} onChange={e=>setShowGrid(e.target.checked)}/>Сетка</label>
       <label className="check"><input type="checkbox" checked={logScale} onChange={e=>setLogScale(e.target.checked)}/>Логарифмическая шкала</label>
       <button className="secondary" onClick={()=>chart.current?.priceScale('right').applyOptions({autoScale:true})}>Автомасштаб цены</button>
-      {replay&&replayId.current&&strategySupported&&<Trading journalRequest={journalRequest} rows={rowsByTime} chartVersion={indicatorVersion} onLocate={locateReplayEvent} formatEventTime={value=>formatTime(Math.floor(Date.parse(value)/1000) as UTCTimestamp,zone,exchange)} automatic={automatic} processed={replay.strategy_processed_bars??0} locked={replayBusy} riskDraft={!automatic&&riskDraft?.session===replayId.current?riskDraft:undefined} futures={exchange==='moex'&&market==='futures'} moex={exchange==='moex'} spot={market==='spot'} inverse={market==='inverse'} symbol={symbol.trim()} key={replayId.current} session={replayId.current} host={host} chart={chart} bottom={bottomRef} prices={prices} playing={replay.clock.state==='playing'} current={replay.clock.current} onActive={setTradingActive}/>}
+      {replay&&replayId.current&&strategySupported&&<Trading journalRequest={journalRequest} rows={rowsByTime} chartVersion={indicatorVersion} onLocate={locateReplayEvent} formatEventTime={value=>formatTime(Math.floor(Date.parse(value)/1000) as UTCTimestamp,zone,exchange)} automatic={automatic} offline={!!archiveDataset} processed={replay.strategy_processed_bars??0} locked={replayBusy} riskDraft={!automatic&&riskDraft?.session===replayId.current?riskDraft:undefined} futures={exchange==='moex'&&market==='futures'} moex={exchange==='moex'} spot={market==='spot'} inverse={market==='inverse'} symbol={symbol.trim()} key={replayId.current} session={replayId.current} host={host} chart={chart} bottom={bottomRef} prices={prices} playing={replay.clock.state==='playing'} current={replay.clock.current} onActive={setTradingActive}/>}
     </aside>
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь загруженный участок</button>{hasEarlier && <button className="secondary" disabled={busy} onClick={()=>void loadPage()}>Ранее</button>}</div>
-      <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={replayBusy||frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}<Indicators host={host} chart={chart} prices={prices} rows={rowsByTime} version={indicatorVersion} scope={exchange+'|'+market+'|'+symbol+'|'+timeframe+'|'+(replay?replayId.current+'|'+replay.revision:'history')} exchange={exchange} market={market} symbol={symbol} timeframe={timeframe} replay={!!replay} asOf={replay?.clock.current??new Date(history.current?.end??Date.now()).toISOString()} fib={()=>setFibRequest(v=>v+1)}/></div>
+      <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={replayBusy||frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}<Indicators host={host} chart={chart} prices={prices} rows={rowsByTime} version={indicatorVersion} scope={exchange+'|'+market+'|'+symbol+'|'+timeframe+'|'+(archiveDataset?.id??'auto')+'|'+(replay?replayId.current+'|'+replay.revision:'history')} exchange={exchange} market={market} symbol={symbol} timeframe={timeframe} datasetId={archiveDataset?.id} replay={!!replay} asOf={replay?.clock.current??new Date(history.current?.end??Date.now()).toISOString()} fib={()=>setFibRequest(v=>v+1)}/></div>
       <div className="ohlcv">{hover ? <><span>{formatTime(Math.floor(Date.parse(hover.open_time)/1000) as UTCTimestamp,zone,exchange)}</span>{(["open","high","low","close"] as const).map((key,i)=><span key={key}>{["O","H","L","C"][i]} <b>{hover[key].toFixed(precision.current)}</b></span>)}<span>V <b>{hover.volume.toLocaleString("ru-RU",{maximumFractionDigits:8})}</b></span></> : "OHLCV —"}</div>
       {picking&&<div className="pick-banner">Выберите свечу на графике <button className="secondary" onClick={()=>{cancelPick();setStatus("Выбор свечи отменён.");}}>Отмена</button></div>}
       <div className="drawing-workspace"><Drawings timeframe={timeframe} chart={chart} prices={prices} instrument={exchange+"|"+market+"|"+symbol.trim().toUpperCase()} mode={replay?"replay":"history"} picking={picking||replayBusy} count={count} rows={rowsByTime} fibRequest={fibRequest}/><div className={"chart"+(picking?" picking":"")} ref={host}/></div>
@@ -702,7 +722,7 @@ function App() {
         <div ref={bottomRef} className="paper-bottom-host"/>
       </section>
     </div>
-    {historyOpen&&<Suspense fallback={<div className="status">Загрузка менеджера данных…</div>}><HistoricalDataManager exchange={exchange} market={market} symbol={symbol} onClose={()=>setHistoryOpen(false)}/></Suspense>}
+    {historyOpen&&<Suspense fallback={<div className="status">Загрузка менеджера данных…</div>}><HistoricalDataManager exchange={exchange} market={market} symbol={symbol} onClose={()=>setHistoryOpen(false)} onUseDataset={useArchiveDataset}/></Suspense>}
     {strategyOpen&&<Suspense fallback={<div className="status">Загрузка конструктора стратегий…</div>}><StrategyWorkbench exchange={exchange} market={market} symbol={symbol} onClose={()=>setStrategyOpen(false)}/></Suspense>}
     {screenerOpen&&<Screener exchange={exchange} market={market} symbol={symbol} onClose={()=>setScreenerOpen(false)} onSelect={selectScreenerInstrument}/>}
     <div className="risk-overlay" hidden={!riskOpen} onClick={()=>setRiskOpen(false)}><section className="risk-window" role="dialog" aria-modal={riskOpen?true:undefined} aria-label="Калькулятор риска" onClick={e=>e.stopPropagation()}><div className="risk-heading"><strong>Калькулятор риска · CalcMarj</strong><button className="secondary" onClick={()=>setRiskOpen(false)}>✕</button></div><div className="paper-tabs"><button className={riskTab==='standalone'?'active':'secondary'} onClick={()=>setRiskTab('standalone')}>Автономный CalcMarj</button><button className={riskTab==='integrated'?'active':'secondary'} onClick={()=>setRiskTab('integrated')}>По счёту Replay</button></div><iframe hidden={riskTab!=='standalone'} title="CalcMarj" src="/risk/index.html" sandbox="allow-scripts"/>{riskTab==='integrated'&&riskOpen&&(replay&&replayId.current&&tradingActive&&!automatic?<RiskPreview exchange={exchange} market={market} key={replayId.current+'|'+replay.clock.current} session={replayId.current} symbol={symbol} paused={replay.clock.state==='paused'} onApply={order=>{setRiskDraft({...order,session:replayId.current!});setRiskOpen(false);}}/>:<p style={{padding:16}}>{automatic?'Стратегия управляет счётом. Ручная подготовка ордеров отключена.':'Создайте виртуальный торговый счёт в Replay.'}</p>)}</section></div>
@@ -714,7 +734,7 @@ function App() {
         <label>Дата и время ({zoneLabel})<DateTimeField autoFocus required value={replayDate} max={dateValue(new Date(),zone,exchange)} onChange={value=>{setReplayDate(value);setReplayError('');}}/></label>
         <label>Скорость<select value={replaySpeed} onChange={e=>setReplaySpeed(Number(e.target.value))}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select></label>
         <label className="replay-follow"><input type="checkbox" checked={skipGaps} onChange={e=>setSkipGaps(e.target.checked)}/>Пропускать интервалы без свечей</label>
-        <span className="catalog-status">До 2 лет (24 календарных месяцев) от выбранной даты, не позднее доступной истории. Свечи подгружаются по мере воспроизведения.</span>
+        {archiveDataset&&<span className="catalog-status">Offline · набор {archiveDataset.id.slice(0,12)} · {archiveDataset.start_day} — {archiveDataset.end_day} UTC</span>}<span className="catalog-status">До 2 лет (24 календарных месяцев) от выбранной даты, не позднее доступной истории. Свечи подгружаются по мере воспроизведения.</span>
         {Number.isFinite(+replayLimit)&&<span className="catalog-status">Конец Replay ({zoneLabel}): {dateValue(replayLimit,zone,exchange).replace('T',' ')}</span>}
         {replayError&&<span role="alert">{replayError}</span>}
         {!replay&&count>0&&<button type="button" className="secondary" onClick={beginPick}>Выбрать свечу на графике</button>}

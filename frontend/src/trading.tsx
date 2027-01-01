@@ -37,8 +37,8 @@ function tickPrice(value:number,tickValue:string|number|undefined){
   return (Math.round(value/tick)*tick).toFixed(digits);
 }
 const fmt=(n:string|number|null|undefined,digits=4)=>n==null?'—':Number(n).toLocaleString('ru-RU',{maximumFractionDigits:digits});
-type Props={journalRequest:number;rows:RefObject<Map<number,ReplayCandle>>;chartVersion:number;onLocate:(time:number)=>boolean;formatEventTime:(time:string)=>string;automatic?:boolean;locked?:boolean;processed?:number;riskDraft?:{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string};futures?:boolean;moex?:boolean;spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
-export function Trading({journalRequest,rows,chartVersion,onLocate,formatEventTime,automatic=false,locked=false,processed=0,riskDraft,futures=false,moex=false,spot=false,inverse=false,symbol="",session,host,chart,bottom,prices,playing,current,onActive}:Props){
+type Props={journalRequest:number;rows:RefObject<Map<number,ReplayCandle>>;chartVersion:number;onLocate:(time:number)=>boolean;formatEventTime:(time:string)=>string;automatic?:boolean;offline?:boolean;locked?:boolean;processed?:number;riskDraft?:{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string};futures?:boolean;moex?:boolean;spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
+export function Trading({journalRequest,rows,chartVersion,onLocate,formatEventTime,automatic=false,offline=false,locked=false,processed=0,riskDraft,futures=false,moex=false,spot=false,inverse=false,symbol="",session,host,chart,bottom,prices,playing,current,onActive}:Props){
   const paneHeight=()=>chart.current?.panes()[0]?.getHeight()??host.current?.clientHeight??0;
   const priceAtY=(y:number)=>y>=0&&y<paneHeight()?prices.current?.coordinateToPrice(y):null;
   const currency=moex?'RUB':inverse?symbol.toUpperCase().replace(/USD$/,''):'USDT';
@@ -61,6 +61,10 @@ export function Trading({journalRequest,rows,chartVersion,onLocate,formatEventTi
   const [spec,setSpec]=useState<Specification|null>(null);
   const [specError,setSpecError]=useState('');
   const [specRetry,setSpecRetry]=useState(0);
+  const [scenarioSpec,setScenarioSpec]=useState<Record<string,string>>({
+    price_step:'',quantity_step:'',min_quantity:'',min_notional:'0',max_leverage:'1',...(futures?{contract_margin:'',tick_value:''}:{})
+  });
+  const scenarioFields:Record<string,string>={price_step:'Шаг цены',quantity_step:'Шаг количества (лот)',min_quantity:'Минимальное количество',min_notional:'Минимальный номинал',max_leverage:'Макс. плечо',contract_margin:'ГО за контракт',tick_value:'Стоимость шага цены'};
   const [maintenance,setMaintenance]=useState('0.5');
   const [marginMode,setMarginMode]=useState<'isolated'|'cross'>('isolated');
   const [useRiskTiers,setUseRiskTiers]=useState(false);
@@ -108,9 +112,10 @@ export function Trading({journalRequest,rows,chartVersion,onLocate,formatEventTi
   useEffect(()=>{
     const controller=new AbortController();
     setSpecError('');
+    if(offline&&!manualAccount&&!automatic){setSpec(null);return;}
     request('/specification','GET',undefined,controller.signal).then(result=>{if(!controller.signal.aborted)setSpec(result);}).catch(e=>{if(!controller.signal.aborted)setSpecError(String(e));});
     return()=>controller.abort();
-  },[session,specRetry]);
+  },[session,specRetry,offline,automatic,!!manualAccount]);
   async function action(path:string,method:string,body?:object,reset=false){
     if(automatic||locked||pending.current)return;
     pending.current=true;generation.current++;setBusy(true);setError('');
@@ -309,22 +314,23 @@ export function Trading({journalRequest,rows,chartVersion,onLocate,formatEventTi
     <div className="paper-heading"><h2>Торговый симулятор</h2><button className="secondary" onClick={()=>setExpanded(!expanded)}>{expanded?'−':'+'}</button></div>
     {expanded&&<>
       {automatic&&<div className="paper-auto-note"><b>Автоматический режим</b><small>Стратегия управляет заявками и защитными уровнями. Свечей обработано: {processed}.</small></div>}
-      {automatic&&!account?<small>{strategyAccountError||'Получение виртуального счёта…'}</small>:!account?<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/account','POST',{balance,taker_fee:String(Number(fee)/100),maker_fee:String(Number(makerFee)/100),fee_rate:String(Number(fee)/100),margin_mode:marginMode,use_risk_tiers:useRiskTiers,maintenance_rate:String(Number(maintenance)/100),slippage_bps:slippage,historical_risk:historicalRisk,funding_rate:String(Number(funding)/100)});}}>
+      {automatic&&!account?<small>{strategyAccountError||'Получение виртуального счёта…'}</small>:!account?<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/account','POST',{balance,taker_fee:String(Number(fee)/100),maker_fee:String(Number(makerFee)/100),fee_rate:String(Number(fee)/100),margin_mode:marginMode,use_risk_tiers:useRiskTiers,maintenance_rate:String(Number(maintenance)/100),slippage_bps:slippage,historical_risk:historicalRisk,funding_rate:String(Number(funding)/100),...(offline?scenarioSpec:{})});}}>
         <label>Депозит {currency}<input required type="number" min={inverse?0.00000001:0.01} step="any" value={balance} onChange={e=>setBalance(e.target.value)}/></label>
         <label>Taker, %<input required type="number" min="0" max="1" step="any" value={fee} onChange={e=>setFee(e.target.value)}/></label>
         <label>Maker, %<input required type="number" min="0" max="1" step="any" value={makerFee} onChange={e=>setMakerFee(e.target.value)}/></label>
         {!spot&&!inverse&&!futures&&<><label>Режим маржи<select value={marginMode} onChange={e=>setMarginMode(e.target.value as 'isolated'|'cross')}><option value="isolated">Isolated Margin</option><option value="cross">Cross Margin</option></select></label>
         {marginMode==='cross'&&<small>Общий капитал всех позиций текущего инструмента. При недостатке поддерживающей маржи закрываются все позиции.</small>}
-        {moex&&<small>Сценарная маржинальная торговля акциями: LONG/SHORT, плечо 1–5×. Не тариф и не лимит брокера.</small>}{!moex&&<label className="check"><input type="checkbox" checked={useRiskTiers} onChange={e=>setUseRiskTiers(e.target.checked)}/>Актуальные Risk Limit Tiers Bybit</label>}
+        {moex&&<small>Сценарная маржинальная торговля акциями: LONG/SHORT, плечо 1–5×. Не тариф и не лимит брокера.</small>}{!moex&&!offline&&<label className="check"><input type="checkbox" checked={useRiskTiers} onChange={e=>setUseRiskTiers(e.target.checked)}/>Актуальные Risk Limit Tiers Bybit</label>}
         {useRiskTiers?<small>Уровень определяется номиналом отдельной позиции при входе.</small>:<label>Поддерживающая маржа, %<input required type="number" min="0" max="10" step="any" value={maintenance} onChange={e=>setMaintenance(e.target.value)}/></label>}</>}
         {inverse&&<><small>Inverse · Isolated · без Funding и Risk Tiers</small><label>Поддерживающая маржа, %<input required type="number" min="0" max="10" step="any" value={maintenance} onChange={e=>setMaintenance(e.target.value)}/></label></>}
         <label>Проскальзывание, bps<input required type="number" min="0" max="100" step="any" value={slippage} onChange={e=>setSlippage(e.target.value)}/></label>
-        {!moex&&!spot&&!inverse&&!futures&&<><label>Источник Funding и ликвидации<select value={historicalRisk?'history':'scenario'} onChange={e=>setHistoricalRisk(e.target.value==='history')}><option value="scenario">Сценарный</option><option value="history">Исторический (база 1m)</option></select></label>
+        {!moex&&!spot&&!inverse&&!futures&&<><label>Источник Funding и ликвидации<select value={historicalRisk?'history':'scenario'} onChange={e=>setHistoricalRisk(e.target.value==='history')}><option value="scenario">Сценарный</option><option value="history" disabled={offline}>Исторический (база 1m)</option></select></label>
         {historicalRisk?<small>Mark Price 1m и исторические ставки Bybit. Для базы 30s недоступно.</small>:<label>Funding за 8 часов, % (сценарий)<input required type="number" min="-1" max="1" step="any" value={funding} onChange={e=>setFunding(e.target.value)}/></label>}</>}
-        {spec?<small>Текущая спецификация {moex?'MOEX':'Bybit'}: шаг цены {spec.price_step}, шаг количества {spec.quantity_step}, минимум {spec.min_quantity}, номинал от {spec.min_notional} {priceCurrency}{!spot&&!futures&&", плечо до "+spec.max_leverage+"×"}.</small>:<small>{specError||'Получение спецификации…'}</small>}
+        {offline&&<><small>Offline: введите сценарную спецификацию. Это не исторические или актуальные параметры биржи.</small>{Object.entries(scenarioSpec).map(([key,value])=><label key={key}>{scenarioFields[key]}<input required type="number" step="any" min={key==='min_notional'?0:key==='max_leverage'?1:0.000000000001} value={value} onChange={e=>setScenarioSpec(prev=>({...prev,[key]:e.target.value}))}/></label>)}</>}
+        {!offline&&(spec?<small>Текущая спецификация {moex?'MOEX':'Bybit'}: шаг цены {spec.price_step}, шаг количества {spec.quantity_step}, минимум {spec.min_quantity}, номинал от {spec.min_notional} {priceCurrency}{!spot&&!futures&&", плечо до "+spec.max_leverage+"×"}.</small>:<small>{specError||'Получение спецификации…'}</small>)}
         {futures&&spec&&<small>ГО: {fmt(spec.contract_margin)} RUB/контракт · стоимость шага: {fmt(spec.tick_value)} RUB. Сценарная фиксированная спецификация.</small>}
         {specError&&<button type="button" className="secondary" onClick={()=>setSpecRetry(v=>v+1)}>Повторить запрос</button>}
-        <button disabled={busy||!spec}>Создать виртуальный счёт</button>
+        <button disabled={busy||(!offline&&!spec)}>Создать виртуальный счёт</button>
         <small>Параметры модели, не исторические тарифы биржи.</small>
       </form>:<>
         <dl className="paper-summary"><dt>Режим маржи</dt><dd>{futures?"MOEX ГО":spot?"Spot":(moex?"MOEX · ":"")+(account.margin_mode==="cross"?"Cross":"Isolated")}</dd>{account.margin_mode==="cross"&&<><dt>Поддерж. маржа + комиссия</dt><dd>{fmt(account.maintenance_margin)}</dd></>}{spot&&<><dt>{moex?"Акции":"Актив"}</dt><dd>{fmt(account.base_balance,10)}</dd><dt>{moex?"Доступные акции":"Доступный актив"}</dt><dd>{fmt(account.base_available,10)}</dd><dt>{moex?"Резерв акций":"Резерв актива"}</dt><dd>{fmt(account.base_reserved,10)}</dd><dt>Средняя цена</dt><dd>{fmt(account.average_entry,10)}</dd></>}{futures&&<><dt>ГО позиций</dt><dd>{fmt(account.guarantee_margin)}</dd><dt>Дефицит ГО</dt><dd>{fmt(account.margin_shortfall)}</dd><dt>Расчётная переоценка</dt><dd>{fmt(account.variation_margin)}</dd></>}<dt>Капитал</dt><dd>{fmt(account.equity,inverse?10:4)} {currency}</dd>{inverse&&<><dt>Капитал USD</dt><dd>{fmt(account.equity_usd,2)}</dd></>}<dt>Доступно</dt><dd>{fmt(account.available,inverse?10:4)}</dd><dt>Резерв заявок</dt><dd>{fmt(account.reserved,inverse?10:4)}</dd><dt>Реализ. PnL</dt><dd>{fmt(account.realized_pnl,inverse?10:4)}</dd><dt>Нереализ. PnL</dt><dd>{fmt(account.unrealized_pnl,inverse?10:4)}</dd><dt>Последняя цена</dt><dd>{fmt(account.mark,10)}</dd>{account.mark_price!=null&&<><dt>Mark Price</dt><dd>{fmt(account.mark_price,10)}</dd></>}</dl>

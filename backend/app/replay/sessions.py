@@ -21,6 +21,7 @@ class CreateReplay(BaseModel):
     end: AwareDatetime
     speed: float = Field(default=60, ge=0.1, le=3600)
     skip_gaps: bool = False
+    archive_dataset_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class ReplayCommand(BaseModel):

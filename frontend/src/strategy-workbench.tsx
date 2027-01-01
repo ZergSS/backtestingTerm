@@ -1,3 +1,4 @@
+import {DatasetPicker} from './archive-datasets';
 import {useEffect,useRef,useState} from 'react';
 import {createChart,ColorType,LineSeries,type UTCTimestamp} from 'lightweight-charts';
 import {DateTimeField} from './date-time-field';
@@ -29,10 +30,11 @@ function ScenarioEditor({scenario,switchMarket,setScenario,native}:{native:boole
   const maxEnd=maxBacktestEnd(scenario.start,scenario.warmupDays);
   const rangeOptions=[1,7,30,90,180,365].map(days=>{const end=endAfterDays(scenario.start,days);return {days,end:end&&maxEnd&&end<=maxEnd?end:null};});
   return <section className="sw-setup"><h3>Параметры Backtest</h3><div className="sw-fields"><label>Биржа<select value={scenario.exchange} onChange={e=>switchMarket(e.target.value,marketOptions[e.target.value][0])}><option value="bybit">Bybit</option><option value="moex">Московская биржа</option></select></label>
-    <label>Рынок<select value={scenario.market} onChange={e=>switchMarket(scenario.exchange,e.target.value)}>{marketOptions[scenario.exchange].map(m=><option key={m}>{m}</option>)}</select></label><label>Тикер<input value={scenario.symbol} onChange={e=>setScenario({...scenario,symbol:e.target.value.toUpperCase()})}/></label>
+    <label>Рынок<select value={scenario.market} onChange={e=>switchMarket(scenario.exchange,e.target.value)}>{marketOptions[scenario.exchange].map(m=><option key={m}>{m}</option>)}</select></label><label>Тикер<input value={scenario.symbol} onChange={e=>setScenario({...scenario,symbol:e.target.value.toUpperCase(),datasetId:undefined})}/></label>
     <label>Начало (UTC)<DateTimeField required max={max} retainInvalidText normalizeText={normalizeUtcMinute} ariaLabel="Начало (UTC)" value={scenario.start} onChange={start=>setScenario({...scenario,start})}/></label>
     <label>Конец (UTC, не включается)<DateTimeField required max={max} retainInvalidText normalizeText={normalizeUtcMinute} ariaLabel="Конец (UTC)" value={scenario.end} onChange={end=>setScenario({...scenario,end})}/></label>
     <label>Прогрев, дней<input type="number" min={0} max={MAX_BACKTEST_WARMUP_DAYS} step={1} value={Number.isFinite(scenario.warmupDays)?scenario.warmupDays:''} onChange={e=>setScenario({...scenario,warmupDays:e.target.valueAsNumber})}/></label></div>
+    <DatasetPicker exchange={scenario.exchange} market={scenario.market} symbol={scenario.symbol} value={scenario.datasetId??""} onChange={datasetId=>setScenario({...scenario,datasetId})}/>
     <div className="sw-range"><span>Установить конец от начала:</span><div className="sw-create">{rangeOptions.map(({days,end})=><button type="button" className="secondary" key={days} disabled={!end} onClick={()=>end&&setScenario({...scenario,end})}>{days} {days===1?'день':'дней'}</button>)}<button type="button" className="secondary" disabled={!maxEnd} onClick={()=>maxEnd&&setScenario({...scenario,end:maxEnd})}>Максимум 2 года</button></div></div>
     <p className="sw-note">Дату можно ввести без времени (00:00 UTC). Например, 1 декабря: начало 2025-12-01, конец 2025-12-02.</p>
     {period.ok?<p className="sw-period-ok" role="status">Торги: {fmt(period.tradingDays,4)} дн. · с прогревом: {fmt(period.totalDays,4)} / {fmt(period.maxDays,0)} дн.</p>:<p className="sw-error sw-period-error" role="alert">{period.message}</p>}

@@ -129,6 +129,7 @@ class RunRequest(FrozenModel):
     start: AwareDatetime
     end: AwareDatetime
     config: AccountConfig
+    archive_dataset_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
     @model_validator(mode="after")
     def validate_request(self):
@@ -137,6 +138,8 @@ class RunRequest(FrozenModel):
             raise ValueError("Online workbench currently loads 1m base history")
         validate_online_period(warmup,start,end)
         validate_account_settings(self.instrument,self.config)
+        if self.archive_dataset_id and (self.config.historical_risk or self.config.use_risk_tiers):
+            raise ValueError("Frozen OHLCV datasets support scenario risk only")
         return self
 
 
