@@ -5,7 +5,7 @@ export type Group = {match:'all'|'any';conditions:Condition[]};
 export type RuleKey = 'long_entry'|'long_exit'|'short_entry'|'short_exit';
 export type Indicator = {id:string;kind:string;[key:string]:string|number|null};
 export type Definition = {name:string;description:string;signal_timeframe:string;require_full_coverage:boolean;indicators:Indicator[];risk:{margin:string;leverage:number;stop_loss_pct:string|null;take_profit_pct:string|null}} & Record<RuleKey,Group|null>;
-export type ResearchOrigin={optimization_id:string;candidate_index:number;window?:number|null;scenario:{input_id:string;signal_timeframe:string;config:Record<string,unknown>}};
+export type ResearchOrigin={optimization_id:string;candidate_index:number;window?:number|null;source_revision?:number|null;scenario:{input_id:string;signal_timeframe:string;config:Record<string,unknown>}};
 export type Draft = ({kind:'visual';definition:Definition}|{kind:'python';name:string;description:string;source:string;signal_timeframe:string;require_full_coverage:boolean;environment_image?:string|null;engine?:'sdk'|'backtesting';project_snapshot?:string|null;project_module?:string|null;project_class?:string|null;parameters?:Record<string,{value_type:"int"|"float";value:string}>})&{research_origin?:ResearchOrigin|null};
 export const rules: [RuleKey,string][] = [['long_entry','Вход Long'],['long_exit','Выход Long'],['short_entry','Вход Short'],['short_exit','Выход Short']];
 export const frames = ['1m','5m','15m','30m','1h','4h','1d','1w','1M'];
@@ -61,7 +61,14 @@ export function changeIndicatorKind(def:Definition,id:string,kind:string):Defini
   }
   return next;
 }
-export type Scenario={exchange:string;market:string;symbol:string;start:string;end:string;warmupDays:number;datasetId?:string;config:Record<string,string>};
+export type StrategyContext={name:string;kind:Draft["kind"];signal_timeframe:string;parameters:Record<string,{value_type:"int"|"float";value:string}>;engine?:string|null;source_revision?:number|null};
+export type ParameterHint={name:string;value:string;value_type:"int"|"float";source:"saved"|"literal_default"};
+export type SpecificationSnapshot={instrument:{exchange:string;market:string;symbol:string;base_timeframe:"1m"};observed_at:string;source:"current_exchange";fields:Record<string,string>};
+export type SpecificationOrigin=Omit<SpecificationSnapshot,"source">&{mode:"current_snapshot"|"manual_override"};
+export function parameterText(context?:StrategyContext|null){
+  return context?Object.entries(context.parameters??{}).map(([k,v])=>k+"="+v.value).join("; "):"";
+}
+export type Scenario={exchange:string;market:string;symbol:string;start:string;end:string;warmupDays:number;datasetId?:string;specificationOrigin?:SpecificationOrigin;config:Record<string,string>};
 export const marketOptions:Record<string,string[]>={bybit:['linear','spot','inverse'],moex:['shares','futures']};
 export function preset(exchange:string,market:string,symbol?:string):Scenario {
   const moex=exchange==='moex';
@@ -70,6 +77,30 @@ export function preset(exchange:string,market:string,symbol?:string):Scenario {
   if(market==='inverse'){config.quantity_step='1';config.min_quantity='1';}
   const end=new Date();end.setUTCHours(0,0,0,0);
   return {exchange,market,symbol:symbol|| (moex?(market==='shares'?'SBER':''):(market==='inverse'?'BTCUSD':'BTCUSDT')),start:new Date(+end-86400000).toISOString().slice(0,16),end:end.toISOString().slice(0,16),warmupDays:1,config};
+}
+export function applySpecification(scenario:Scenario,snapshot:SpecificationSnapshot):Scenario{
+  const {instrument,observed_at}=snapshot;
+  if(instrument.exchange!==scenario.exchange||instrument.market!==scenario.market||instrument.symbol!==scenario.symbol.trim().toUpperCase())throw Error("Спецификация относится к другому инструменту.");
+  const allowed=new Set(["price_step","quantity_step","min_quantity","min_notional","leverage_step","contract_margin","tick_value","min_price","max_price","max_quantity","max_market_quantity"]);
+  const fields:Record<string,string>=Object.fromEntries(Object.entries(snapshot.fields).filter(([k,v])=>allowed.has(k)&&Number.isFinite(Number(v))));
+  // Account leverage is a scenario choice, never automatically raised.
+  return {...scenario,config:{...scenario.config,...fields},specificationOrigin:{instrument,observed_at,fields,mode:"current_snapshot"}};
+}
+export function specificationForRun(scenario:Scenario):SpecificationOrigin|undefined{
+  const origin=scenario.specificationOrigin;
+  if(!origin)return undefined;
+  if(origin.instrument.exchange!==scenario.exchange||origin.instrument.market!==scenario.market||origin.instrument.symbol!==scenario.symbol.trim().toUpperCase())return undefined;
+  const changed=Object.entries(origin.fields).some(([k,v])=>scenario.config[k]===undefined||scenario.config[k].trim()!==v.trim());
+  return {...origin,mode:changed?"manual_override":"current_snapshot"};
+}
+export function changeScenarioSymbol(scenario:Scenario,symbol:string):Scenario{
+  const next=symbol.toUpperCase();
+  if(next===scenario.symbol)return scenario;
+  const defaults=preset(scenario.exchange,scenario.market,next).config;
+  // Contract limits are not transferable between symbols. Preserve budget and fee.
+  return {...scenario,symbol:next,datasetId:undefined,specificationOrigin:undefined,
+    config:{...defaults,balance:scenario.config.balance,fee_rate:scenario.config.fee_rate,
+      max_leverage:scenario.config.max_leverage,slippage_bps:scenario.config.slippage_bps}};
 }
 const DAY_MS=86400000;
 export const MAX_BACKTEST_WARMUP_DAYS=730;
@@ -120,10 +151,11 @@ export function makeRun(id:string,revision:number,scenario:Scenario,definition?:
   const period=validatePeriod(scenario);
   if(!period.ok)throw Error(period.message);
   const {from,to,warm}=period;
-  const numeric=Object.entries(config);
+  const optional=new Set(["min_price","max_price","max_quantity","max_market_quantity","leverage_step"]);
+  const numeric=Object.entries(config).filter(([key,value])=>!optional.has(key)||value.trim());
   for(const [key,value] of numeric)if(!value.trim()||!Number.isFinite(Number(value)))throw Error('Заполните числовой параметр: '+key);
   if(definition&&market==='spot'&&(definition.short_entry||definition.risk.leverage!==1))throw Error('Спот: только Long и плечо 1.');
   if(definition&&market==='futures'&&definition.risk.leverage!==1)throw Error('Фьючерсы MOEX: плечо 1, укажите ГО и стоимость шага.');
   if(definition&&Number(config.max_leverage)<definition.risk.leverage)throw Error('Плечо стратегии больше лимита счёта.');
-  return {strategy_id:id,revision,instrument:{exchange,market,symbol:symbol.trim().toUpperCase(),base_timeframe:'1m'},start:from.toISOString(),end:to.toISOString(),warmup_start:warm.toISOString(),config,...(scenario.datasetId?{archive_dataset_id:scenario.datasetId}:{})};
+  return {strategy_id:id,revision,instrument:{exchange,market,symbol:symbol.trim().toUpperCase(),base_timeframe:'1m'},start:from.toISOString(),end:to.toISOString(),warmup_start:warm.toISOString(),config:Object.fromEntries(numeric),...(scenario.datasetId?{archive_dataset_id:scenario.datasetId}:{}),...(specificationForRun(scenario)?{specification_origin:specificationForRun(scenario)}:{})};
 }

@@ -56,6 +56,24 @@ def is_tls_failure(error: BaseException) -> bool:
     return False
 
 
+def retryable_transport_failure(error):
+    """Retry EOF/network interruptions with the same verified TLS policy.
+    Certificate failures and other TLS protocol errors fail closed.
+    """
+    seen=set()
+    eof=False
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        message=str(error).lower()
+        if isinstance(error,ssl.SSLCertVerificationError) or any(x in message for x in
+                ("certificate verify failed","certificate_verify_failed","certificate verification","self-signed certificate","hostname mismatch")):
+            return False
+        if isinstance(error,ssl.SSLEOFError) or "unexpected_eof_while_reading" in message:
+            eof=True
+        error=error.__cause__ or error.__context__
+    return eof
+
+
 def bybit_verify(default=True):
     """Optionally extend the Bybit REST trust store with an operator-approved CA."""
     bundle = os.getenv("BYBIT_CA_BUNDLE")
@@ -82,7 +100,7 @@ class ReliableTransport(httpx.AsyncBaseTransport):
                 response = await self.inner.handle_async_request(request)
             except (httpx.TimeoutException, httpx.ConnectError,
                     httpx.ReadError, httpx.RemoteProtocolError) as exc:
-                if attempt + 1 == self.attempts or is_tls_failure(exc):
+                if attempt + 1 == self.attempts or (is_tls_failure(exc) and not retryable_transport_failure(exc)):
                     raise
                 await asyncio.sleep(2 ** attempt)
                 continue
@@ -100,3 +118,16 @@ class ReliableTransport(httpx.AsyncBaseTransport):
     async def aclose(self):
         await self.inner.aclose()
 
+
+
+def permanent_download_failure(error):
+    if is_tls_failure(error) and not retryable_transport_failure(error):
+        return True
+    seen=set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error,httpx.HTTPStatusError):
+            status=error.response.status_code
+            return 400<=status<500 and status not in (408,429)
+        error=error.__cause__ or error.__context__
+    return False

@@ -14,6 +14,7 @@ from app.backtest.data import InstrumentKey
 from app.history_period import history_deadline
 from app.market_data.archive import ArchiveStore, DayKey, metadata
 from app.providers.base import ProviderError
+from app.providers.network import permanent_download_failure
 
 log = logging.getLogger(__name__)
 MAX_ACTIVE = 4
@@ -317,9 +318,11 @@ class DownloadStore:
 
 class DownloadService:
     def __init__(self, store: DownloadStore, archive: ArchiveStore, fetch, *,
-                 day_timeout=180, poll=.25, retry_delay=2):
+                 day_timeout=180, poll=.25, retry_delay=2, day_attempts=3):
         self.store, self.archive, self.fetch = store, archive, fetch
         self.day_timeout, self.poll, self.retry_delay = day_timeout, poll, retry_delay
+        if not 1<=day_attempts<=5: raise ValueError("Invalid archive retry count")
+        self.day_attempts=day_attempts
         self.wake = asyncio.Event()
         self.worker = None
 
@@ -389,14 +392,14 @@ class DownloadService:
 
     async def _download(self, row, key):
         # Provider transports already pace requests and retry transient HTTP
-        # failures. A bounded second attempt covers entire-day failures.
-        for attempt in range(2):
+        # failures. Bounded additional attempts cover entire-day failures.
+        for attempt in range(self.day_attempts):
             try:
                 return await self._cancellable(row, self.fetch(key))
-            except (ProviderError, TimeoutError):
-                if attempt:
+            except (ProviderError, TimeoutError) as exc:
+                if attempt+1==self.day_attempts or permanent_download_failure(exc):
                     raise
-                await self._cancellable(row, asyncio.sleep(self.retry_delay))
+                await self._cancellable(row, asyncio.sleep(min(60,self.retry_delay*2**attempt)))
 
     async def execute(self, row, *, guard=None):
         job_id, owner = row["id"], row["owner"]

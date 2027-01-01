@@ -11,6 +11,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 from app.backtest.runner import BacktestCancelled
 from app.strategies.models import RunRequest, StrategyDraft
+from app.strategies.parameter_hints import revision_summary
+from app.strategies.optimization import candidate_timeframe
 from app.strategies.optimization import OptimizationSpec, PythonOptimizationSpec, validate_targets, validate_scenario_plan
 
 metadata=sa.MetaData()
@@ -121,9 +123,10 @@ class StrategyStore:
     async def list_revisions(self,key,limit=100,offset=0):
         await self.get(key)
         async with self.engine.connect() as conn:
-            query=sa.select(revisions.c.revision,revisions.c.created_at).where(
+            query=sa.select(revisions.c.revision,revisions.c.created_at,revisions.c.payload).where(
                 revisions.c.strategy_id==key).order_by(revisions.c.revision.desc()).limit(limit).offset(offset)
-            return [dict(row) for row in (await conn.execute(query)).mappings()]
+            return [{"revision":row["revision"],"created_at":row["created_at"],**revision_summary(row["payload"])}
+                    for row in (await conn.execute(query)).mappings()]
 
     async def revise(self,key,expected,draft):
         async with self.engine.begin() as conn:
@@ -243,20 +246,46 @@ class StrategyStore:
                 total_bars=optimization.trial_count if optimization is not None else None))
         return await self.get_run(key,kind="optimization" if optimization is not None else "backtest")
 
+    @staticmethod
+    def _history_query():
+        source=runs.alias("optimization_source")
+        return sa.select(*RUN_FIELDS,revisions.c.payload.label("_revision_payload"),
+                         source.c.optimization_spec.label("_candidate_spec")).join(revisions,
+            sa.and_(runs.c.strategy_id==revisions.c.strategy_id,runs.c.revision==revisions.c.revision)
+            ).outerjoin(source,runs.c.selection["optimization_id"].as_string()==source.c.id)
+
+    @staticmethod
+    def _history_row(row):
+        data=dict(row)
+        payload=data.pop("_revision_payload")
+        candidate_spec=data.pop("_candidate_spec")
+        context=revision_summary(payload)
+        if candidate_spec and data.get("selection"):
+            spec=(PythonOptimizationSpec if payload["kind"]=="python" else OptimizationSpec).model_validate(candidate_spec)
+            index=data["selection"]["candidate_index"]
+            frame=candidate_timeframe(context["signal_timeframe"],spec,index)
+            context["signal_timeframe"]=getattr(frame,"value",frame)
+            if payload["kind"]=="python":
+                context["parameters"]={**context["parameters"],**{
+                    axis.field:{"value":str(value),"value_type":axis.value_type}
+                    for axis,value in zip(spec.axes,spec.values_at(index),strict=True) if axis.scope=="strategy"}}
+        data["strategy_context"]=context
+        return data
+
     async def list_runs(self,strategy_id=None,limit=50,offset=0,*,kind="backtest"):
-        query=sa.select(*RUN_FIELDS).where(runs.c.job_kind==kind)
+        query=self._history_query().where(runs.c.job_kind==kind)
         if strategy_id: query=query.where(runs.c.strategy_id==strategy_id)
         async with self.engine.connect() as conn:
-            return [dict(row) for row in (await conn.execute(query.order_by(
+            return [self._history_row(row) for row in (await conn.execute(query.order_by(
                 runs.c.created_at.desc(),runs.c.id).limit(limit).offset(offset))).mappings()]
 
     async def get_run(self,key,*,kind="backtest"):
-        query=sa.select(*RUN_FIELDS).where(runs.c.id==key)
+        query=(self._history_query() if kind is not None else sa.select(*RUN_FIELDS)).where(runs.c.id==key)
         if kind is not None: query=query.where(runs.c.job_kind==kind)
         async with self.engine.connect() as conn:
             row=(await conn.execute(query)).mappings().one_or_none()
             if row is None: raise NotFound("Run not found")
-            return dict(row)
+            return self._history_row(row) if kind is not None else dict(row)
 
     async def claim(self):
         async with self.engine.begin() as conn:

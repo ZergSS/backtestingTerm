@@ -21,7 +21,7 @@ from app.strategies.isolated.protocol import SandboxError
 from app.strategies.isolated.parallel import runner_slots
 from app.strategies.isolated.environment_registry import read_registry, registry_path
 from app.strategies.store import Conflict, NotFound, StrategyStore
-from app.strategies.optimization import (OptimizationSpec, PythonOptimizationSpec,
+from app.strategies.optimization import (CandidateScenario,OptimizationSpec, PythonOptimizationSpec,
                                          candidate_definition, optimize_visual, split_inputs, slice_input, Trial,
                                          candidate_config, candidate_inputs, candidate_timeframe, has_scenario_axes)
 from app.strategies.python_optimization import RESULT_ADAPTER, optimize_python, ResearchPaused
@@ -152,7 +152,10 @@ class StrategyService:
         if has_scenario_axes(report.spec):
             if trial.scenario is None or trial.scenario.config!=candidate_config(payload.config,report.spec,index):
                 raise Conflict("Candidate scenario snapshot mismatch")
-            payload=RunRequest.model_validate({**payload.model_dump(),"config":trial.scenario.config})
+            origin=payload.specification_origin
+            if origin is not None and any(getattr(trial.scenario.config,k)!=v for k,v in origin.fields.items()):
+                origin=origin.model_copy(update={"mode":"manual_override"})
+            payload=RunRequest.model_validate({**payload.model_dump(),"config":trial.scenario.config,"specification_origin":origin})
             input_id=trial.scenario.input_id
         selection={"optimization_id":key,"candidate_index":index,
                    "expected_run_id":trial.run_id,"input_id":input_id}
@@ -166,10 +169,13 @@ class StrategyService:
         self.wake.set()
         return row
 
-    async def save_candidate(self,key,index,expected_revision,window=None):
+    async def save_candidate(self,key,index,expected_revision,window=None,source_revision=None):
         source=await self.store.get_run(key,kind="optimization")
-        if source["revision"]!=expected_revision:
-            raise Conflict("Select the original latest strategy revision before saving a candidate")
+        original_revision=source["revision"]
+        if (source_revision is None and original_revision!=expected_revision) or (source_revision is not None and source_revision!=original_revision):
+            raise Conflict("Explicitly select the source revision and current latest revision")
+        if expected_revision<original_revision:
+            raise Conflict("Latest revision cannot precede source revision")
         report=await self.optimization_result(key)
         result=result_window(report,window)
         trial=next((t for t in result.trials if t.index==index),None)
@@ -177,10 +183,14 @@ class StrategyService:
             raise NotFound("Candidate not found")
         if trial.run_id is None or trial.status=="invalid":
             raise Conflict("Invalid candidate cannot be saved")
-        original=await self.store.get(source["strategy_id"],expected_revision)
-        origin=ResearchOrigin(optimization_id=key,candidate_index=index,scenario=trial.scenario,window=window) if trial.scenario else None
-        if has_scenario_axes(report.spec) and origin is None:
+        original=await self.store.get(source["strategy_id"],original_revision)
+        if has_scenario_axes(report.spec) and trial.scenario is None:
             raise Conflict("Candidate scenario missing")
+        scenario=trial.scenario or CandidateScenario(input_id=result.input_id,
+            signal_timeframe=candidate_timeframe(report.template.signal_timeframe,report.spec,index),
+            config=RunRequest.model_validate(source["request"]).config)
+        origin=ResearchOrigin(optimization_id=key,candidate_index=index,scenario=scenario,window=window,
+                              source_revision=original_revision)
         if isinstance(report.template,PythonDraft):
             definition=PythonDraft.model_validate(original["draft"])
             if report.template!=definition:

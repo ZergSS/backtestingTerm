@@ -607,7 +607,14 @@ def run_saved_candidate(client,payload,engine,timeout):
     require(full["metadata"]["run_id"]==candidate["run_id"] and full["metadata"]["input_id"]==report["input_id"],
             "Saved revision Backtest identity mismatch")
     require(Decimal(full["statistics"]["return_pct"])==Decimal(candidate["return_pct"]),"Saved revision return differs")
-    print(f"PASS: {engine} 2x2 heatmap data; saved v{saved['revision']}; original unchanged; ordinary Backtest identical",flush=True)
+    latest=call(client,"POST",saved_path,status=201,json={"expected_revision":saved["revision"],"source_revision":payload["revision"]}).json()
+    require(latest["revision"]==saved["revision"]+1 and latest["draft"]["research_origin"]["source_revision"]==payload["revision"],
+            "Old revision candidate provenance mismatch")
+    require(call(client,"GET",strategy_path+f"/revisions/{saved['revision']}").json()["draft"]==saved["draft"],
+            "Intermediate revision changed")
+    require(call(client,"GET",backtest).json()["strategy_context"]["signal_timeframe"]==original.get("signal_timeframe",original.get("definition",{}).get("signal_timeframe")),
+            "History timeframe mismatch")
+    print(f"PASS: {engine} 2x2 heatmap data; saved v{saved['revision']}; old source saved explicitly; original unchanged; ordinary Backtest identical",flush=True)
 
 
 def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False, walk_forward=False, save_candidate=False, replay=False, parallel_workers=1, scenario_optimize=False, tpe_optimize=False, research_optimize=False):

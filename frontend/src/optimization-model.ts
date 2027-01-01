@@ -1,4 +1,4 @@
-import {indicatorKinds,makeRun,parseUtcMinute,type Definition,type Draft,type Scenario} from './strategy-model.ts';
+import {indicatorKinds,makeRun,parseUtcMinute,type Definition,type Draft,type Scenario,type StrategyContext,type SpecificationOrigin} from './strategy-model.ts';
 
 export const MAX_AXES=8, MAX_AXIS_VALUES=64, MAX_TRIALS=128, MAX_BAR_EVALUATIONS=20_000_000;
 export const objectives=['return_pct','net_profit','profit_factor','sharpe_ratio','max_drawdown_pct'] as const;
@@ -48,7 +48,7 @@ export type WalkForwardAnalytics={
 };
 export type WalkForwardResult={windows:WalkForwardWindow[];evaluated_windows:number;skipped_windows:number;unused_tail_minutes:number;analytics?:WalkForwardAnalytics|null};
 export type OptimizationReport={kind?:"python";format_version:'1';input_id:string;template:Definition|PythonTemplate;spec:OptimizationSpec|PythonOptimizationSpec;trials:Trial[];ranking:number[];pareto_front?:number[];holdout?:HoldoutResult|null;native_result?:NativeOptimizationSummary|null;walk_forward_result?:WalkForwardResult|null};
-export type OptimizationJob={id:string;strategy_id:string;revision:number;status:string;processed_trials:number;total_trials:number|null;error:string|null;cancel_requested:boolean;resumable?:boolean;pause_requested?:boolean;research_elapsed_ms?:number;eta_seconds?:number|null;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string;config?:Record<string,unknown>};optimization_spec:OptimizationSpec|PythonOptimizationSpec;summary?:{input_id:string;objective:Objective;trial_count:number;ranked_count:number;pareto_count?:number;invalid_count:number;best:Trial|null}|null};
+export type OptimizationJob={strategy_context?:StrategyContext;id:string;strategy_id:string;revision:number;status:string;processed_trials:number;total_trials:number|null;error:string|null;cancel_requested:boolean;resumable?:boolean;pause_requested?:boolean;research_elapsed_ms?:number;eta_seconds?:number|null;created_at:string;request:{specification_origin?:SpecificationOrigin|null;instrument:{exchange:string;market:string;symbol:string};start:string;end:string;config?:Record<string,unknown>};optimization_spec:OptimizationSpec|PythonOptimizationSpec;summary?:{input_id:string;objective:Objective;trial_count:number;ranked_count:number;pareto_count?:number;invalid_count:number;best:Trial|null}|null};
 
 const names:Record<string,string>={period:'Период',fast:'Быстрый период',slow:'Медленный период',signal:'Сигнал',adx_period:'ADX',multiplier:'Множитель',tenkan:'Tenkan',kijun:'Kijun',span_b:'Span B',displacement:'Сдвиг',margin:'Маржа',leverage:'Плечо',stop_loss_pct:'SL, % цены',take_profit_pct:'TP, % цены'};
 export const targetKey=(target:Pick<Target,'indicator_id'|'field'|'scope'>)=>JSON.stringify(target.scope==="scenario"?["scenario",target.field]:[target.indicator_id,target.field]);

@@ -17,6 +17,7 @@ class ResearchOrigin(FrozenModel):
     optimization_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     candidate_index: int = Field(ge=0)
     window: int | None = Field(default=None,ge=0,le=15)
+    source_revision: int | None = Field(default=None,ge=1)
     scenario: CandidateScenario
 
 
@@ -123,11 +124,29 @@ StrategyDraft = Annotated[VisualDraft | PythonDraft,Field(discriminator="kind")]
 
 class SaveCandidate(FrozenModel):
     expected_revision: int = Field(ge=1, strict=True)
+    source_revision: int | None = Field(default=None,ge=1,strict=True)
 
 
 class ReviseStrategy(FrozenModel):
     expected_revision: int = Field(ge=1)
     draft: StrategyDraft
+
+
+class SpecificationOrigin(FrozenModel):
+    # Current values are an operator-selected assumption, never historical proof.
+    instrument: InstrumentKey
+    observed_at: AwareDatetime
+    fields: dict[str, Number] = Field(max_length=16)
+    mode: Literal["current_snapshot","manual_override"]
+
+    @model_validator(mode="after")
+    def check_fields(self):
+        allowed={"price_step","quantity_step","min_quantity","min_notional","max_leverage",
+                 "leverage_step","contract_margin","tick_value","min_price","max_price",
+                 "max_quantity","max_market_quantity"}
+        if not self.fields or not set(self.fields)<=allowed:
+            raise ValueError("Invalid specification provenance fields")
+        return self
 
 
 class RunRequest(FrozenModel):
@@ -139,6 +158,7 @@ class RunRequest(FrozenModel):
     end: AwareDatetime
     config: AccountConfig
     archive_dataset_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    specification_origin: SpecificationOrigin | None = None
 
     @model_validator(mode="after")
     def validate_request(self):
@@ -147,6 +167,12 @@ class RunRequest(FrozenModel):
             raise ValueError("Online workbench currently loads 1m base history")
         validate_online_period(warmup,start,end)
         validate_account_settings(self.instrument,self.config)
+        origin=self.specification_origin
+        if origin is not None:
+            if origin.instrument!=self.instrument:
+                raise ValueError("Specification instrument mismatch")
+            if origin.mode=="current_snapshot" and any(getattr(self.config,k)!=v for k,v in origin.fields.items()):
+                raise ValueError("Changed specification fields require manual_override")
         if self.archive_dataset_id and (self.config.historical_risk or self.config.use_risk_tiers):
             raise ValueError("Frozen OHLCV datasets support scenario risk only")
         return self

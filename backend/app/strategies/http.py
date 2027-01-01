@@ -119,6 +119,13 @@ async def revisions(request:Request,key:str,limit:int=Query(100,ge=1,le=100),off
     return await call(service(request).store.list_revisions(key,limit,offset))
 
 
+@router.get("/strategies/{key}/revisions/{version}/parameters")
+async def parameter_hints(request:Request,key:str,version:int):
+    from app.strategies.parameter_hints import numeric_hints
+    row=await call(service(request).store.get(key,version))
+    return await asyncio.to_thread(numeric_hints,row["draft"])
+
+
 @router.get("/strategies/{key}/revisions/{version}")
 async def get_revision(request:Request,key:str,version:int):
     return await call(service(request).store.get(key,version))
@@ -281,4 +288,4 @@ async def backtest_candidate(request:Request,key:str,index:int,segment:Literal["
 
 @router.post("/optimizations/{key}/trials/{index}/save",status_code=201)
 async def save_candidate(request:Request,key:str,index:int,body:SaveCandidate,window:int|None=Query(None,ge=0,le=15)):
-    return await call(service(request).save_candidate(key,index,body.expected_revision,window))
+    return await call(service(request).save_candidate(key,index,body.expected_revision,window,body.source_revision))

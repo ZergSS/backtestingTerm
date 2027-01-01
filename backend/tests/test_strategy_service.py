@@ -508,6 +508,15 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
             done=await await_status(self.store,new["id"])
             self.assertEqual(done["status"],"completed",done)
             self.assertEqual(done["summary"]["metadata"]["run_id"],report["trials"][0]["run_id"])
+            # Source v1 can be saved on top of v2 only with explicit provenance.
+            self.assertEqual((await client.post(path+"/trials/1/save",json={"expected_revision":2})).status_code,409)
+            self.assertEqual((await client.post(path+"/trials/1/save",json={"expected_revision":2,"source_revision":2})).status_code,409)
+            saved_again=await client.post(path+"/trials/1/save",json={"expected_revision":2,"source_revision":1})
+            self.assertEqual(saved_again.status_code,201,saved_again.text)
+            self.assertEqual(saved_again.json()["revision"],3)
+            self.assertEqual(saved_again.json()["draft"]["research_origin"]["source_revision"],1)
+            self.assertEqual((await self.store.get(key,2))["draft"],saved.json()["draft"])
+            self.assertEqual((await client.post(path+"/trials/1/save",json={"expected_revision":2,"source_revision":1})).status_code,409)
 
     async def test_holdout_http_replays_only_frozen_segment(self):
         calls=[]
@@ -713,6 +722,10 @@ class StoreServiceTests(IsolatedAsyncioTestCase):
                 self.assertEqual(done["revision"],1)
                 self.assertEqual(done["summary"]["metadata"]["run_id"],report["trials"][1]["run_id"])
                 self.assertEqual(done["summary"]["metadata"]["input_id"],report["input_id"])
+                self.assertEqual(done["strategy_context"]["parameters"],{"period":{"value_type":"int","value":"9"}})
+                self.assertEqual(done["strategy_context"]["signal_timeframe"],draft.signal_timeframe)
+                history=(await client.get("/api/backtests")).json()
+                self.assertTrue(any(r["id"]==done["id"] and r["strategy_context"]==done["strategy_context"] for r in history))
                 self.assertEqual(seen,[{"period":5},{"period":9},{"period":9},{"period":9}])
                 # The identity alone cannot detect nondeterministic economics.
                 from app.strategies.service import make_artifacts

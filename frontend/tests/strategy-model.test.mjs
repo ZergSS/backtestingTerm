@@ -136,3 +136,28 @@ test('frozen archive selection is explicit and independent of computed dataset i
   assert.equal(Object.hasOwn(makeRun('a'.repeat(32),1,s),'archive_dataset_id'),false);
   assert.throws(()=>makeRun('a'.repeat(32),1,{...s,datasetId:'wrong'}),/ID набора/);
 });
+
+test('exchange specification is explicit, decimal-exact and permits manual historical overrides',async()=>{
+  const {applySpecification,specificationForRun,changeScenarioSymbol}=await import('../src/strategy-model.ts');
+  const s={...preset('bybit','linear','ENAUSDT'),start:'2025-01-01',end:'2025-01-02'};
+  const snapshot={instrument:{exchange:'bybit',market:'linear',symbol:'ENAUSDT',base_timeframe:'1m'},observed_at:'2026-12-01T00:00:00Z',source:'current_exchange',fields:{quantity_step:'1',min_quantity:'1',price_step:'0.00001',min_notional:'5',max_leverage:'75',max_price:'199.99998'}};
+  const applied=applySpecification(s,snapshot);
+  assert.equal(applied.config.price_step,'0.00001');
+  assert.equal(applied.config.max_leverage,s.config.max_leverage);
+  assert.equal(makeRun('x',1,applied).specification_origin.mode,'current_snapshot');
+  const manual={...applied,config:{...applied.config,max_price:'',quantity_step:'2'}};
+  assert.equal(makeRun('x',1,manual).config.max_price,undefined);
+  assert.equal(specificationForRun(manual).mode,'manual_override');
+  assert.equal(specificationForRun(changeScenarioSymbol(manual,'BTCUSDT')),undefined);
+  assert.throws(()=>applySpecification({...s,symbol:'BTCUSDT'},snapshot),/другому инструменту/);
+});
+
+test('warmup estimates longest grid timeframe and Python period',async()=>{
+  const {warmupAdvice}=await import('../src/warmup-advice.ts');
+  const draft={...blankPython(),signal_timeframe:'15m',parameters:{ema_period:{value:'300',value_type:'int'}}};
+  const s={...preset('bybit','linear','ENAUSDT'),warmupDays:1};
+  const result=warmupAdvice(draft,s,[{scope:'scenario',field:'signal_timeframe',values:['15','60'],indicator_id:null},{scope:'strategy',field:'ema_period',values:['200','400'],indicator_id:null,value_type:'int'}]);
+  assert.equal(result.signalBars,1200);
+  assert.equal(result.days,50);
+  assert.equal(result.insufficient,true);
+});

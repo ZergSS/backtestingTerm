@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from dataclasses import replace
 import os
+import re
 import ssl
 
 import certifi
@@ -620,28 +621,32 @@ async def instrument_limits(request, engine):
                   "leverage_step", "contract_margin", "tick_value", "min_price", "max_price",
                   "max_quantity", "max_market_quantity")
         return {name: getattr(config, name) for name in fields}
-    if engine.stream_spec.exchange == Exchange.MOEX:
+    return await current_instrument_limits(request,engine.stream_spec)
+
+
+async def current_instrument_limits(request,instrument):
+    if instrument.exchange == Exchange.MOEX:
         async with moex_client(request) as client:
             try:
                 provider = MoexProvider(client)
-                if engine.stream_spec.market == "futures":
-                    return await provider.futures_limits(engine.stream_spec.symbol)
-                return await provider.share_limits(engine.stream_spec.symbol)
+                if instrument.market == "futures":
+                    return await provider.futures_limits(instrument.symbol)
+                return await provider.share_limits(instrument.symbol)
             except ProviderError as exc:
                 raise HTTPException(502, str(exc)) from exc
     async with bybit_client(request.app) as client:
         try:
             result = await BybitProvider(client)._get("/v5/market/instruments-info",
-                {"category": engine.stream_spec.market, "symbol": engine.stream_spec.symbol.upper()})
-            row = next(r for r in result["list"] if r["symbol"] == engine.stream_spec.symbol.upper())
-            if engine.stream_spec.market == "inverse" and row.get("contractType") != "InversePerpetual":
+                {"category": instrument.market, "symbol": instrument.symbol.upper()})
+            row = next(r for r in result["list"] if r["symbol"] == instrument.symbol.upper())
+            if instrument.market == "inverse" and row.get("contractType") != "InversePerpetual":
                 raise ValueError("Only inverse perpetual contracts are supported")
             lot, price = row["lotSizeFilter"], row["priceFilter"]
             leverage = row.get("leverageFilter", {})
             def positive(value):
                 n = Decimal(str(value))
                 return n if n.is_finite() and n > 0 else None
-            if engine.stream_spec.market == "spot":
+            if instrument.market == "spot":
                 return dict(quantity_step=positive(lot["basePrecision"]),
                     min_quantity=positive(lot.get("minOrderQty") or lot["basePrecision"]),
                     min_notional=positive(lot.get("minOrderAmt") or 0) or Decimal(0),
@@ -658,6 +663,31 @@ async def instrument_limits(request, engine):
                 leverage_step=positive(leverage["leverageStep"]))
         except (ProviderError, KeyError, ValueError, ArithmeticError, StopIteration, TypeError) as exc:
             raise HTTPException(502, "Current instrument specification unavailable") from exc
+
+
+@app.get("/api/market/instrument-specification")
+async def instrument_specification(request: Request, exchange: Exchange, market: str,
+                                   symbol: str=Query(min_length=1,max_length=128)):
+    try:
+        instrument=InstrumentKey(exchange=exchange,market=market,symbol=symbol)
+        if not re.fullmatch(r"[A-Z0-9_.-]+",instrument.symbol):
+            raise ValueError("Invalid instrument symbol")
+    except ValueError as exc:
+        raise HTTPException(422,"Unsupported instrument") from exc
+    raw=await current_instrument_limits(request,instrument)
+    # Futures use contract guarantee margin in Backtest, not exchange leverage.
+    if instrument.market=="futures":
+        raw={**raw,"max_leverage":Decimal(1)}
+    fields={k:v for k,v in raw.items() if v is not None}
+    try:
+        if not all(k in fields for k in ("price_step","quantity_step","min_quantity","max_leverage")):
+            raise ValueError("Missing essential instrument limits")
+        config=AccountConfig.model_validate(fields)
+        validate_account_settings(instrument,config)
+    except ValueError as exc:
+        raise HTTPException(502,"Incomplete or unsupported current specification") from exc
+    return {"instrument":instrument.model_dump(mode="json"),"observed_at":datetime.now(UTC),
+            "source":"current_exchange","fields":{k:str(v) for k,v in fields.items()}}
 
 
 @app.get("/api/replay/{session_id}/trading/specification")

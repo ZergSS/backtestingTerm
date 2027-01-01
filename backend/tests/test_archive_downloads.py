@@ -114,7 +114,7 @@ def test_retry_failure_resume_from_checkpoint(tmp_path):
             failed = await run_one(store, archive, failing)
             assert failed["status"] == "failed" and failed["processed_days"] == 1
             assert failed["error"] == "temporary exchange outage"
-            assert called == [START, START+timedelta(days=1), START+timedelta(days=1)]
+            assert called == [START]+[START+timedelta(days=1)]*3
             await store.resume(job["id"])
             called.clear()
             async def healthy(key):
@@ -318,7 +318,7 @@ def test_day_timeout_bounded_and_cancelled(tmp_path):
             await asyncio.wait_for(service.execute(row), 2)
             result = await store.get(job["id"])
             assert result["status"] == "failed" and result["processed_days"] == 0
-            assert "timed out" in result["error"] and len(stopped) == 2
+            assert "timed out" in result["error"] and len(stopped) == 3
         finally:
             await engine.dispose()
     asyncio.run(run())
