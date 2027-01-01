@@ -27,6 +27,7 @@ from decimal import Decimal
 from app.cache.candles import CandleCache
 from app.cache.parquet import ParquetCache
 from app.market_data.loader import HistoryLoader
+from app.market_data.archive import ArchiveStore
 from app.models.market import Exchange, Timeframe
 from app.providers.base import ProviderError
 from app.providers.bybit import BybitProvider
@@ -59,6 +60,8 @@ async def lifespan(app: FastAPI):
     app.state.history = HistoryLoader(
         CandleCache(), disk=ParquetCache(directory) if directory else None,
     )
+    archive_directory = os.getenv("HISTORY_ARCHIVE_DIR")
+    app.state.market_archive = ArchiveStore(app.state.db, archive_directory) if archive_directory else None
     app.state.strategy_service = StrategyService(
         StrategyStore(app.state.db), lambda body: prepare_strategy_run(app, body),
         broker_socket=os.getenv("STRATEGY_BROKER_SOCKET"),

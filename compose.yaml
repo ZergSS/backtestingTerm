@@ -81,6 +81,7 @@ services:
     environment:
       PYTHON_PROJECTS_URL: http://python-projects:8000
       HISTORY_CACHE_DIR: /var/cache/history
+      HISTORY_ARCHIVE_DIR: /var/lib/market-archive
       STRATEGY_BROKER_SOCKET: /run/strategy-broker/runner.sock
       STRATEGY_MANAGER_SOCKET: /run/strategy-broker/manager.sock
       MOEX_CA_BUNDLE: ${MOEX_CA_BUNDLE:-}
@@ -101,6 +102,7 @@ services:
       - ./certs:/run/moex-certs:ro
       - ./certs:/run/bybit-certs:ro
       - history_cache:/var/cache/history
+      - market_archive:/var/lib/market-archive
       - strategy_runner_state:/run/strategy-broker:ro
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8005}:8000"
@@ -119,6 +121,7 @@ services:
 volumes:
   pgdata:
   history_cache:
+  market_archive:
   strategy_runner_state:
   python_projects:
   python_toolchains:

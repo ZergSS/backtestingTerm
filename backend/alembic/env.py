@@ -4,10 +4,11 @@ from alembic import context
 from sqlalchemy.ext.asyncio import create_async_engine
 from app.config import Settings
 from app.strategies.store import metadata
+from app.market_data.archive import metadata as archive_metadata
 
 
 def migrate(connection):
-    context.configure(connection=connection,target_metadata=metadata)
+    context.configure(connection=connection,target_metadata=[metadata, archive_metadata])
     with context.begin_transaction():
         context.run_migrations()
 
@@ -22,7 +23,7 @@ async def online():
 
 
 if context.is_offline_mode():
-    context.configure(url=Settings().database_url,target_metadata=metadata,
+    context.configure(url=Settings().database_url,target_metadata=[metadata, archive_metadata],
                       literal_binds=True,dialect_opts={"paramstyle":"named"})
     with context.begin_transaction():
         context.run_migrations()
