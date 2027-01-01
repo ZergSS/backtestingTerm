@@ -166,3 +166,115 @@ def test_readiness_does_not_retry_incompatible_api():
             lambda r:httpx.Response(404))) as client:
         with pytest.raises(RuntimeError,match="HTTP 404"):
             wait_for_services(client,1)
+
+
+def test_replay_readiness_selects_only_required_services(monkeypatch):
+    from app.strategies.acceptance import wait_for_services
+    monkeypatch.setattr("app.strategies.acceptance.sleep", lambda _: None)
+    seen = []
+    def respond(r):
+        assert r.method == "GET"
+        seen.append(r.url.path)
+        if r.url.path == "/api/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if r.url.path == "/api/ready":
+            return httpx.Response(200, json={"status": "ready"})
+        assert r.url.path == "/api/strategies/capabilities"
+        return httpx.Response(200, json={"python_enabled": True,
+                                        "python_replay_enabled": seen.count(r.url.path) == 2})
+    with httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(respond)) as client:
+        wait_for_services(client, 1, require_python=False, require_projects=False)
+        assert seen == ["/api/health", "/api/ready"]
+        seen.clear()
+        wait_for_services(client, 1, require_projects=False, require_replay=True)
+    assert seen == ["/api/health", "/api/ready", "/api/strategies/capabilities"] * 2
+
+
+@pytest.mark.parametrize("engine, mismatch", [("sdk", False), ("sdk", True), ("backtesting", False)])
+def test_published_replay_acceptance_contract(engine, mismatch):
+    from app.strategies.acceptance import run_project_replay, scenario
+    payload = scenario("moex", date(2025, 12, 1), {"id": "a"*32, "revision": 1})
+    image = "sha256:" + "c"*64
+    command = {"action": "Submit", "target_id": "id", "accepted": True, "reason": None,
+               "parameters": {"request": {"side": "long"}}, "index": 0,
+               "time": "2025-12-01T00:01:00+00:00"}
+    report = {"metadata": {"warmup_bars": 10, "processed_bars": 20},
+              "account": {"final_equity": "1000", "final_cash": "1000", "closed_net_pnl": "0"},
+              "trades": [{}], "commands": [command]}
+    info = {"kind": "python", "image_id": image, "strategy_id": payload["strategy_id"],
+            "revision": 1, "warmup_bars": 10}
+    root = "/api/replay/temp"
+    processed = 0
+    active = False
+    deleted = False
+    def respond(r):
+        nonlocal processed, active, deleted
+        method, path = r.method, r.url.path
+        body = json.loads(r.content) if r.content else {}
+        def ok(data, code=200):
+            return httpx.Response(code, json=data)
+        def state():
+            return {"strategy_active": active, "strategy_attachment": info,
+                    "strategy_processed_bars": processed, "strategy_error": None}
+        if (method, path) == ("POST", "/api/replay"):
+            assert body == {**payload["instrument"], "timeframe": "1m",
+                            "start": payload["start"], "end": payload["end"]}
+            return ok({"id": "temp"})
+        if (method, path) == ("POST", root + "/strategy"):
+            assert body == {k: payload[k] for k in ("strategy_id", "revision", "config")} | {"warmup_days": 1}
+            if engine == "backtesting":
+                return ok({"detail": "Backtest only"}, 422)
+            active = True
+            return ok({"state": state()})
+        if (method, path) == ("POST", root + "/command"):
+            assert active
+            if body["action"] == "seek":
+                processed = 20 if body["position"] == payload["end"] else 10
+            else:
+                assert body == {"action": "timeframe", "timeframe": "15m"}
+            return ok(state())
+        if (method, path) == ("GET", root + "/trading"):
+            assert processed == 20
+            return ok({"equity": 1000, "cash": 1000, "realized_pnl": 0, "trade_count": 1})
+        if (method, path) == ("GET", root + "/strategy/diagnostics"):
+            if not active:
+                return ok({"detail": "No active strategy"}, 409)
+            return ok({"kind": "python", "diagnostics_error": None,
+                       "events": {"truncated": False, "rows": [
+                           {"kind": "command", **command, "accepted": not mismatch}, {"kind": "exit"}]}})
+        if (method, path) == ("POST", root + "/trading/orders"):
+            assert active
+            return ok({}, 409)
+        if (method, path) == ("DELETE", root + "/trading/account"):
+            active = False
+            return ok({})
+        if (method, path) == ("GET", root):
+            return ok({"state": state()})
+        if (method, path) == ("DELETE", root):
+            deleted = True
+            return ok({})
+        raise AssertionError((method, path))
+    with httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(respond)) as client:
+        if mismatch:
+            with pytest.raises(RuntimeError, match="SDK journal command differs"):
+                run_project_replay(client, payload, engine, image, report)
+        else:
+            run_project_replay(client, payload, engine, image, report)
+            assert not active
+    assert deleted
+
+
+def test_replay_matrix_cli_waits_before_all_four_checks(monkeypatch):
+    from benchmarks import replay_visual_api_smoke as smoke
+    seen = []
+    def ready(client, timeout, **kwargs):
+        assert kwargs == {"require_python": True, "require_projects": False, "require_replay": True}
+        seen.append("ready")
+    def check(client, exchange, day, timeout, kind):
+        assert day == date(2025, 12, 1)
+        seen.append((kind, exchange))
+    monkeypatch.setattr(smoke, "wait_for_services", ready)
+    monkeypatch.setattr(smoke, "check", check)
+    monkeypatch.setattr("sys.argv", ["smoke", "--kind", "both", "--exchange", "both"])
+    smoke.main()
+    assert seen == ["ready", ("visual", "moex"), ("visual", "bybit"), ("python", "moex"), ("python", "bybit")]

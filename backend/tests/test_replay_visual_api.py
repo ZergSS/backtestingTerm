@@ -166,6 +166,38 @@ class ReplayVisualAPI(IsolatedAsyncioTestCase):
         self.assertEqual(len(self.engine.equity_history), 1)
         self.assertEqual(self.engine.strategy_execution.processed_bars, 0)
 
+    async def test_published_project_rejected_before_broker_for_native_or_wrong_profile(self):
+        from unittest.mock import patch
+        from app.project_snapshot import strategy_wrapper
+        self.session()
+        common = dict(kind="python", name="Published", environment_image="sha256:"+"a"*64,
+                      project_snapshot="b"*64, project_module="strategy", project_class="MyStrategy",
+                      source=strategy_wrapper("strategy", "MyStrategy"))
+        native = await self.store.create(PythonDraft(**common, engine="backtesting"))
+        sdk = await self.store.create(PythonDraft(**common, engine="sdk"))
+        profile = SimpleNamespace(image_id=common["environment_image"], project_sha=common["project_snapshot"],
+                                  project_module="strategy", project_class="MyStrategy", engine="sdk")
+        self.api.state.strategy_service.environments = lambda: [profile]
+        with patch("app.main.replay_python_available", return_value=True), \
+             patch("app.main.ReplayPythonRuntime") as runtime:
+            response = await self.attach(strategy_id=native["id"])
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertIn("Backtest only", response.text)
+            for attr, wrong in (("project_sha", "c"*64), ("project_module", "different"),
+                                ("project_class", "Different"), ("engine", "backtesting"),
+                                ("image_id", "sha256:"+"d"*64)):
+                with self.subTest(field=attr):
+                    previous = getattr(profile, attr)
+                    setattr(profile, attr, wrong)
+                    response = await self.attach(strategy_id=sdk["id"])
+                    self.assertEqual(response.status_code, 409, response.text)
+                    setattr(profile, attr, previous)
+            runtime.assert_not_called()
+        self.assertIsNone(self.engine.trading)
+        self.assertIsNone(self.engine.remote_runtime)
+        self.assertIsNone(self.engine.strategy_attachment)
+        self.assertEqual((await self.client.delete(self.url)).status_code, 200)
+
     async def test_sdk_persistent_remote_and_cleanup(self):
         from pathlib import Path
         from time import monotonic

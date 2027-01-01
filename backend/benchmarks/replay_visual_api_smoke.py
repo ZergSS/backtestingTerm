@@ -9,6 +9,8 @@ from uuid import uuid4
 
 import httpx
 
+from app.strategies.acceptance import wait_for_services
+
 EXAMPLES = Path(__file__).resolve().parents[1] / "strategy_examples"
 
 
@@ -88,6 +90,7 @@ class RoundTrip(SignalStrategy):
         account = call("GET", path + "/trading")
         diag = call("GET", path + "/strategy/diagnostics", params={"as_of":end.isoformat(),"limit":1000})
         events = diag["events"]["rows"]
+        assert not diag["diagnostics_error"], diag["diagnostics_error"]
         assert not diag["events"]["truncated"], "Smoke event count exceeds diagnostic page"
         assert len([e for e in events if e["kind"]=="exit"]) == len(expected["trades"])
         assert len([e for e in events if e["kind"]=="command"]) == len(expected["commands"])
@@ -125,14 +128,20 @@ def main():
     parser.add_argument("--base-url", default="http://127.0.0.1:8005")
     parser.add_argument("--exchange", choices=("both", "moex", "bybit"), default="both")
     parser.add_argument("--date", type=date.fromisoformat, default=date(2025, 12, 1))
-    parser.add_argument("--kind", choices=("visual", "python"), default="visual")
+    parser.add_argument("--kind", choices=("visual", "python", "both"), default="visual")
     parser.add_argument("--timeout", type=float, default=300)
     args = parser.parse_args()
     if args.date >= datetime.now(UTC).date() or args.timeout <= 0:
         parser.error("Choose a completed UTC day and positive timeout")
-    with httpx.Client(base_url=args.base_url, timeout=120) as client:
-        for exchange in ("moex", "bybit") if args.exchange == "both" else (args.exchange,):
-            check(client, exchange, args.date, args.timeout, args.kind)
+    with httpx.Client(base_url=args.base_url, timeout=120, trust_env=False) as client:
+        python = args.kind in ("python","both")
+        wait_for_services(client,min(args.timeout,60),require_python=python,
+                          require_projects=False,require_replay=python)
+        print("PASS: Replay services ready",flush=True)
+        for kind in ("visual","python") if args.kind == "both" else (args.kind,):
+            for exchange in ("moex","bybit") if args.exchange == "both" else (args.exchange,):
+                check(client,exchange,args.date,args.timeout,kind)
+        print("PASS: requested Replay acceptance matrix; no real orders",flush=True)
 
 
 if __name__ == "__main__":

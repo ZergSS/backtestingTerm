@@ -1,8 +1,9 @@
-"""v0.9.0 local acceptance via the deployed API; only synthetic strategies, no real orders."""
+"""Local release acceptance via the deployed API; only synthetic strategies, no real orders."""
 import argparse
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from hashlib import sha256
+from math import isclose
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -86,17 +87,22 @@ def call(client, method, path, *, status=None, **kwargs):
 
 
 
-def wait_for_services(client, timeout):
+def wait_for_services(client, timeout, *, require_python=True, require_projects=True, require_replay=False):
     """Retry read-only probes during Compose startup, never retry project creation."""
     deadline=monotonic()+timeout
     previous=None
     last="No readiness response"
-    probes=(
+    probes=[
         ("/api/health",lambda data:data.get("status")=="ok","Backend unavailable"),
         ("/api/ready",lambda data:data.get("status")=="ready","Database unavailable"),
-        ("/api/strategies/capabilities",lambda data:data.get("python_enabled") is True,"Broker unavailable"),
-        (PROJECTS,lambda data:True,"Python project service unavailable"),
-    )
+    ]
+    if require_python or require_replay:
+        probes.append(("/api/strategies/capabilities",
+                       lambda data:(not require_python or data.get("python_enabled") is True)
+                                   and (not require_replay or data.get("python_replay_enabled") is True),
+                       "Python broker or Replay broker unavailable"))
+    if require_projects:
+        probes.append((PROJECTS,lambda data:True,"Python project service unavailable"))
     while monotonic()<deadline:
         for path,check,message in probes:
             remaining=deadline-monotonic()
@@ -199,6 +205,74 @@ def run_backtest(client, payload, engine, snapshot, image, timeout):
         require(bool(response.content) and "text/csv" in response.headers.get("content-type",""), "Missing CSV "+kind)
     print(f"PASS: {engine}, {len(report['trades'])} virtual trade(s), equity={report['account']['final_equity']}, input={meta['input_id']}", flush=True)
     return report
+
+
+def run_project_replay(client, payload, engine, image, report):
+    """Acceptance of the published immutable multi-file SDK image, not editor source.
+    The same saved native project must be refused by the incremental engine.
+    """
+    base = {key: payload[key] for key in ("strategy_id","revision","config")}
+    body = {**base, "warmup_days": 1}
+    start, end = datetime.fromisoformat(payload["start"]), datetime.fromisoformat(payload["end"])
+    replay = call(client,"POST","/api/replay",json={**payload["instrument"],"timeframe":"1m",
+                      "start":payload["start"],"end":payload["end"]},timeout=120).json()
+    path = "/api/replay/"+replay["id"]
+    try:
+        if engine == "backtesting":
+            denied = client.post(path+"/strategy",json=body,timeout=120)
+            require(denied.status_code == 422 and "Backtest only" in denied.text,
+                    "Native project must be explicitly refused for Replay")
+            require(not call(client,"GET",path).json()["state"]["strategy_active"],
+                    "Native rejection left an active account")
+            print("PASS: native Backtesting.py remains Backtest-only; no Replay account created",flush=True)
+            return
+        state = call(client,"POST",path+"/strategy",json=body,timeout=120).json()["state"]
+        info = state["strategy_attachment"]
+        require(info["kind"]=="python" and info["image_id"]==image
+                and info["strategy_id"]==base["strategy_id"] and info["revision"]==base["revision"],
+                "Replay did not attach the published SDK revision/image")
+        meta = report["metadata"]
+        require(info["warmup_bars"]==meta["warmup_bars"] and state["strategy_processed_bars"]==0,
+                "Replay warmup or initial cursor differs")
+        state = call(client,"POST",path+"/command",json={"action":"seek",
+                     "position":(start+(end-start)/2).isoformat()},timeout=120).json()
+        processed=state["strategy_processed_bars"]
+        require(processed>0 and not state["strategy_error"],"SDK Replay did not advance")
+        retry=call(client,"POST",path+"/strategy",json=body,timeout=120).json()["state"]
+        require(retry["strategy_processed_bars"]==processed and retry["strategy_attachment"]==info,
+                "Attachment retry changed the SDK instance")
+        changed=call(client,"POST",path+"/command",json={"action":"timeframe","timeframe":"15m"},timeout=120).json()
+        require(changed["strategy_processed_bars"]==processed and changed["strategy_attachment"]==info,
+                "Chart timeframe changed SDK state")
+        state=call(client,"POST",path+"/command",json={"action":"seek","position":end.isoformat()},timeout=120).json()
+        require(not state["strategy_error"] and state["strategy_processed_bars"]==meta["processed_bars"],
+                "Published SDK Replay did not finish")
+        account=call(client,"GET",path+"/trading").json()
+        for key,expected in (("equity","final_equity"),("cash","final_cash"),("realized_pnl","closed_net_pnl")):
+            require(isclose(float(account[key]),float(report["account"][expected]),rel_tol=1e-12,abs_tol=1e-9),
+                    "Published SDK Replay account differs: "+key)
+        require(account["trade_count"]==len(report["trades"])>0,"SDK Replay trades differ")
+        diagnostics=call(client,"GET",path+"/strategy/diagnostics",params={"as_of":end.isoformat(),"limit":1000}).json()
+        require(diagnostics["kind"]=="python" and not diagnostics["diagnostics_error"]
+                and not diagnostics["events"]["truncated"],"SDK diagnostics unavailable or truncated")
+        events=diagnostics["events"]["rows"]
+        commands=[event for event in events if event["kind"]=="command"]
+        require(len(commands)==len(report["commands"]),"SDK command count differs")
+        for observed,expected in zip(commands,report["commands"],strict=True):
+            require(all(observed[k]==expected[k] for k in ("action","target_id","accepted","reason","parameters","index"))
+                    and datetime.fromisoformat(observed["time"])==datetime.fromisoformat(expected["time"]),
+                    "SDK journal command differs")
+        require(len([e for e in events if e["kind"]=="exit"])==len(report["trades"]),"SDK exits differ")
+        require(client.post(path+"/trading/orders",json={"side":"long","margin":"10"}).status_code==409,
+                "Manual order accepted during automatic Replay")
+        call(client,"DELETE",path+"/trading/account")
+        require(not call(client,"GET",path).json()["state"]["strategy_active"],"SDK account reset failed")
+        require(client.get(path+"/strategy/diagnostics",params={"as_of":end.isoformat()}).status_code==409,
+                "SDK diagnostics survived account reset")
+        print(f"PASS: published SDK project Replay, immutable image, timeframe, exact commands, "
+              f"virtual trades={account['trade_count']}, equity={account['equity']}; reset",flush=True)
+    finally:
+        call(client,"DELETE",path)
 
 
 def run_optimization(client,payload,engine,timeout,repeat=False, native=False):
@@ -405,10 +479,10 @@ def run_saved_candidate(client,payload,engine,timeout):
     print(f"PASS: {engine} 2x2 heatmap data; saved v{saved['revision']}; original unchanged; ordinary Backtest identical",flush=True)
 
 
-def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False, walk_forward=False, save_candidate=False):
+def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False, walk_forward=False, save_candidate=False, replay=False):
     name = name or PREFIX + uuid4().hex[:8]
     root = PROJECTS + "/" + name
-    wait_for_services(client,min(timeout,60))
+    wait_for_services(client,min(timeout,60),require_replay=replay)
     print("PASS: backend, PostgreSQL, project service and broker availability", flush=True)
     print(f"Acceptance project (retained): {name}", flush=True)
 
@@ -454,6 +528,8 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
             again=run_backtest(client,payload,engine,snapshot,tested["image_id"],timeout)
             require(report==again, "Repeated report differs for "+engine)
             print(f"PASS: {engine} identical repeated report",flush=True)
+        if replay:
+            run_project_replay(client,payload,engine,tested["image_id"],report)
         if optimize:
             run_optimization(client,payload,engine,timeout,repeat)
         if native_optimize and engine=="backtesting":
@@ -493,11 +569,12 @@ def main():
     parser.add_argument("--holdout",action="store_true",help="Verify independent In-Sample / Out-of-Sample segments for all engines")
     parser.add_argument("--walk-forward",action="store_true",help="Verify two Walk-Forward windows and exact segment replays for all engines")
     parser.add_argument("--save-candidate",action="store_true",help="Verify two-axis grid, immutable candidate revision and ordinary Backtest for all engines")
+    parser.add_argument("--replay",action="store_true",help="Verify published SDK project Replay and native rejection")
     args=parser.parse_args()
     if not 1<=args.port<=65535 or not 1<=args.timeout<=3600 or args.date>=datetime.now(UTC).date():
         parser.error("Choose valid port, timeout and a completed UTC day")
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}",timeout=45,trust_env=False) as client:
-        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout,walk_forward=args.walk_forward,save_candidate=args.save_candidate)
+        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout,walk_forward=args.walk_forward,save_candidate=args.save_candidate,replay=args.replay)
 
 
 if __name__=="__main__":
