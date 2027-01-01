@@ -17,7 +17,7 @@ from app.strategies.isolated.native_host import run_native, NativeRun, optimize_
 from app.strategies.isolated.protocol import SandboxError
 from app.strategies.models import PythonDraft
 from app.strategies.optimization import (OptimizationResult, PythonOptimizationSpec,
-                                         Trial, HoldoutResult, WalkForwardResult, NativeOptimizationSummary, split_inputs, complete_holdout, rank_trials, score_trial,
+                                         Trial, HoldoutResult, WalkForwardResult, NativeOptimizationSummary, split_inputs, complete_holdout, rank_trials, score_trial, pareto_front,
                                          CandidateScenario, candidate_inputs, candidate_timeframe, has_scenario_axes, validate_scenario_plan)
 
 MAX_PYTHON_BAR_EVALUATIONS = 2_000_000
@@ -32,6 +32,7 @@ class PythonOptimizationResult(FrozenModel):
     spec: PythonOptimizationSpec
     trials: tuple[Trial, ...]
     ranking: tuple[int, ...]
+    pareto_front: tuple[int, ...] = ()
     native_result: NativeOptimizationSummary | None = None
     holdout: HoldoutResult | None = None
     walk_forward_result: WalkForwardResult | None = None
@@ -76,9 +77,11 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
     if spec.walk_forward is not None:
         from app.strategies.walk_forward import optimize_walk_forward
         return optimize_walk_forward(inputs,definition,spec,broker_socket=broker_socket,cancelled=cancelled,progress=progress)
-    indices=spec.indices()
-    if tuple(t.index for t in resume_trials)!=indices[:len(resume_trials)] or any(
-            t.values!=spec.values_at(t.index) for t in resume_trials):
+    adaptive=spec.method=="tpe"
+    indices=spec.indices() if not adaptive else None
+    if (len(resume_trials)>spec.trial_count or len({t.index for t in resume_trials})!=len(resume_trials)
+            or (not adaptive and tuple(t.index for t in resume_trials)!=indices[:len(resume_trials)])
+            or any(t.values!=spec.values_at(t.index) for t in resume_trials)):
         raise ValueError("Saved candidates do not match optimization plan")
     if resume_trials and (resume_identity is None or resume_identity.get("input_id")!=(base_input_id if scenario_axes else inputs.input_id)
                           or resume_identity.get("format")!=1):
@@ -93,12 +96,12 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
     native=spec.optimizer=="native"
     if native and definition.engine!="backtesting":
         raise ValueError("Backtest.optimize requires a Backtesting.py project")
-    evaluations=2*len(indices)+1 if native else len(indices)
+    evaluations=2*spec.trial_count+1 if native else spec.trial_count
     full=inputs
     validation=None
     if spec.holdout_start is not None:
         inputs,validation=split_inputs(full,spec.holdout_start)
-    total=len(indices)+int(validation is not None)
+    total=spec.trial_count+int(validation is not None)
     budget = spec.research_budget
     max_evaluations = budget.bar_evaluations if budget is not None else MAX_PYTHON_BAR_EVALUATIONS
     if len(inputs.dataset.candles)*evaluations+(len(validation.dataset.candles) if validation else 0)>max_evaluations:
@@ -109,6 +112,8 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
         deadline = started+seconds-elapsed_ms/1000 if seconds else float("inf")
     identity=resume_identity
     workers=min(spec.parallel_workers, worker_limit if worker_limit is not None else spec.parallel_workers)
+    if adaptive and workers!=1:
+        raise ValueError("Reproducible TPE requires one worker")
     if not 1 <= workers <= 8:
         raise ValueError("Invalid research worker limit")
     stop_workers=Event()
@@ -195,7 +200,25 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
         if pause_requested and pause_requested():
             raise ResearchPaused()
 
-    remaining_indices=indices[len(trials):]
+    if adaptive:
+        from app.strategies.tpe import TPEPlanner
+        planner=TPEPlanner(spec)
+        # Replay every completed ask/tell transition in order, including
+        # rejected proposals. Pause/restart never re-executes saved trials.
+        def replay_check():
+            if cancelled and cancelled():
+                raise BacktestCancelled()
+            if pause_requested and pause_requested():
+                raise ResearchPaused()
+        planner.restore(resume_trials,replay_check)
+        for _ in range(len(trials),spec.trial_count):
+            before_batch()
+            index=planner.ask(before_batch)
+            trial,current=evaluate(inputs,index)
+            paused=commit((planner.tell(trial),current))
+            if paused or (pause_requested and pause_requested()):
+                raise ResearchPaused()
+    remaining_indices=indices[len(trials):] if indices is not None else ()
     if workers==1:
         for index in remaining_indices:
             before_batch()
@@ -238,4 +261,5 @@ def optimize_python(inputs, definition: PythonDraft, spec: PythonOptimizationSpe
         holdout=complete_holdout(full,validation,ranking,lambda segment,index:evaluate(segment,index,holdout_observer)[0],check)
         if progress: progress(total,total)
     return PythonOptimizationResult(input_id=inputs.input_id,template=definition,spec=spec,
-                                    trials=tuple(trials),ranking=ranking,native_result=native_result,holdout=holdout)
+                                    trials=tuple(trials),ranking=ranking,native_result=native_result,holdout=holdout,
+                                    pareto_front=pareto_front(spec,trials))

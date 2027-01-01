@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC, timedelta
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from math import prod
+from itertools import groupby
 from random import Random
 from typing import Annotated, Callable, Literal
 
@@ -143,8 +144,15 @@ class WalkForwardSpec(FrozenModel):
                      for i in range(count))
 
 
+class TPEConfig(FrozenModel):
+    # The proposal algorithm and package version are part of the frozen plan.
+    version: Literal["4.6.0"] = "4.6.0"
+    algorithm: Literal["1"] = "1"
+    startup_trials: int = Field(default=10,ge=1,le=100,strict=True)
+
+
 class OptimizationSpec(FrozenModel):
-    method: Literal["grid", "random"] = "grid"
+    method: Literal["grid", "random", "tpe"] = "grid"
     objective: Objective = "return_pct"
     axes: tuple[ParameterAxis, ...] = Field(min_length=1, max_length=8)
     max_trials: int = Field(default=MAX_TRIALS, ge=1, le=MAX_TRIALS, strict=True)
@@ -152,6 +160,8 @@ class OptimizationSpec(FrozenModel):
     min_trades: int = Field(default=1, ge=0, le=1_000_000, strict=True)
     holdout_start: AwareDatetime | None = None
     walk_forward: WalkForwardSpec | None = None
+    tpe: TPEConfig | None = None
+    pareto: bool = Field(default=False,strict=True)
 
     @field_validator("holdout_start")
     @classmethod
@@ -160,6 +170,12 @@ class OptimizationSpec(FrozenModel):
 
     @model_validator(mode="after")
     def check_space(self):
+        if (self.method=="tpe") != (self.tpe is not None):
+            raise ValueError("Explicit pinned TPE configuration is required only for TPE")
+        if (self.method=="tpe" or self.pareto) and (self.holdout_start is not None or self.walk_forward is not None):
+            raise ValueError("TPE and Pareto require independent In-Sample trials")
+        if self.pareto and self.objective!="return_pct":
+            raise ValueError("Pareto uses return_pct as the primary display objective")
         if self.holdout_start is not None and self.walk_forward is not None:
             raise ValueError("Holdout and Walk-Forward are mutually exclusive")
         if has_scenario_axes(self) and (self.holdout_start is not None or self.walk_forward is not None):
@@ -168,14 +184,20 @@ class OptimizationSpec(FrozenModel):
         if len(set(targets)) != len(targets):
             raise ValueError("Duplicate optimization target")
         if self.method == "grid" and self.cardinality > self.max_trials:
-            raise ValueError("Grid exceeds max_trials; reduce the space or use random search")
+            raise ValueError("Grid exceeds max_trials; reduce the space or use Random/TPE search")
         return self
 
     @property
     def cardinality(self) -> int:
         return prod(len(axis.values) for axis in self.axes)
 
+    @property
+    def trial_count(self) -> int:
+        return min(self.cardinality,self.max_trials)
+
     def indices(self) -> tuple[int, ...]:
+        if self.method=="tpe":
+            raise ValueError("Adaptive TPE indices depend on previous trials")
         if self.method == "grid" or self.cardinality <= self.max_trials:
             return tuple(range(self.cardinality))
         # Sample unique mixed-radix indices without materializing the Cartesian product.
@@ -246,10 +268,14 @@ class PythonOptimizationSpec(OptimizationSpec):
 
     @model_validator(mode="after")
     def check_native_mode(self):
+        if self.method=="tpe" and self.parallel_workers!=1:
+            raise ValueError("Reproducible TPE requires one worker")
+        if self.optimizer=="native" and (self.method=="tpe" or self.pareto):
+            raise ValueError("TPE and Pareto require platform optimizer")
         if self.parallel_workers > 1 and (self.optimizer != "platform" or self.walk_forward is not None or self.holdout_start is not None):
             raise ValueError("Parallel trials require platform Grid/Random without holdout or Walk-Forward")
         if self.research_budget is not None and (self.optimizer != "platform" or self.walk_forward is not None):
-            raise ValueError("Extended research budget is available for platform Grid/Random without Walk-Forward")
+            raise ValueError("Extended research budget is available for platform optimization without Walk-Forward")
         if self.research_budget is None and self.max_trials > MAX_PYTHON_TRIALS:
             raise ValueError("More than 32 trials requires an explicit extended research budget")
         if self.optimizer=="native" and has_scenario_axes(self):
@@ -267,6 +293,12 @@ class PythonOptimizationSpec(OptimizationSpec):
                 for axis, value in zip(self.axes, self.values_at(index), strict=True) if axis.scope=="strategy"}
 
 
+class SamplingTrace(FrozenModel):
+    proposal_number: int = Field(ge=0)
+    duplicate_attempts: int = Field(ge=0,le=8)
+    fallback: bool
+
+
 class Trial(FrozenModel):
     index: int
     values: tuple[Decimal, ...]
@@ -282,6 +314,7 @@ class Trial(FrozenModel):
     max_drawdown_pct: Decimal | None = None
     reason: str | None = None
     scenario: CandidateScenario | None = None
+    sampling: SamplingTrace | None = None
 
 
 class HoldoutResult(FrozenModel):
@@ -361,7 +394,8 @@ class OptimizationResult(FrozenModel):
     template: VisualStrategyDefinition
     spec: OptimizationSpec
     trials: tuple[Trial, ...]
-    ranking: tuple[int, ...]  # Candidate indices, best first; no invalid/unranked trials.
+    ranking: tuple[int, ...]  # Primary scalar ranking, separate from the Pareto front.
+    pareto_front: tuple[int, ...] = ()
     holdout: HoldoutResult | None = None
     walk_forward_result: WalkForwardResult | None = None
 
@@ -457,22 +491,31 @@ def optimize_visual(inputs: BacktestInput, template: VisualStrategyDefinition,
     template = VisualStrategyDefinition.model_validate_json(template.model_dump_json())
     validate_targets(template, spec)
     validate_scenario_plan(spec,inputs.dataset.instrument,inputs.account_config())
-    indices = spec.indices()
+    indices = spec.indices() if spec.method!="tpe" else None
     full=inputs
     validation=None
     if spec.holdout_start is not None:
         inputs,validation=split_inputs(full,spec.holdout_start)
-    total=len(indices)+int(validation is not None)
-    evaluations=len(inputs.dataset.candles)*len(indices)+(len(validation.dataset.candles) if validation else 0)
+    total=spec.trial_count+int(validation is not None)
+    evaluations=len(inputs.dataset.candles)*spec.trial_count+(len(validation.dataset.candles) if validation else 0)
     if evaluations > MAX_BAR_EVALUATIONS:
         raise ValueError("Optimization exceeds candle-evaluation budget")
     trials = []
     if progress:
         progress(0, total)
-    for index in indices:
+    planner=None
+    if spec.method=="tpe":
+        from app.strategies.tpe import TPEPlanner
+        planner=TPEPlanner(spec)
+    def check():
         if cancelled and cancelled():
             raise BacktestCancelled()
-        trials.append(_trial(inputs, template, spec, index, cancelled))
+    for ordinal in range(spec.trial_count):
+        check()
+        index=planner.ask(check) if planner else indices[ordinal]
+        trial=_trial(inputs,template,spec,index,cancelled)
+        if planner: trial=planner.tell(trial)
+        trials.append(trial)
         if progress:
             progress(len(trials), total)
     if cancelled and cancelled():
@@ -484,7 +527,7 @@ def optimize_visual(inputs: BacktestInput, template: VisualStrategyDefinition,
             lambda segment,index:_trial(segment,template,spec,index,cancelled,holdout_observer),cancelled)
         if progress: progress(total,total)
     return OptimizationResult(input_id=inputs.input_id, template=template, spec=spec,
-                              trials=tuple(trials), ranking=ranking,holdout=holdout)
+                              trials=tuple(trials), ranking=ranking,holdout=holdout,pareto_front=pareto_front(spec,trials))
 
 
 def rank_trials(spec,trials):
@@ -493,3 +536,25 @@ def rank_trials(spec,trials):
     eligible.sort(key=lambda t: (t.score if spec.objective == "max_drawdown_pct"
                                  else t.score.copy_negate(), t.index))
     return tuple(t.index for t in eligible)
+
+
+def pareto_front(spec,trials):
+    """Exact Decimal nondominance: maximize return, minimize drawdown.
+    Equal coordinates are equivalent nondominated candidates, not duplicates.
+    O(n log n), independent of any binary-float sampler rounding.
+    """
+    if not spec.pareto:
+        return ()
+    eligible=[t for t in trials if t.status=="completed"
+              and t.return_pct is not None and t.return_pct.is_finite()
+              and t.max_drawdown_pct is not None and t.max_drawdown_pct.is_finite()]
+    eligible.sort(key=lambda t:(t.return_pct.copy_negate(),t.max_drawdown_pct,t.index))
+    front=[]
+    best_drawdown=None
+    for _,group in groupby(eligible,key=lambda t:t.return_pct):
+        rows=list(group)
+        lowest=rows[0].max_drawdown_pct
+        if best_drawdown is None or lowest<best_drawdown:
+            front.extend(t.index for t in rows if t.max_drawdown_pct==lowest)
+            best_drawdown=lowest
+    return tuple(front)

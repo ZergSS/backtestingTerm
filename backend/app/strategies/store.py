@@ -240,7 +240,7 @@ class StrategyStore:
                 resumable=(isinstance(optimization,PythonOptimizationSpec) and optimization.optimizer=="platform"
                            and optimization.walk_forward is None and optimization.holdout_start is None),
                 created_at=stamp,updated_at=stamp,cancel_requested=False,processed_bars=0,
-                total_bars=len(optimization.indices()) if optimization is not None else None))
+                total_bars=optimization.trial_count if optimization is not None else None))
         return await self.get_run(key,kind="optimization" if optimization is not None else "backtest")
 
     async def list_runs(self,strategy_id=None,limit=50,offset=0,*,kind="backtest"):

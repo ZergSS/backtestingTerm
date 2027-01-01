@@ -183,3 +183,14 @@ test('scenario timeframe labels, mixed axes and validation are consistent across
   assert.deepEqual(v.body.spec.axes[0].values,['5','60']);
   assert.equal(v.body.spec.axes[0].scope,'scenario');
 });
+
+test('TPE uses pinned configuration and bounded unique trial plan; Pareto requires return objective',()=>{
+  const axes=[axis('period','fast','5,6,7,8'),axis('period','slow','18,19,20,21')];
+  const options={method:'tpe',maxTrials:'4',tpeStartup:'2',seed:'12',pareto:true};
+  const plan=compileOptimization(definition,form(axes,options));
+  assert.equal(plan.trialCount,4);
+  assert.deepEqual(plan.spec.tpe,{version:'4.6.0',algorithm:'1',startup_trials:2});
+  assert.equal(plan.spec.pareto,true);
+  assert.throws(()=>compileOptimization(definition,form(axes,{...options,objective:'profit_factor'})),/Pareto/);
+  assert.throws(()=>compileOptimization(definition,form(axes,{...options,holdoutStart:'2025-12-01'})),/In-Sample/);
+});

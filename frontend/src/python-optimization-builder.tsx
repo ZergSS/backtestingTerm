@@ -23,14 +23,14 @@ export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dir
     <p className="sw-note">{draft.engine==="backtesting"?"Backtesting.py: имя числового параметра класса Strategy (например, period = 20).":"Python SDK: имя аргумента конструктора __init__(self, environment, period=20)."} Каждая комбинация выполняется в новом изолированном контейнере; исходный проект не изменяется.</p>
     <fieldset className="sw-opt-fieldset" disabled={locked||archived}>
       <div className="sw-fields">
-        {draft.engine==="backtesting"&&<label>Оптимизатор<select value={form.optimizer} onChange={e=>patch({optimizer:e.target.value as PythonOptimizationForm["optimizer"],method:"grid",extendedBudget:false,maxTrials:"16",parallelWorkers:"1"})}><option value="platform">ZergsTraidingView</option><option value="native">Backtest.optimize() · 0.6.6</option></select></label>}
-        <label>Метод<select value={form.method} onChange={e=>patch({method:e.target.value as Method})}><option value="grid">Полный перебор (Grid Search)</option>{form.optimizer!=="native"&&<option value="random">Случайный поиск (Random Search)</option>}</select></label>
-        <label>Целевая метрика<select value={form.objective} onChange={e=>patch({objective:e.target.value as Objective})}>{objectives.map(k=><option key={k} value={k}>{metricLabels[k]}</option>)}</select></label>
+        {draft.engine==="backtesting"&&<label>Оптимизатор<select value={form.optimizer} onChange={e=>patch({optimizer:e.target.value as PythonOptimizationForm["optimizer"],method:"grid",extendedBudget:false,maxTrials:"16",parallelWorkers:"1",pareto:false})}><option value="platform">ZergsTraidingView</option><option value="native">Backtest.optimize() · 0.6.6</option></select></label>}
+        <label>Метод<select value={form.method} onChange={e=>patch({method:e.target.value as Method,...(e.target.value==="tpe"?{holdoutStart:"",walkForward:undefined,parallelWorkers:"1"}:{})})}><option value="grid">Полный перебор (Grid Search)</option>{form.optimizer!=="native"&&<><option value="random">Случайный поиск (Random Search)</option><option value="tpe">Optuna TPE</option></>}</select></label>
+        <label>Целевая метрика<select value={form.objective} disabled={form.pareto} onChange={e=>patch({objective:e.target.value as Objective})}>{objectives.map(k=><option key={k} value={k}>{metricLabels[k]}</option>)}</select></label>
         <label>Лимит испытаний<input type="number" min={1} max={form.extendedBudget?MAX_EXTENDED_PYTHON_TRIALS:MAX_PYTHON_TRIALS} step={1} value={form.maxTrials} onChange={e=>patch({maxTrials:e.target.value})}/></label>
         <label>Мин. закрытых сделок<input type="number" min={0} max={1_000_000} step={1} value={form.minTrades} onChange={e=>patch({minTrades:e.target.value})}/></label>
-        {form.method==="random"&&<label>Случайное зерно (Seed)<input type="number" min={0} max={2**32-1} step={1} value={form.seed} onChange={e=>patch({seed:e.target.value})}/></label>}
+        {form.method!=="grid"&&<label>Случайное зерно (Seed)<input type="number" min={0} max={2**32-1} step={1} value={form.seed} onChange={e=>patch({seed:e.target.value})}/></label>}
       </div>
-      {form.optimizer==="platform"&&!form.walkForward&&!form.holdoutStart&&<div className="sw-fields">
+      {form.optimizer==="platform"&&form.method!=="tpe"&&!form.walkForward&&!form.holdoutStart&&<div className="sw-fields">
         <label>Одновременных испытаний<select value={form.parallelWorkers??"1"} onChange={e=>patch({parallelWorkers:e.target.value})}>{Array.from({length:parallelLimit},(_,i)=><option key={i+1} value={i+1}>{i+1}</option>)}</select></label>
         <p className="sw-note">Лимит брокера: {parallelLimit}. До {Number(form.parallelWorkers??1)} CPU и {256*Number(form.parallelWorkers??1)} МиБ RAM для sandbox; память backend и Docker отдельно.</p>
       </div>}
@@ -39,6 +39,9 @@ export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dir
         {form.extendedBudget&&<><label>Бюджет свечей × испытаний<input type="number" step={1} min={1} max={MAX_EXTENDED_PYTHON_BAR_EVALUATIONS} value={form.barBudget??""} onChange={e=>patch({barBudget:e.target.value})}/></label>
         <label>Общее время, мин. (0 — без общего лимита)<input type="number" step={1} min={0} max={MAX_EXTENDED_PYTHON_MINUTES} value={form.timeMinutes??""} onChange={e=>patch({timeMinutes:e.target.value})}/></label></>}
       </div>}
+      {form.method==="tpe"&&<div className="sw-fields"><label>Стартовых испытаний TPE<input type="number" min={1} max={100} value={form.tpeStartup??"10"} onChange={e=>patch({tpeStartup:e.target.value})}/></label><p className="sw-note">Optuna 4.6.0: последовательный адаптивный поиск, повторные комбинации не исполняются.</p></div>}
+      {form.optimizer==="platform"&&<label className="sw-check"><input type="checkbox" checked={!!form.pareto} onChange={e=>patch(e.target.checked?{pareto:true,objective:"return_pct",holdoutStart:"",walkForward:undefined}:{pareto:false})}/>Pareto: максимум доходности, минимум просадки</label>}
+      {(form.method==="tpe"||form.pareto)?<p className="sw-note">Режим In-Sample; проверку вне выборки выполняйте отдельно.</p>:<>
       <WalkForwardFields value={form.walkForward} onChange={walkForward=>patch({walkForward,holdoutStart:"",parallelWorkers:"1",...(walkForward?{extendedBudget:false,maxTrials:String(Math.min(Number(form.maxTrials)||16,MAX_PYTHON_TRIALS))}:{})})}/>
       {!form.walkForward&&<>      <div className="sw-fields">
         <label>Начало Out-of-Sample (UTC, необязательно)<input value={form.holdoutStart??""} onChange={e=>patch({holdoutStart:e.target.value,parallelWorkers:"1"})} placeholder="ГГГГ-ММ-ДД ЧЧ:ММ"/></label>
@@ -46,6 +49,7 @@ export function PythonOptimizationBuilder({draft,scenario,strategyId,version,dir
         <button type="button" className="secondary" disabled={!form.holdoutStart} onClick={()=>patch({holdoutStart:""})}>Только In-Sample</button>
       </div>
       {form.holdoutStart&&<p className="sw-note">Подбор до указанной даты. После неё — независимая проверка только победителя платформы, с новым счётом.</p>}
+</>}
 </>}
       <div className="sw-row"><h3>Параметры стратегии и сценария</h3><button type="button" className="secondary" disabled={form.axes.length>=MAX_AXES} onClick={()=>patch({axes:[...form.axes,newPythonAxis()]})}>+ Параметр</button></div>
       {form.axes.map((axis,i)=><div className="sw-opt-axis" key={i}>

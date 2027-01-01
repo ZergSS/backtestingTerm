@@ -11,7 +11,7 @@ import type {Definition,Draft,Scenario} from './strategy-model';
 
 const stateLabels:Record<string,string>={queued:'В очереди',preparing:'Загрузка истории',running:'Расчёт',reporting:'Отчёт',completed:'Готово',failed:'Ошибка',cancelled:'Отменён',paused:'Пауза'};
 const trialLabels:Record<Trial['status'],string>={completed:'Готово',invalid:'Недопустимый',unranked:'Вне рейтинга'};
-const methodLabels={grid:'Полный перебор (Grid Search)',random:'Случайный поиск (Random Search)'};
+const methodLabels={grid:'Полный перебор (Grid Search)',random:'Случайный поиск (Random Search)',tpe:'Optuna TPE'};
 const metricColumns=['return_pct','net_profit','max_drawdown_pct','profit_factor','sharpe_ratio','trade_count','final_equity'] as const;
 const format=(v:string|number|null|undefined)=>v==null?'—':Number.isFinite(Number(v))?Number(v).toLocaleString('ru-RU',{maximumFractionDigits:8}):String(v);
 const when=(value:string)=>value.slice(0,16).replace('T',' ');
@@ -57,12 +57,15 @@ function Builder({definition,scenario,strategyId,version,dirty,archived,locked,o
   return <form className="sw-opt-builder" onSubmit={e=>{e.preventDefault();if(!locked&&plan)onLaunch(plan);}}>
     <fieldset disabled={locked||archived} className="sw-opt-fieldset">
       <div className="sw-fields">
-        <label>Метод<select value={form.method} onChange={e=>patch({method:e.target.value as Method})}>{Object.entries(methodLabels).map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label>
-        <label>Целевая метрика<select value={form.objective} onChange={e=>patch({objective:e.target.value as Objective})}>{objectives.map(key=><option key={key} value={key}>{metricLabels[key]}</option>)}</select></label>
+        <label>Метод<select value={form.method} onChange={e=>patch({method:e.target.value as Method,...(e.target.value==="tpe"?{holdoutStart:"",walkForward:undefined}:{})})}>{Object.entries(methodLabels).map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></label>
+        <label>Целевая метрика<select value={form.objective} disabled={form.pareto} onChange={e=>patch({objective:e.target.value as Objective})}>{objectives.map(key=><option key={key} value={key}>{metricLabels[key]}</option>)}</select></label>
         <label>Лимит испытаний<input type="number" min={1} max={128} step={1} value={form.maxTrials} onChange={e=>patch({maxTrials:e.target.value})}/></label>
         <label>Мин. закрытых сделок<input type="number" min={0} max={1_000_000} step={1} value={form.minTrades} onChange={e=>patch({minTrades:e.target.value})}/></label>
-        {form.method==='random'&&<label>Случайное зерно (Seed)<input type="number" min={0} max={2**32-1} step={1} value={form.seed} onChange={e=>patch({seed:e.target.value})}/></label>}
+        {form.method!=='grid'&&<label>Случайное зерно (Seed)<input type="number" min={0} max={2**32-1} step={1} value={form.seed} onChange={e=>patch({seed:e.target.value})}/></label>}
       </div>
+      {form.method==="tpe"&&<div className="sw-fields"><label>Стартовых испытаний TPE<input type="number" min={1} max={100} value={form.tpeStartup??"10"} onChange={e=>patch({tpeStartup:e.target.value})}/></label><p className="sw-note">Optuna 4.6.0: последовательный адаптивный поиск, повторные комбинации не исполняются.</p></div>}
+      <label className="sw-check"><input type="checkbox" checked={!!form.pareto} onChange={e=>patch(e.target.checked?{pareto:true,objective:"return_pct",holdoutStart:"",walkForward:undefined}:{pareto:false})}/>Pareto: максимум доходности, минимум просадки</label>
+      {(form.method==="tpe"||form.pareto)?<p className="sw-note">Режим In-Sample; проверку вне выборки выполняйте отдельно.</p>:<>
       <WalkForwardFields value={form.walkForward} onChange={walkForward=>patch({walkForward,holdoutStart:""})}/>
       {!form.walkForward&&<>      <div className="sw-fields">
         <label>Начало Out-of-Sample (UTC, необязательно)<input value={form.holdoutStart??""} onChange={e=>patch({holdoutStart:e.target.value})} placeholder="ГГГГ-ММ-ДД ЧЧ:ММ"/></label>
@@ -70,6 +73,7 @@ function Builder({definition,scenario,strategyId,version,dirty,archived,locked,o
         <button type="button" className="secondary" disabled={!form.holdoutStart} onClick={()=>patch({holdoutStart:""})}>Только In-Sample</button>
       </div>
       {form.holdoutStart&&<p className="sw-note">Подбор до указанной даты. После неё — независимая проверка только победителя платформы, с новым счётом.</p>}
+</>}
 </>}
       <div className="sw-row"><h3>Оптимизируемые параметры</h3><button type="button" className="secondary" disabled={!unused.length||form.axes.length>=MAX_AXES} onClick={()=>unused[0]&&patch({axes:[...form.axes,newAxis(unused[0])]})}>+ Параметр</button></div>
       {form.axes.map((axis,i)=><div className="sw-opt-axis" key={i}>
@@ -94,9 +98,10 @@ function Builder({definition,scenario,strategyId,version,dirty,archived,locked,o
 function TrialTable({report,locked,onCandidate,onSave}:{report:OptimizationReport;locked:boolean;onCandidate:(index:number)=>void;onSave?:(index:number)=>void}){
   const [column,setColumn]=useState<'rank'|typeof metricColumns[number]>('rank');
   const [ascending,setAscending]=useState(true);
-  const [filter,setFilter]=useState<'all'|'ranked'|'other'>('all');
+  const [filter,setFilter]=useState<'all'|'ranked'|'other'|'pareto'>('all');
   const rank=new Map(report.ranking.map((index,i)=>[index,i+1]));
-  const rows=rankedTrials(report).filter(t=>filter==='all'||(filter==='ranked'?rank.has(t.index):!rank.has(t.index)));
+  const front=new Set(report.pareto_front??[]);
+  const rows=rankedTrials(report).filter(t=>filter==='all'||(filter==='pareto'?front.has(t.index):filter==='ranked'?rank.has(t.index):!rank.has(t.index)));
   if(column!=='rank')rows.sort((a,b)=>{
     const av=a[column],bv=b[column];
     if(av==null||bv==null)return av==null&&bv==null?a.index-b.index:av==null?1:-1;
@@ -104,9 +109,9 @@ function TrialTable({report,locked,onCandidate,onSave}:{report:OptimizationRepor
   });else if(!ascending)rows.sort((a,b)=>(rank.has(a.index)&&rank.has(b.index)?rank.get(b.index)!-rank.get(a.index)!:rank.has(a.index)?-1:rank.has(b.index)?1:a.index-b.index));
   function sort(next:typeof column){if(next===column)setAscending(a=>!a);else{setColumn(next);setAscending(next==='rank'||next==='max_drawdown_pct');}}
   const head=(key:typeof column,label:string)=><th key={key} aria-sort={column===key?(ascending?'ascending':'descending'):'none'}><button type="button" className="sw-opt-sort" onClick={()=>sort(key)}>{label}{column===key?(ascending?' ↑':' ↓'):''}</button></th>;
-  return <><OptimizationHeatmap report={report} locked={locked} onCandidate={onCandidate} onSave={onSave}/><div className="sw-row"><h3>Комбинации параметров</h3><label>Показать<select value={filter} onChange={e=>setFilter(e.target.value as typeof filter)}><option value="all">Все ({report.trials.length})</option><option value="ranked">В рейтинге ({report.ranking.length})</option><option value="other">Вне рейтинга / недопустимые</option></select></label></div>
+  return <><OptimizationHeatmap report={report} locked={locked} onCandidate={onCandidate} onSave={onSave}/><div className="sw-row"><h3>Комбинации параметров</h3><label>Показать<select value={filter} onChange={e=>setFilter(e.target.value as typeof filter)}><option value="all">Все ({report.trials.length})</option><option value="ranked">В рейтинге ({report.ranking.length})</option>{report.spec.pareto&&<option value="pareto">Фронт Pareto ({front.size})</option>}<option value="other">Вне рейтинга / недопустимые</option></select></label></div>
     <div className="sw-table-wrap sw-opt-table"><table><thead><tr>{head('rank','Место')}{report.spec.axes.map(a=><th key={targetKey(a)}>{axisLabel(report.template,a)}</th>)}{metricColumns.map(k=>head(k,metricLabels[k]))}<th>Статус</th><th>Действие</th></tr></thead>
-      <tbody>{rows.map(t=><tr key={t.index} className={rank.get(t.index)===1?'sw-opt-best':''}><td>{rank.get(t.index)??'—'}</td>{t.values.map((v,i)=><td key={i}>{axisValueLabel(report.spec.axes[i],v)}</td>)}{metricColumns.map(k=><td key={k} className={k==='return_pct'||k==='net_profit'?t[k]==null?'':Number(t[k])<0?'sw-negative':'sw-positive':''}>{format(t[k])}</td>)}<td className="sw-opt-trial-status"><span className={'sw-status '+(t.status==='invalid'?'failed':t.status)}>{trialLabels[t.status]}</span><Reason trial={t}/></td><td><button type="button" className="secondary" disabled={locked||!t.run_id} onClick={()=>onCandidate(t.index)}>Backtest</button> <button type="button" className="secondary" disabled={locked||!t.run_id||!onSave} onClick={()=>onSave?.(t.index)}>Сохранить новой версией</button></td></tr>)}</tbody></table>
+      <tbody>{rows.map(t=><tr key={t.index} className={(report.spec.pareto?front.has(t.index):rank.get(t.index)===1)?'sw-opt-best':''}><td>{rank.get(t.index)??'—'}</td>{t.values.map((v,i)=><td key={i}>{axisValueLabel(report.spec.axes[i],v)}</td>)}{metricColumns.map(k=><td key={k} className={k==='return_pct'||k==='net_profit'?t[k]==null?'':Number(t[k])<0?'sw-negative':'sw-positive':''}>{format(t[k])}</td>)}<td className="sw-opt-trial-status"><span className={'sw-status '+(t.status==='invalid'?'failed':t.status)}>{trialLabels[t.status]}{front.has(t.index)?" · Pareto":""}</span><Reason trial={t}/></td><td><button type="button" className="secondary" disabled={locked||!t.run_id} onClick={()=>onCandidate(t.index)}>Backtest</button> <button type="button" className="secondary" disabled={locked||!t.run_id||!onSave} onClick={()=>onSave?.(t.index)}>Сохранить новой версией</button></td></tr>)}</tbody></table>
       {!rows.length&&<p className="sw-note">Нет комбинаций по этому фильтру.</p>}
     </div></>;
 }
@@ -225,7 +230,8 @@ export function OptimizationView(props:Props){
         {report&&(report.walk_forward_result?<WalkForwardTable key={current.id} report={report} jobId={current.id} locked={locked} onSave={canSave?(window,index)=>saveCandidate(index,window):undefined} onCandidate={(window,index,segment)=>void action(async()=>{
           const run=await api<{id:string}>('/optimizations/'+current.id+'/trials/'+index+'/backtest?window='+window+'&segment='+segment,'POST');
           if(mounted.current)onBacktest(run.id);
-        })}/>:<><div className="sw-opt-plan"><div><span>В рейтинге</span><strong>{report.ranking.length} / {report.trials.length}</strong></div><div><span>{metricLabels[report.spec.objective]} · лучший вариант</span><strong>{format(current.summary?.best?.score)}</strong></div><div><span>Недопустимых</span><strong>{report.trials.filter(t=>t.status==='invalid').length}</strong></div></div>
+        })}/>:<><div className="sw-opt-plan"><div><span>В рейтинге</span><strong>{report.ranking.length} / {report.trials.length}</strong></div><div><span>{metricLabels[report.spec.objective]} · {report.spec.pareto?"максимум":"лучший вариант"}</span><strong>{format(current.summary?.best?.score)}</strong></div><div><span>Недопустимых</span><strong>{report.trials.filter(t=>t.status==='invalid').length}</strong></div></div>
+          {report.spec.pareto&&<p className="sw-note">Фронт Pareto: {report.pareto_front?.length??0} кандидатов. Среди проверенных нет другого допустимого кандидата с не меньшей доходностью и не большей просадкой, который лучше хотя бы по одной метрике. Единственного победителя нет; таблица упорядочена по доходности.</p>}
           {report.native_result&&<section><h3>Backtest.optimize() · {report.native_result.version}</h3>
             <p className="sw-note">Нативная оценка библиотеки включает прогрев; для чистой прибыли используется изменение equity, для просадки — отрицательная величина. Рейтинг ниже рассчитан независимыми Backtest платформы.</p>
             <div className="sw-table-wrap"><table><thead><tr><th>Комбинация</th><th>Оценка библиотеки</th><th>Выбор библиотеки</th><th>Backtest</th></tr></thead><tbody>

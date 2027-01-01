@@ -3,17 +3,17 @@ import {indicatorKinds,makeRun,parseUtcMinute,type Definition,type Draft,type Sc
 export const MAX_AXES=8, MAX_AXIS_VALUES=64, MAX_TRIALS=128, MAX_BAR_EVALUATIONS=20_000_000;
 export const objectives=['return_pct','net_profit','profit_factor','sharpe_ratio','max_drawdown_pct'] as const;
 export type Objective=typeof objectives[number];
-export type Method='grid'|'random';
+export type Method='grid'|'random'|'tpe';
 export type AxisScope="strategy"|"scenario";
 export type Target={scope?:AxisScope;indicator_id:string|null;field:string;label:string;current:string|null;integer:boolean;min:number;max:number;exclusiveMin?:boolean;exclusiveMax?:boolean};
 export type AxisInput={target:string;mode:'list'|'range';values:string;from:string;to:string;step:string};
 export type Axis={scope?:AxisScope;indicator_id:string|null;field:string;values:string[]};
 export type WalkForwardSpec={train_minutes:number;test_minutes:number;mode:"rolling"|"expanding"};
 export type WalkForwardForm={trainHours:string;testHours:string;mode:"rolling"|"expanding"};
-export type OptimizationSpec={method:Method;objective:Objective;axes:Axis[];max_trials:number;seed:number;min_trades:number;holdout_start?:string;walk_forward?:WalkForwardSpec};
-export type OptimizationForm={method:Method;objective:Objective;axes:AxisInput[];maxTrials:string;seed:string;minTrades:string;holdoutStart?:string;walkForward?:WalkForwardForm};
+export type OptimizationSpec={method:Method;tpe?:{version:"4.6.0";algorithm:"1";startup_trials:number};pareto?:boolean;objective:Objective;axes:Axis[];max_trials:number;seed:number;min_trades:number;holdout_start?:string;walk_forward?:WalkForwardSpec};
+export type OptimizationForm={method:Method;tpeStartup?:string;pareto?:boolean;objective:Objective;axes:AxisInput[];maxTrials:string;seed:string;minTrades:string;holdoutStart?:string;walkForward?:WalkForwardForm};
 export type CandidateScenario={input_id:string;signal_timeframe:string;config:Record<string,unknown>};
-export type Trial={scenario?:CandidateScenario|null;index:number;values:string[];status:'completed'|'invalid'|'unranked';score:string|null;run_id:string|null;trade_count:number|null;final_equity:string|null;return_pct:string|null;net_profit:string|null;profit_factor:string|null;sharpe_ratio:string|null;max_drawdown_pct:string|null;reason:string|null};
+export type Trial={sampling?:{proposal_number:number;duplicate_attempts:number;fallback:boolean}|null;scenario?:CandidateScenario|null;index:number;values:string[];status:'completed'|'invalid'|'unranked';score:string|null;run_id:string|null;trade_count:number|null;final_equity:string|null;return_pct:string|null;net_profit:string|null;profit_factor:string|null;sharpe_ratio:string|null;max_drawdown_pct:string|null;reason:string|null};
 export type PythonAxis=Axis&{indicator_id:null;value_type:"int"|"float"};
 export type PythonResearchBudget={bar_evaluations:number;time_limit_seconds:number};
 export type PythonOptimizationSpec=OptimizationSpec&{kind:"python";axes:PythonAxis[];optimizer?:"platform"|"native";research_budget?:PythonResearchBudget|null;parallel_workers?:number};
@@ -47,8 +47,8 @@ export type WalkForwardAnalytics={
   combinations:{values:string[];count:number}[];
 };
 export type WalkForwardResult={windows:WalkForwardWindow[];evaluated_windows:number;skipped_windows:number;unused_tail_minutes:number;analytics?:WalkForwardAnalytics|null};
-export type OptimizationReport={kind?:"python";format_version:'1';input_id:string;template:Definition|PythonTemplate;spec:OptimizationSpec|PythonOptimizationSpec;trials:Trial[];ranking:number[];holdout?:HoldoutResult|null;native_result?:NativeOptimizationSummary|null;walk_forward_result?:WalkForwardResult|null};
-export type OptimizationJob={id:string;strategy_id:string;revision:number;status:string;processed_trials:number;total_trials:number|null;error:string|null;cancel_requested:boolean;resumable?:boolean;pause_requested?:boolean;research_elapsed_ms?:number;eta_seconds?:number|null;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string;config?:Record<string,unknown>};optimization_spec:OptimizationSpec|PythonOptimizationSpec;summary?:{input_id:string;objective:Objective;trial_count:number;ranked_count:number;invalid_count:number;best:Trial|null}|null};
+export type OptimizationReport={kind?:"python";format_version:'1';input_id:string;template:Definition|PythonTemplate;spec:OptimizationSpec|PythonOptimizationSpec;trials:Trial[];ranking:number[];pareto_front?:number[];holdout?:HoldoutResult|null;native_result?:NativeOptimizationSummary|null;walk_forward_result?:WalkForwardResult|null};
+export type OptimizationJob={id:string;strategy_id:string;revision:number;status:string;processed_trials:number;total_trials:number|null;error:string|null;cancel_requested:boolean;resumable?:boolean;pause_requested?:boolean;research_elapsed_ms?:number;eta_seconds?:number|null;created_at:string;request:{instrument:{exchange:string;market:string;symbol:string};start:string;end:string;config?:Record<string,unknown>};optimization_spec:OptimizationSpec|PythonOptimizationSpec;summary?:{input_id:string;objective:Objective;trial_count:number;ranked_count:number;pareto_count?:number;invalid_count:number;best:Trial|null}|null};
 
 const names:Record<string,string>={period:'Период',fast:'Быстрый период',slow:'Медленный период',signal:'Сигнал',adx_period:'ADX',multiplier:'Множитель',tenkan:'Tenkan',kijun:'Kijun',span_b:'Span B',displacement:'Сдвиг',margin:'Маржа',leverage:'Плечо',stop_loss_pct:'SL, % цены',take_profit_pct:'TP, % цены'};
 export const targetKey=(target:Pick<Target,'indicator_id'|'field'|'scope'>)=>JSON.stringify(target.scope==="scenario"?["scenario",target.field]:[target.indicator_id,target.field]);
@@ -134,6 +134,11 @@ function integer(raw:string,label:string,min:number,max:number):number{
   if(!Number.isSafeInteger(n)||n<min||n>max)throw Error(label+': от '+min+' до '+max+'.');
   return n;
 }
+function adaptiveOptions(form:OptimizationForm|PythonOptimizationForm){
+  if((form.method==="tpe"||form.pareto)&&(form.holdoutStart?.trim()||form.walkForward))throw Error("TPE и Pareto пока доступны только в In-Sample.");
+  if(form.pareto&&form.objective!=="return_pct")throw Error("Для Pareto основной порядок — доходность.");
+  return {...(form.method==="tpe"?{tpe:{version:"4.6.0" as const,algorithm:"1" as const,startup_trials:integer(form.tpeStartup??"10","Стартовых испытаний TPE",1,100)}}:{}),...(form.pareto?{pareto:true}:{})};
+}
 export function compileOptimization(definition:Definition,form:OptimizationForm,scenario?:Scenario){
   const max_trials=integer(form.maxTrials,'Лимит испытаний',1,MAX_TRIALS);
   const seed=integer(form.seed,'Seed',0,2**32-1);
@@ -150,7 +155,7 @@ export function compileOptimization(definition:Definition,form:OptimizationForm,
   const cardinality=axes.reduce((count,axis)=>count*axis.values.length,1);
   if(form.method==='grid'&&cardinality>max_trials)throw Error('Полный перебор: '+cardinality.toLocaleString('ru-RU')+' комбинаций, лимит '+max_trials+'. Увеличьте лимит, сократите диапазоны или выберите случайный поиск.');
   const trialCount=Math.min(cardinality,max_trials);
-  return {spec:{method:form.method,objective:form.objective,axes,max_trials,seed,min_trades} satisfies OptimizationSpec,cardinality,trialCount};
+  return {spec:{method:form.method,objective:form.objective,axes,max_trials,seed,min_trades,...adaptiveOptions(form)} satisfies OptimizationSpec,cardinality,trialCount};
 }
 export function holdoutBoundary(start:string,end:string,raw?:string):string|undefined{
   if(!raw?.trim())return undefined;
@@ -232,7 +237,7 @@ export function makePythonOptimizationRequest(id:string,revision:number,scenario
   if(draft.engine==="backtesting"&&(!["shares","linear"].includes(scenario.market)||Number(scenario.config.max_leverage)!==1||Number(scenario.config.slippage_bps)!==0))
     throw Error("Backtesting.py: MOEX shares или Bybit linear, плечо 1, нулевое проскальзывание.");
   const run=makeRun(id,revision,scenario);
-  if(form.extendedBudget&&(form.optimizer!=="platform"||form.walkForward))throw Error("Расширенный бюджет доступен в платформенном Grid/Random без Walk-Forward.");
+  if(form.extendedBudget&&(form.optimizer!=="platform"||form.walkForward))throw Error("Расширенный бюджет доступен в платформенном режиме без Walk-Forward.");
   const research_budget:PythonResearchBudget|undefined=form.extendedBudget?{
     bar_evaluations:integer(form.barBudget??"","Бюджет свечей × испытаний",1,MAX_EXTENDED_PYTHON_BAR_EVALUATIONS),
     time_limit_seconds:integer(form.timeMinutes??"","Общее время, минут",0,MAX_EXTENDED_PYTHON_MINUTES)*60
@@ -259,7 +264,7 @@ export function makePythonOptimizationRequest(id:string,revision:number,scenario
   if(form.method==="grid"&&cardinality>max_trials)throw Error("Полный перебор превышает лимит испытаний.");
   if(form.optimizer==="native"){
     if(draft.engine!=="backtesting")throw Error("Backtest.optimize доступен только для Backtesting.py.");
-    if(form.method!=="grid"||cardinality>32)throw Error("Backtest.optimize: только полный перебор до 32 комбинаций.");
+    if(form.pareto||form.method!=="grid"||cardinality>32)throw Error("Backtest.optimize: только полный перебор до 32 комбинаций.");
     if([...names].some(a=>["method","maximize","return_heatmap","random_state","constraint","max_tries","return_optimization"].includes(a)))throw Error("Имя параметра конфликтует с Backtest.optimize.");
   }
   const trialCount=Math.min(cardinality,max_trials);
@@ -268,7 +273,8 @@ export function makePythonOptimizationRequest(id:string,revision:number,scenario
   if(axes.some(a=>a.scope==="scenario")&&(holdout_start||wf||form.optimizer==="native"))throw Error("Оси сценария доступны только в платформенном In-Sample.");
   const maximumBars=wf?.maximumBars??evaluations(run,form.optimizer==="native"?2*trialCount+1:trialCount,holdout_start);
   const parallel_workers=integer(form.parallelWorkers??"1","Параллельные испытания",1,8);
+  if(form.method==="tpe"&&parallel_workers!==1)throw Error("TPE требует одного worker для воспроизводимости.");
   if(parallel_workers>1&&(form.optimizer!=="platform"||holdout_start||wf))throw Error("Параллельные испытания доступны только в платформенном режиме без OOS/Walk-Forward.");
-  const spec:PythonOptimizationSpec={kind:"python",optimizer:form.optimizer,method:form.method,objective:form.objective,axes,max_trials,seed,min_trades,holdout_start,walk_forward:wf?.spec,...(research_budget?{research_budget}:{}),...(parallel_workers>1?{parallel_workers}:{})};
+  const spec:PythonOptimizationSpec={kind:"python",optimizer:form.optimizer,method:form.method,objective:form.objective,axes,max_trials,seed,min_trades,...adaptiveOptions(form),holdout_start,walk_forward:wf?.spec,...(research_budget?{research_budget}:{}),...(parallel_workers>1?{parallel_workers}:{})};
   return {body:{run,spec},cardinality,trialCount:trialCount*(wf?.windows??1),maximumBars,windowCount:wf?.windows,unusedTail:wf?.unusedTail};
 }

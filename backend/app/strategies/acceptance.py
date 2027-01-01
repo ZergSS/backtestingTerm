@@ -365,6 +365,43 @@ def run_scenario_optimization(client,payload,engine,timeout):
     require(draft["signal_timeframe"]==trial["scenario"]["signal_timeframe"],"Saved timeframe differs")
     print(f"PASS: {engine} 4 scenario trials, exact timeframe, fee, frozen data, Backtest and saved origin",flush=True)
 
+def run_tpe_optimization(client,payload,engine,timeout):
+    axes=[{"scope":"scenario","field":"signal_timeframe","values":[5,15,30]},
+          {"scope":"scenario","field":"fee_rate","values":["0.0005","0.001"]}]
+    spec={"method":"tpe","tpe":{"version":"4.6.0","algorithm":"1","startup_trials":2},
+          "seed":42,"max_trials":4,"pareto":True,"objective":"return_pct","min_trades":0,"axes":axes}
+    if engine!="visual":
+        spec.update(kind="python",optimizer="platform")
+        for axis,kind in zip(axes,("int","float"),strict=True):
+            axis["value_type"]=kind
+    def sweep():
+        key=call(client,"POST","/api/optimizations",status=202,json={"run":payload,"spec":spec}).json()["id"]
+        path="/api/optimizations/"+key
+        wait(client,path,timeout,done={"completed"},failures={"failed","cancelled"})
+        report=call(client,"GET",path+"/report").json()
+        return path,report
+    path,report=sweep()
+    _,again=sweep()
+    require(report==again,"Repeated TPE report differs")
+    trials=report["trials"]
+    require(len(trials)==4 and len({t["index"] for t in trials})==4 and all(t["sampling"] for t in trials),
+            "TPE unique proposals/trace missing")
+    require(bool(report["pareto_front"]),"Missing Pareto candidates")
+    trial=next(t for t in trials if t["index"]==report["pareto_front"][0])
+    selected=call(client,"POST",path+f"/trials/{trial['index']}/backtest",status=202).json()
+    backtest="/api/backtests/"+selected["id"]
+    wait(client,backtest,timeout,done={"completed"},failures={"failed","cancelled"})
+    full=call(client,"GET",backtest+"/report").json()
+    require(full["metadata"]["run_id"]==trial["run_id"] and
+            full["metadata"]["input_id"]==trial["scenario"]["input_id"] and
+            Decimal(full["statistics"]["return_pct"])==Decimal(trial["return_pct"]),
+            "Exact Pareto candidate Backtest differs")
+    if engine!="visual":
+        require(call(client,"GET",path+"/checkpoint").json()==list(reversed(trials)),
+                "TPE checkpoint order differs")
+    print(f"PASS: {engine} reproducible TPE, 4 unique trials, Pareto, exact candidate Backtest",flush=True)
+
+
 def run_holdout(client,payload,engine,timeout,repeat=False):
     from app.backtest.data import BacktestInput
     from app.strategies.optimization import split_inputs
@@ -530,7 +567,7 @@ def run_saved_candidate(client,payload,engine,timeout):
     print(f"PASS: {engine} 2x2 heatmap data; saved v{saved['revision']}; original unchanged; ordinary Backtest identical",flush=True)
 
 
-def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False, walk_forward=False, save_candidate=False, replay=False, parallel_workers=1, scenario_optimize=False):
+def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optimize=False, native_optimize=False, holdout=False, walk_forward=False, save_candidate=False, replay=False, parallel_workers=1, scenario_optimize=False, tpe_optimize=False):
     name = name or PREFIX + uuid4().hex[:8]
     root = PROJECTS + "/" + name
     wait_for_services(client,min(timeout,60),require_replay=replay)
@@ -541,7 +578,7 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
     print(f"Acceptance project (retained): {name}", flush=True)
 
     call(client,"POST",PROJECTS,status=202,json={"name":name,"python":"3.12",
-                                               "dependencies":["backtesting==0.6.6" if native_optimize or holdout or walk_forward or save_candidate or scenario_optimize else "backtesting>=0.6.5,<0.7"]})
+                                               "dependencies":["backtesting==0.6.6" if native_optimize or holdout or walk_forward or save_candidate or scenario_optimize or tpe_optimize else "backtesting>=0.6.5,<0.7"]})
     wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
     call(client,"POST",root+"/packages",status=202,json={"action":"add","package":"pytest>=8,<10","group":"dev"})
     project=wait(client,root,timeout,done={"ready"},failures={"failed","outdated"})
@@ -594,6 +631,8 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
             run_walk_forward(client,payload,engine,timeout,repeat)
         if save_candidate:
             run_saved_candidate(client,payload,engine,timeout)
+        if tpe_optimize:
+            run_tpe_optimization(client,payload,engine,timeout)
         if scenario_optimize:
             run_scenario_optimization(client,payload,engine,timeout)
     rule={"conditions":[{"left":{"kind":"price","field":"close"},"operator":"gt",
@@ -608,6 +647,8 @@ def acceptance(client, *, exchange, day, timeout, repeat=False, name=None, optim
         run_walk_forward(client,scenario(exchange,day,visual),"visual",timeout,repeat)
     if save_candidate:
         run_saved_candidate(client,scenario(exchange,day,visual),"visual",timeout)
+    if tpe_optimize:
+        run_tpe_optimization(client,scenario(exchange,day,visual),"visual",timeout)
     if scenario_optimize:
         run_scenario_optimization(client,scenario(exchange,day,visual),"visual",timeout)
     print(f"PASS: API/Docker acceptance {name}, {exchange}, {day}; no real orders",flush=True)
@@ -624,6 +665,7 @@ def main():
     parser.add_argument("--repeat",action="store_true",help="Repeat each backtest and compare complete reports")
     parser.add_argument("--optimize",action="store_true",help="Also sweep numeric SDK and native project parameters")
     parser.add_argument("--parallel-workers",type=int,choices=range(1,9),default=1,help="Compare platform trials with sequential results and verify checkpoints")
+    parser.add_argument("--tpe-optimize",action="store_true",help="Verify deterministic Optuna TPE, Pareto and exact candidate Backtest")
     parser.add_argument("--scenario-optimize",action="store_true",help="Verify platform signal-frame and scenario fee axes, exact replay and saved origin")
     parser.add_argument("--native-optimize",action="store_true",help="Also call native Backtest.optimize() and verify its selected candidate")
     parser.add_argument("--holdout",action="store_true",help="Verify independent In-Sample / Out-of-Sample segments for all engines")
@@ -636,7 +678,7 @@ def main():
     if args.save_candidate and args.scenario_optimize:
         parser.error("Choose either --save-candidate or --scenario-optimize; both save a new revision")
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}",timeout=45,trust_env=False) as client:
-        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout,walk_forward=args.walk_forward,save_candidate=args.save_candidate,replay=args.replay,parallel_workers=args.parallel_workers,scenario_optimize=args.scenario_optimize)
+        acceptance(client,exchange=args.exchange,day=args.date,timeout=args.timeout,repeat=args.repeat,optimize=args.optimize,native_optimize=args.native_optimize,holdout=args.holdout,walk_forward=args.walk_forward,save_candidate=args.save_candidate,replay=args.replay,parallel_workers=args.parallel_workers,scenario_optimize=args.scenario_optimize,tpe_optimize=args.tpe_optimize)
 
 
 if __name__=="__main__":

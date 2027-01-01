@@ -438,7 +438,8 @@ class StrategyService:
                 summary={"input_id":result.input_id,"objective":result.spec.objective,
                          "trial_count":len(result.trials),"ranked_count":len(result.ranking),
                          "invalid_count":sum(t.status=="invalid" for t in result.trials),
-                         "best":best.model_dump(mode="json") if best else None}
+                         "best":best.model_dump(mode="json") if best else None,
+                         "pareto_count":len(result.pareto_front)}
                 if result.holdout is not None:
                     summary["holdout"]=result.holdout.model_dump(mode="json")
                 if result.walk_forward_result is not None:

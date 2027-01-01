@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.strategies.http import router
 from app.strategies.models import PythonDraft, OptimizationRequest
 from app.strategies.optimization import (OptimizationSpec, ParameterAxis, PythonOptimizationSpec,
-    PythonParameterAxis, candidate_config, validate_scenario_plan)
+    PythonParameterAxis, TPEConfig, candidate_config, validate_scenario_plan)
 from app.strategies.python_optimization import optimize_python, ResearchPaused
 from app.strategies.service import StrategyService
 from app.strategies.store import StrategyStore, metadata
@@ -52,7 +52,8 @@ def test_typed_axes_validation():
 
 
 @pytest.mark.parametrize("kind",["visual","python"])
-def test_scenario_api_roundtrip(tmp_path,monkeypatch,kind):
+@pytest.mark.parametrize("adaptive",[False,True])
+def test_scenario_api_roundtrip(tmp_path,monkeypatch,kind,adaptive):
     monkeypatch.setenv("STRATEGY_MAX_PARALLEL","2")
     async def exercise():
         engine=create_async_engine("sqlite+aiosqlite:///"+str(tmp_path/"scenarios.db"))
@@ -76,6 +77,10 @@ def test_scenario_api_roundtrip(tmp_path,monkeypatch,kind):
             spec=OptimizationSpec(axes=(ParameterAxis(field="margin",values=(10,)),
                 ParameterAxis(scope="scenario",field="signal_timeframe",values=(1,5)),
                 ParameterAxis(scope="scenario",field="fee_rate",values=(0,"0.001"))),min_trades=0)
+        if adaptive:
+            updates={"method":"tpe","tpe":TPEConfig(startup_trials=2),"pareto":True}
+            if kind=="python": updates["parallel_workers"]=1
+            spec=type(spec).model_validate({**spec.model_dump(),**updates})
         row=await store.create(draft)
         try:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
@@ -91,7 +96,9 @@ def test_scenario_api_roundtrip(tmp_path,monkeypatch,kind):
                     assert len(report.trials)==4
                     assert len({t.run_id for t in report.trials})==4
                     assert len({t.scenario.input_id for t in report.trials})==2
-                    pick=report.trials[-1]
+                    if adaptive:
+                        assert report.pareto_front and all(t.sampling for t in report.trials)
+                    pick=next(t for t in report.trials if t.index==3)
                     assert pick.scenario.signal_timeframe=="5m" and pick.scenario.config.fee_rate==Decimal(".001")
                     selected=await client.post(path+f"/trials/{pick.index}/backtest")
                     assert selected.status_code==202,selected.text

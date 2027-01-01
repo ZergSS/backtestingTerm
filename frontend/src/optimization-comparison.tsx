@@ -6,7 +6,7 @@ const format=(v:unknown)=>v==null?'—':typeof v==='string'||typeof v==='number'
 export function OptimizationComparison({current,baseline,onClear}:{current:RecordPair;baseline:RecordPair;onClear:()=>void}){
   const a=current.report,b=baseline.report,av=comparisonValues(a),bv=comparisonValues(b);
   const engine=(r:OptimizationReport)=>"kind" in r.template?(r.template.engine??"sdk"):"visual";
-  const comparable=engine(a)===engine(b)&&a.input_id===b.input_id&&(av.best?.scenario?.input_id??a.input_id)===(bv.best?.scenario?.input_id??b.input_id)&&a.spec.objective===b.spec.objective&&comparisonMode(a)===comparisonMode(b)
+  const comparable=engine(a)===engine(b)&&a.input_id===b.input_id&&(av.best?.scenario?.input_id??a.input_id)===(bv.best?.scenario?.input_id??b.input_id)&&a.spec.objective===b.spec.objective&&comparisonMode(a)===comparisonMode(b)&&!!a.spec.pareto===!!b.spec.pareto
     && JSON.stringify(a.spec.walk_forward??null)===JSON.stringify(b.spec.walk_forward??null)
     && a.holdout?.input_id===b.holdout?.input_id;
   const params=(r:OptimizationReport,v:typeof av)=>v.best?r.spec.axes.map((a,i)=>axisLabel(r.template,a)+'='+axisValueLabel(a,v.best!.values[i])).join('; '):'—';
@@ -18,7 +18,8 @@ export function OptimizationComparison({current,baseline,onClear}:{current:Recor
     ['Режим',comparisonMode(a),comparisonMode(b)],
     ['Метод',a.spec.method,b.spec.method],
     ['Целевая метрика',metricLabels[a.spec.objective],metricLabels[b.spec.objective]],
-    ['Лучшие параметры IS',params(a,av),params(b,bv)],
+    ['Фронт Pareto',a.spec.pareto?a.pareto_front?.length??0:null,b.spec.pareto?b.pareto_front?.length??0:null],
+    ['Параметры максимума основной метрики IS',params(a,av),params(b,bv)],
     ['Таймфрейм сигнала IS',av.best?.scenario?.signal_timeframe??a.template.signal_timeframe,bv.best?.scenario?.signal_timeframe??b.template.signal_timeframe],
     ['Комиссия IS',av.best?.scenario?.config.fee_rate??current.job.request.config?.fee_rate,bv.best?.scenario?.config.fee_rate??baseline.job.request.config?.fee_rate],
     ['Лимит плеча IS',av.best?.scenario?.config.max_leverage??current.job.request.config?.max_leverage,bv.best?.scenario?.config.max_leverage??baseline.job.request.config?.max_leverage],

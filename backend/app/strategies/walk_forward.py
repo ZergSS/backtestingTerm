@@ -13,7 +13,7 @@ MAX_PYTHON_WALK_FORWARD_TRIALS = 128
 
 
 def progress_total(spec, start, end):
-    count=len(spec.indices())
+    count=spec.trial_count
     if spec.walk_forward is None:
         return count+int(spec.holdout_start is not None)
     return (count+1)*len(spec.walk_forward.periods(start,end))
@@ -25,7 +25,7 @@ def optimize_walk_forward(inputs, definition, spec, *, broker_socket=None, cance
     dataset=inputs.dataset
     windows=spec.walk_forward.periods(dataset.start,dataset.end)
     is_python=isinstance(spec,visual.PythonOptimizationSpec)
-    trials=len(spec.indices())
+    trials=spec.trial_count
     steps=trials+1
     total=steps*len(windows)
     native=is_python and spec.optimizer=="native"
