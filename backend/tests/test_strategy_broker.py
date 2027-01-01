@@ -215,3 +215,23 @@ class BrokerOwnerTests(unittest.TestCase):
                     with _socket_owner(path):
                         pass
                 self.assertTrue(path.is_socket())
+
+    def test_replay_heartbeat_does_not_consume_sequence(self):
+        from unittest.mock import patch
+        from app.strategies.isolated.broker import CLOSE, CLOSED, PING, PONG, handle_connection
+        class MemoryLines:
+            def __init__(self):
+                self.out = []
+                self.incoming = iter([OPEN, {"version": VERSION, "seq": 0, "kind": "init", "data": {}},
+                    PING, {"version": VERSION, "seq": 1, "kind": "warmup", "data": {}}, CLOSE])
+            def read(self, limit, deadline):
+                return encode(next(self.incoming), limit)
+            def write(self, data, deadline):
+                self.out.append(decode(data, MAX_REPLY))
+        lines, fake = MemoryLines(), FakeFactory()
+        with patch("app.strategies.isolated.broker.SocketLines", return_value=lines):
+            handle_connection(None, IMAGE, stopping=Event(), sandbox_factory=fake, replay=True)
+        self.assertEqual(lines.out[2], PONG)
+        self.assertEqual(lines.out[3]["seq"], 1)
+        self.assertEqual(lines.out[4], CLOSED)
+        self.assertEqual(fake.opened, fake.closed)

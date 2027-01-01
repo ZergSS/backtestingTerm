@@ -52,7 +52,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 60s
     healthcheck:
-      test: ["CMD", "python", "-c", "from pathlib import Path; p=Path('/run/strategy-broker'); assert (p/'runner.sock').is_socket(); from app.strategies.isolated.manager_client import manager_request; manager_request(p/'manager.sock', {'op':'status'})"]
+      test: ["CMD", "python", "-c", "from pathlib import Path; p=Path('/run/strategy-broker'); assert (p/'runner.sock').is_socket() and (p/'replay.sock').is_socket(); from app.strategies.isolated.manager_client import manager_request; manager_request(p/'manager.sock', {'op':'status'})"]
       interval: 5s
       timeout: 3s
       start_period: 20s

@@ -63,8 +63,10 @@ class SessionRegistry:
 
     def delete(self, key):
         item=self.sessions.pop(key, None)
-        if item and item[0].buffer_task is not None:
-            item[0].buffer_task.cancel()
+        if item:
+            item[0].abort_remote()
+            if item[0].buffer_task is not None:
+                item[0].buffer_task.cancel()
 
     async def close_all(self):
         tasks=[engine.buffer_task for engine,_ in self.sessions.values() if engine.buffer_task is not None]
@@ -103,3 +105,17 @@ def apply_command(engine: ReplayEngine, command: ReplayCommand):
         case "step":
             return engine.step()
     raise ValueError("Unsupported command")
+
+async def engine_call(engine, operation, *args, **kwargs):
+    """Run isolated IPC outside the event loop, still under the session lock.
+    Cancellation of a caller must not release the lock while a worker mutates
+    its engine. Deletion/expiry independently aborts the remote channel.
+    """
+    if engine.remote_runtime is None:
+        return operation(*args, **kwargs)
+    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise

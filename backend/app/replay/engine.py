@@ -13,7 +13,10 @@ from decimal import Decimal
 from app.replay.aggregator import ReplayBar, TimeframeAggregator, bucket_bounds
 from app.replay.clock import ClockSnapshot, ClockState, VirtualClock, utc
 from app.replay.history import ReplayHistory
-from app.replay.strategy import AttachVisualStrategy, ReplayStrategyInfo
+from app.replay.strategy import AttachStrategy, ReplayStrategyInfo
+from app.replay.python_runtime import ReplayPythonRuntime
+from app.strategies.isolated.protocol import SandboxError
+from time import monotonic
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +54,8 @@ class ReplayEngine:
         self.strategy_execution: StrategyExecution | None = None
         self.strategy_error: str | None = None
         self.strategy_attachment: ReplayStrategyInfo | None = None
-        self.strategy_attach_request: AttachVisualStrategy | None = None
+        self.strategy_attach_request: AttachStrategy | None = None
+        self.remote_runtime: ReplayPythonRuntime | None = None
         self.trade_cursor = 0
         self.equity_history: list[EquityPoint] = []
         self.base_seconds = base_seconds
@@ -124,8 +128,36 @@ class ReplayEngine:
             self._aggregator.seed(self._chart_context[self.timeframe],self.clock.start)
             self._cursor=self._minutes.index_at(self.clock.start)
 
-    def _sync(self, clock: ClockSnapshot) -> ReplaySnapshot:
+    def abort_remote(self):
+        if self.remote_runtime is not None:
+            self.remote_runtime.abort()
+
+    def _remote_failure(self, error, position):
+        self.abort_remote()
+        self.remote_runtime = None
+        detail = " " + str(error)[:300] if isinstance(error, SandboxError) else ""
+        self.strategy_error = "Python strategy failed; reset account required." + detail
+        return self.clock.reanchor(position, ClockState.PAUSED)
+
+    def _sync(self, clock: ClockSnapshot, *, bounded=True) -> ReplaySnapshot:
         target = self._minutes.index_at(clock.current)
+        remote = self.remote_runtime
+        if remote is not None:
+            try:
+                remote.check()
+            except Exception as exc:
+                position = max(clock.start, self._minutes[self.trade_cursor-1].close_time) if self.trade_cursor else clock.start
+                clock = self._remote_failure(exc, position)
+                target = self.trade_cursor
+                remote = None
+        # The clock advances at the strategy's sustainable rate, not faster
+        # than the trusted account can process. Bound polling work even if an
+        # inactive browser resumes at high speed.
+        if remote is not None and bounded and target > self.trade_cursor + 120:
+            target = self.trade_cursor + 120
+            state = ClockState.PLAYING if clock.state == ClockState.FINISHED else clock.state
+            clock = self.clock.reanchor(self._minutes[target-1].close_time, state)
+        started = monotonic()
         if self.trading is not None:
             while self.trade_cursor < target:
                 candle = self._minutes[self.trade_cursor]
@@ -135,16 +167,35 @@ class ReplayEngine:
                 else:
                     try:
                         self.strategy_execution.advance(candle)
-                    except Exception:
+                    except Exception as exc:
                         # The account and strategy may already have mutated.
                         # Do not retry the same candle or continue with future
                         # bars. Keep the failed session observable until reset.
-                        self.strategy_error = "Strategy execution failed; reset account required"
                         self.trade_cursor += 1
-                        clock = self.clock.seek(candle.close_time)
+                        if remote is not None:
+                            clock = self._remote_failure(exc, candle.close_time)
+                            remote = None
+                        else:
+                            self.strategy_error = "Strategy execution failed; reset account required"
+                            clock = self.clock.seek(candle.close_time)
                         target = self.trade_cursor
                         break
                 self.trade_cursor += 1
+                if remote is not None and bounded and self.trade_cursor < target and monotonic()-started >= .5:
+                    target = self.trade_cursor
+                    state = ClockState.PLAYING if clock.state == ClockState.FINISHED else clock.state
+                    clock = self.clock.reanchor(candle.close_time, state)
+                    break
+        if remote is not None:
+            if clock.state == ClockState.FINISHED:
+                try:
+                    remote.finish()
+                except Exception as exc:
+                    clock = self._remote_failure(exc, clock.current)
+                finally:
+                    self.remote_runtime = None
+            elif clock.state == ClockState.PLAYING:
+                clock = self.clock.reanchor(clock.current, clock.state)
         if target < self._cursor:
             self._reset()
         if self.snapshot_limit is not None and self.timeframe == (Timeframe.S30 if self.base_seconds == 30 else Timeframe.M1):
@@ -173,7 +224,7 @@ class ReplayEngine:
             index = self._minutes.index_at(state.current)
             target = (self._minutes[index].open_time if index < len(self._minutes)
                       else self.buffered_until)
-            if target - state.current >= timedelta(minutes=5):
+            if (self.remote_runtime is None or index == self.trade_cursor) and target - state.current >= timedelta(minutes=5):
                 advanced = self.clock.jump_gap(target, state.current)
                 if advanced.current == target:
                     self.skipped_seconds += (target - state.current).total_seconds()
@@ -194,7 +245,10 @@ class ReplayEngine:
         return self.snapshot()
 
     def pause(self) -> ReplaySnapshot:
-        return self._sync(self.clock.pause())
+        state = self.clock.pause()
+        if self.remote_runtime is not None and state.state == ClockState.FINISHED and self._minutes.index_at(state.current) > self.trade_cursor:
+            state = self.clock.reanchor(state.current, ClockState.PAUSED)
+        return self._sync(state)
 
     def stop(self) -> ReplaySnapshot:
         if self.trading is not None:
@@ -206,7 +260,9 @@ class ReplayEngine:
         self._require_strategy_ready()
         if self.trading is not None and position < self.clock.snapshot().current:
             raise ValueError("Backward seek disabled while trading account is active")
-        return self._sync(self.clock.seek(position))
+        if self.remote_runtime is not None and self._minutes.index_at(position)-self.trade_cursor > 2880:
+            raise ValueError("Python Replay step/seek exceeds 2880 base candles; use Play or a smaller timeframe")
+        return self._sync(self.clock.seek(position), bounded=False)
 
     def record_equity(self, time):
         account = self.trading
@@ -266,7 +322,18 @@ class ReplayEngine:
         return self.trading.snapshot()
 
     def reset_trading(self):
-        self.pause()
+        if self.remote_runtime is not None:
+            # Discarded account: do not execute more signals during reset.
+            self.clock.pause()
+            runtime = self.remote_runtime
+            try:
+                runtime.finish()
+            except Exception:
+                runtime.abort()
+            finally:
+                self.remote_runtime = None
+        else:
+            self.pause()
         self.trading = None
         self.strategy_execution = None
         self.strategy_error = None

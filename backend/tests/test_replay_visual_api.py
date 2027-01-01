@@ -127,7 +127,7 @@ class ReplayVisualAPI(IsolatedAsyncioTestCase):
         await self.store.restore(self.key)
         py = await self.store.create(PythonDraft(kind="python", name="Not executed",
                                                 source="raise RuntimeError('must never execute')"))
-        self.assertEqual((await self.attach(strategy_id=py["id"])).status_code, 422)
+        self.assertEqual((await self.attach(strategy_id=py["id"])).status_code, 503)
         self.assertEqual((await self.attach(config={"historical_risk": True})).status_code, 422)
         self.assertEqual((await self.attach(warmup_days=3)).status_code, 422)
         self.assertIsNone(self.engine.trading)
@@ -165,3 +165,76 @@ class ReplayVisualAPI(IsolatedAsyncioTestCase):
         self.assertEqual(a.json()["state"]["strategy_attachment"], b.json()["state"]["strategy_attachment"])
         self.assertEqual(len(self.engine.equity_history), 1)
         self.assertEqual(self.engine.strategy_execution.processed_bars, 0)
+
+    async def test_sdk_persistent_remote_and_cleanup(self):
+        from pathlib import Path
+        from time import monotonic
+        from unittest.mock import patch
+        from test_strategy_broker import FakeFactory, IMAGE
+        from app.strategies.isolated.protocol import SandboxError
+        self.session()
+        saved = await self.store.create(PythonDraft(kind="python", name="SDK",
+            source="raise RuntimeError('must never execute in API')", signal_timeframe="1m"))
+        self.body["strategy_id"] = saved["id"]
+        factory = FakeFactory()
+        channels = []
+        class Transport:
+            def __init__(self, path, *, cancelled, total_seconds, profile_image):
+                self.deadline = monotonic()+total_seconds
+                self.image_id = IMAGE
+                self.inner = factory(IMAGE, cancelled=cancelled, total_seconds=total_seconds)
+                self.closed = False
+                channels.append(self)
+            def __enter__(self):
+                self.inner.__enter__()
+                return self
+            def exchange(self, raw, timeout):
+                return self.inner.exchange(raw, timeout)
+            def ping(self):
+                pass
+            def __exit__(self, *exc):
+                if not self.closed:
+                    self.closed = True
+                    self.inner.__exit__(*exc)
+            def abort(self):
+                self.__exit__(None,None,None)
+        with patch("app.main.replay_python_available", return_value=True), \
+             patch("app.main.replay_socket", return_value=Path("/fake/replay.sock")), \
+             patch("app.replay.python_runtime.BrokerSandbox", Transport):
+            attached = await self.attach()
+            self.assertEqual(attached.status_code, 200, attached.text)
+            info = attached.json()["state"]["strategy_attachment"]
+            self.assertEqual((info["kind"], info["image_id"], info["warmup_bars"]), ("python", IMAGE, 1))
+            self.assertEqual([m["kind"] for m in factory.frames], ["init","warmup"])
+            await self.command("step")
+            self.engine.install_chart_context(Timeframe.M5, ())
+            await self.command("timeframe", timeframe="5m")
+            self.assertEqual((await self.attach()).status_code, 200)
+            self.assertEqual(len(channels), 1)
+            await self.command("seek", position=self.engine.clock.end.isoformat())
+            self.assertTrue(channels[0].closed)
+            self.assertIsNone(self.engine.remote_runtime)
+            self.assertEqual([m["kind"] for m in factory.frames], ["init","warmup"]+["signal"]*6)
+            self.assertEqual(self.engine.strategy_execution.processed_bars, 6)
+            self.assertGreater(len(self.engine.trading.trades),0)
+            from app.strategies.isolated.host import RemoteStrategy
+            from app.strategies.sdk import run_strategy
+            dataset = HistoricalDataset.from_history(
+                instrument=self.engine.strategy_execution.instrument,
+                warmup_start=self.engine.clock.start-timedelta(days=1),
+                start=self.engine.clock.start, end=self.engine.clock.end, candles=self.rows)
+            with Transport(None, cancelled=lambda:False, total_seconds=10, profile_image=None) as offline:
+                expected = run_strategy(BacktestInput.from_config(dataset, AccountConfig.model_validate(self.body["config"])),
+                    lambda env: RemoteStrategy(env, offline, "pass", {}), signal_timeframe=Timeframe.M1)
+            assert_parity(expected, self.engine)
+            channels.pop()
+            self.assertEqual((await self.client.delete(self.url+"/trading/account")).status_code,200)
+            await self.command("stop")
+            self.assertEqual((await self.attach()).status_code,200)
+            self.assertEqual(len(channels),2)
+            with patch.object(channels[1], "exchange", side_effect=SandboxError("test failure")):
+                failed = await self.command("step")
+            self.assertIsNotNone(failed["strategy_error"])
+            self.assertTrue(channels[1].closed)
+            self.assertEqual((await self.client.post(self.url+"/command",json={"action":"play"})).status_code,422)
+            await self.client.delete(self.url)

@@ -1,4 +1,4 @@
-"""Saved visual revision attachment. Never evaluates user Python."""
+"""Saved revision attachment. User Python runs only in the isolated worker."""
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
@@ -6,16 +6,17 @@ from pydantic import Field
 
 from app.backtest.data import FrozenModel, InstrumentKey, validate_account_settings
 from app.models.market import Timeframe
-from app.strategies.models import VisualDraft
+from app.strategies.models import PythonDraft, VisualDraft
 from app.strategies.sdk import StrategyEnvironment
 from app.strategies.visual import VisualStrategy, validate_visual_account
 from app.trading import AccountConfig
+from app.replay.python_runtime import ReplayPythonRuntime
 
 if TYPE_CHECKING:
     from app.replay.engine import ReplayEngine
 
 
-class AttachVisualStrategy(FrozenModel):
+class AttachStrategy(FrozenModel):
     strategy_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     revision: int = Field(ge=1, strict=True)
     # The current Replay API loads a two-day base-candle warmup prefix.
@@ -27,14 +28,15 @@ class ReplayStrategyInfo(FrozenModel):
     strategy_id: str
     revision: int
     name: str
-    kind: Literal["visual"] = "visual"
+    kind: Literal["visual", "python"] = "visual"
+    image_id: str | None = None
     signal_timeframe: Timeframe
     require_full_coverage: bool
     warmup_start: datetime
     warmup_bars: int
 
 
-def attach_visual(engine: "ReplayEngine", body: AttachVisualStrategy, draft: VisualDraft):
+def attach_visual(engine: "ReplayEngine", body: AttachStrategy, draft: VisualDraft):
     """Attach the exact validated revision to a fresh session; no provider calls."""
     spec = engine.stream_spec
     instrument = InstrumentKey(exchange=spec.exchange, market=spec.market, symbol=spec.symbol,
@@ -55,6 +57,29 @@ def attach_visual(engine: "ReplayEngine", body: AttachVisualStrategy, draft: Vis
         strategy_id=body.strategy_id, revision=body.revision, name=definition.name,
         signal_timeframe=definition.signal_timeframe,
         require_full_coverage=definition.require_full_coverage,
+        warmup_start=warmup, warmup_bars=engine.strategy_execution.warmup_bars,
+    )
+    engine.strategy_attach_request = body.model_copy(deep=True)
+
+def attach_python(engine: "ReplayEngine", body: AttachStrategy, draft: PythonDraft,
+                  runtime: ReplayPythonRuntime):
+    """Only trusted host adapter runs in API; user source stays in Docker."""
+    spec = engine.stream_spec
+    instrument = InstrumentKey(exchange=spec.exchange, market=spec.market, symbol=spec.symbol,
+                               base_timeframe=Timeframe.S30 if engine.base_seconds == 30 else Timeframe.M1)
+    validate_account_settings(instrument, body.config)
+    if body.config.historical_risk:
+        raise ValueError("Historical risk is not supported for strategy Replay yet")
+    if draft.engine != "sdk":
+        raise ValueError("Replay supports Python SDK strategies only")
+    start = engine.clock.start
+    warmup = start - timedelta(days=body.warmup_days)
+    env = StrategyEnvironment(instrument, draft.signal_timeframe, start, draft.require_full_coverage)
+    engine.initialize_strategy(instrument, body.config, lambda: runtime.open(env), warmup_start=warmup)
+    engine.strategy_attachment = ReplayStrategyInfo(
+        strategy_id=body.strategy_id, revision=body.revision, name=draft.name, kind="python",
+        image_id=runtime.sandbox.image_id, signal_timeframe=draft.signal_timeframe,
+        require_full_coverage=draft.require_full_coverage,
         warmup_start=warmup, warmup_bars=engine.strategy_execution.warmup_bars,
     )
     engine.strategy_attach_request = body.model_copy(deep=True)

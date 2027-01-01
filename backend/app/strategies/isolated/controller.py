@@ -16,11 +16,12 @@ def main():
     directory=Path(os.environ.get("STRATEGY_STATE_DIR","/run/strategy-broker"))
     directory.mkdir(mode=0o700,parents=True,exist_ok=True)
     directory.chmod(0o700)
-    stopping,ready=Event(),Event()
+    stopping,ready,replay_ready=Event(),Event(),Event()
     failed=[]
-    def broker():
+    def broker(replay=False):
         try:
-            serve(directory/"runner.sock",stopping=stopping,ready=ready)
+            serve(directory/("replay.sock" if replay else "runner.sock"),stopping=stopping,
+                  ready=replay_ready if replay else ready,replay=replay)
         except Exception:
             failed.append(True)
             log.exception("Strategy broker failed")
@@ -28,16 +29,19 @@ def main():
     for sig in (signal.SIGTERM,signal.SIGINT):
         signal.signal(sig,lambda *_:stopping.set())
     worker=Thread(target=broker,name="strategy-broker",daemon=True)
-    worker.start()
+    replay_worker=Thread(target=broker,args=(True,),name="replay-broker",daemon=True)
+    worker.start();replay_worker.start()
     try:
         while not ready.wait(.2) and not stopping.is_set():
             pass
-        if ready.is_set() and not stopping.is_set():
+        while not replay_ready.wait(.2) and not stopping.is_set():
+            pass
+        if ready.is_set() and replay_ready.is_set() and not stopping.is_set():
             serve_manager(directory/"manager.sock",stopping)
     finally:
         stopping.set()
-        worker.join(timeout=45)
-        if worker.is_alive():
+        worker.join(timeout=45);replay_worker.join(timeout=45)
+        if worker.is_alive() or replay_worker.is_alive():
             raise RuntimeError("Strategy broker did not stop; inspect sandbox containers")
     if failed:
         raise RuntimeError("Strategy broker failed")

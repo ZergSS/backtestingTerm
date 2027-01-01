@@ -216,3 +216,44 @@ def test_30s_strategy_replay():
     replay=attach(frozen,RoundTrip,timeframe=Timeframe.S30)
     replay.seek(replay.clock.end)
     assert_parity(run_backtest(frozen,RoundTrip),replay)
+
+
+def test_remote_playback_clock_caps_backlog_and_preserves_pause():
+    from types import SimpleNamespace
+    from app.replay.clock import ClockState, VirtualClock
+    from app.models.market import Exchange, Timeframe
+    from app.replay.engine import ReplayEngine
+    from app.trading import AccountConfig
+    from app.backtest.data import InstrumentKey
+    from app.strategies.sdk import SignalStrategy, StrategyEnvironment
+    from test_backtest_runner import START, MIN, bar
+
+    now = [0.]
+    end = START + 300 * MIN
+    clock = VirtualClock(START, end, speed=3600, source=lambda: now[0])
+    engine = ReplayEngine(clock, Exchange.BYBIT, Timeframe.M1, [bar(i,100) for i in range(300)])
+    instrument = InstrumentKey(exchange="bybit", market="linear", symbol="BTCUSDT")
+    env = StrategyEnvironment(instrument, Timeframe.M1, START)
+    class Noop(SignalStrategy):
+        def on_signal(self, context):
+            return None
+    engine.initialize_strategy(instrument, AccountConfig(), lambda: Noop(env))
+    events = []
+    engine.remote_runtime = SimpleNamespace(check=lambda:None, finish=lambda:events.append("finish"),
+                                            abort=lambda:events.append("abort"))
+    engine.play()
+    now[0] += 100
+    state = engine.snapshot()
+    assert state.clock.state == ClockState.PLAYING
+    assert state.strategy_processed_bars == 120
+    assert state.clock.current == START+120*MIN
+    now[0] += 100
+    state = engine.pause()
+    assert state.clock.state == ClockState.PAUSED
+    assert state.strategy_processed_bars == 240
+    assert state.clock.current == START+240*MIN
+    assert not events
+    state = engine.seek(end)
+    assert state.clock.state == ClockState.FINISHED
+    assert state.strategy_processed_bars == 300
+    assert events == ["finish"]

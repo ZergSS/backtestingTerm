@@ -126,6 +126,14 @@ class VirtualClock:
         self._state = ClockState.FINISHED if position == self.end else ClockState.PAUSED
         return self.snapshot()
 
+    def reanchor(self, position: datetime, state: ClockState) -> ClockSnapshot:
+        """Commit a processed position, discarding strategy-compute wall time."""
+        position = utc(position)
+        if not self.start <= position <= self._limit:
+            raise ValueError("Position outside replay interval")
+        self._position, self._state, self._anchor = position, state, self._source()
+        return ClockSnapshot(self.start, self.end, position, self._speed, state)
+
     def jump_gap(self, position: datetime, observed: datetime) -> ClockSnapshot:
         """Advance inside verified coverage without changing playback state."""
         now = self._source()

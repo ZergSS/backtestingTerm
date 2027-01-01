@@ -543,7 +543,7 @@ function App() {
     const controller=new AbortController();replayPending.current=controller;
     setReplayBusy(true);setReplayStrategyError('');
     let reconcile=false;
-    const timeout=window.setTimeout(()=>controller.abort(),30000);
+    const timeout=window.setTimeout(()=>controller.abort(),body?120000:30000);
     try{
       const path='/api/replay/'+id;
       if(body){
@@ -649,7 +649,7 @@ function App() {
       <div className="drawing-workspace"><Drawings timeframe={timeframe} chart={chart} prices={prices} instrument={exchange+"|"+market+"|"+symbol.trim().toUpperCase()} mode={replay?"replay":"history"} picking={picking||replayBusy} count={count} rows={rowsByTime} fibRequest={fibRequest}/><div className={"chart"+(picking?" picking":"")} ref={host}/></div>
       {replay&&automatic&&<div className="replay-strategy-status">
         <b>Автоматический режим</b>
-        <span className="replay-strategy-name">{replay.strategy_attachment?.name??'Стратегия'}{replay.strategy_attachment?' · v'+replay.strategy_attachment.revision:''}</span>
+        <span className="replay-strategy-name">{replay.strategy_attachment?.name??'Стратегия'}{replay.strategy_attachment?' · v'+replay.strategy_attachment.revision+(replay.strategy_attachment.kind==='python'?' · Python SDK':' · Visual'):''}</span>
         {replay.strategy_attachment&&<span>TF сигнала: {replay.strategy_attachment.signal_timeframe} · прогрев: {replay.strategy_attachment.warmup_bars} свечей</span>}
         <span>Обработано: {replay.strategy_processed_bars??0}</span>
         <button className="secondary" onClick={()=>setBottomOpen(true)}>Сделки и статистика</button>
@@ -669,7 +669,7 @@ function App() {
           <input aria-label="Перемотка в пределах загруженной истории" type="range" min={0} max={1000} value={Math.round(1000*(Date.parse(replay.clock.current)-Date.parse(replay.clock.start))/(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start)))} disabled={replayBusy||hasTrading||replay.clock.state==='playing'} onChange={e=>void replayCommand({action:'seek',position:new Date(Date.parse(replay.clock.start)+Number(e.target.value)/1000*(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start))).toISOString()})}/>
           <label className="replay-follow" title="Пропуск интервалов от 5 минут без свечей в загруженной истории"><input type="checkbox" checked={replay.skip_gaps} disabled={replayBusy} onChange={e=>void replayCommand({action:'skip_gaps',enabled:e.target.checked})}/>Пропускать паузы</label>
           <label className="replay-follow"><input type="checkbox" checked={followReplay} onChange={e=>{setFollowReplay(e.target.checked);if(e.target.checked){chart.current?.priceScale('right').applyOptions({autoScale:true});chart.current?.timeScale().scrollToRealTime();}}}/>Следить</label>
-          {strategySupported&&!automatic&&<button className="secondary" disabled={!!strategyBlocked} title={strategyBlocked||'Подключить сохранённую визуальную стратегию'} onClick={()=>{setReplayStrategyError('');setReplayStrategyDialog(true);}}>Подключить стратегию</button>}
+          {strategySupported&&!automatic&&<button className="secondary" disabled={!!strategyBlocked} title={strategyBlocked||'Подключить сохранённую визуальную или Python SDK стратегию'} onClick={()=>{setReplayStrategyError('');setReplayStrategyDialog(true);}}>Подключить стратегию</button>}
           <button className="secondary" title="Выйти из симулятора"  aria-label="Выйти из симулятора" onClick={()=>void load()}>✕</button>
         </>}
         {!replay&&replayBusy&&<button className="secondary" onClick={()=>{clearChart();setStatus('Подготовка Replay отменена.');}}>Отмена</button>}

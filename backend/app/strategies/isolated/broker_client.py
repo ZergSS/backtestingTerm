@@ -5,7 +5,7 @@ from time import monotonic
 
 from app.backtest.runner import BacktestCancelled
 from app.strategies.isolated.broker import (
-    BROKER_VERSION, CLOSE, CLOSED, OPEN, SocketLines,
+    BROKER_VERSION, CLOSE, CLOSED, OPEN, PING, PONG, SocketLines,
 )
 from app.strategies.isolated.protocol import MAX_REPLY, MAX_REQUEST, SandboxError, decode, encode
 
@@ -65,6 +65,21 @@ class BrokerSandbox:
             return self._read(deadline)[0]
         except (OSError, EOFError) as exc:
             raise SandboxError("Python broker disconnected") from exc
+
+    def ping(self):
+        if decode(self.exchange(encode(PING, MAX_REQUEST)), MAX_REPLY) != PONG:
+            raise SandboxError("Invalid Replay broker heartbeat")
+
+    def abort(self):
+        # Shutdown wakes any in-flight read/write; broker removes the worker
+        # on EOF. This can be called from the session registry on deletion.
+        sock = self.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
 
     def __exit__(self, exc_type, exc, tb):
         try:

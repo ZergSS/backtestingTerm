@@ -36,13 +36,16 @@ from app.providers.network import ReliableTransport, RequestPacer, bybit_verify
 from app.replay.clock import ClockState, VirtualClock
 from app.replay.engine import ReplayEngine
 from app.replay.warmup import WARMUP_BARS, recent_closed, replay_context
-from app.replay.sessions import CreateReplay, ReplayCommand, SessionRegistry, apply_command, replay_deadline
+from app.replay.sessions import CreateReplay, ReplayCommand, SessionRegistry, apply_command, replay_deadline, engine_call
 from app.strategies.http import call as strategy_call, router as strategy_router
 from app.python_projects_proxy import router as python_projects_router
 from app.strategies.service import StrategyService
 from app.strategies.store import StrategyStore
-from app.strategies.models import RunRequest, VisualDraft
-from app.replay.strategy import AttachVisualStrategy, attach_visual
+from app.strategies.models import RunRequest, VisualDraft, PythonDraft
+from app.replay.strategy import AttachStrategy, attach_visual, attach_python
+from app.replay.python_runtime import ReplayPythonRuntime, replay_socket, replay_python_available
+from app.strategies.isolated.protocol import SandboxError
+from app.backtest.runner import BacktestCancelled
 from app.backtest.preparation import prepare_backtest_input
 
 
@@ -296,7 +299,7 @@ async def create_replay(request: Request, body: CreateReplay):
         engine.stream_lock = asyncio.Lock()
         await prepare_replay_chart(request,engine,body.timeframe)
         engine.set_skip_gaps(body.skip_gaps)
-        state = engine.snapshot()
+        state = await engine_call(engine, engine.snapshot)
         return {"id": registry.add(engine), "state": state}
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -337,11 +340,11 @@ async def replay_state(request: Request, session_id: str,
                        revision: int | None = None, last_open: datetime | None = None):
     engine = replay_engine(request, session_id)
     async with engine.stream_lock:
-        state = engine.snapshot()
+        state = await engine_call(engine, engine.snapshot)
         if (state.clock.state == "playing" and
                 engine.buffered_until - state.clock.current <= timedelta(hours=4)):
             schedule_replay_extension(request.app,engine)
-            state = engine.snapshot()
+            state = await engine_call(engine, engine.snapshot)
         return replay_delta(state, revision, last_open)
 
 
@@ -365,29 +368,32 @@ async def replay_command(request: Request, session_id: str, body: ReplayCommand)
         # OUTSIDE the lock so polling and cancellation remain responsive.
         if body.action in ("step", "step_bar"):
             async with engine.stream_lock:
-                state=engine.snapshot()
+                state=await engine_call(engine, engine.snapshot)
                 task=schedule_replay_extension(request.app,engine,force=True) if (
                     engine.buffered_until-state.clock.current<=timedelta(hours=4)) else None
             if task is not None:
                 await asyncio.shield(task)
         async with engine.stream_lock:
             if body.action == "timeframe" and body.timeframe is not None:
-                playing = engine.clock.snapshot().state == "playing"
-                engine.pause()
+                # A remote clock may have reached the wall-clock end before
+                # processing its backlog. Determine playback state from
+                # committed progress, not the unprocessed clock sample.
+                playing = (await engine_call(engine, engine.snapshot)).clock.state == "playing"
+                await engine_call(engine, engine.pause)
                 try:
                     await prepare_replay_chart(request,engine,body.timeframe)
-                    result = apply_command(engine,body)
+                    result = await engine_call(engine, apply_command, engine, body)
                 finally:
-                    if playing:
-                        resumed=engine.play()
-                return resumed if playing else result
+                    if playing and not engine.strategy_error:
+                        resumed=await engine_call(engine, engine.play)
+                return resumed if playing and not engine.strategy_error else result
             if body.action in ("step","step_bar") and engine.buffer_error and (
                     engine.clock.snapshot().current>=engine.buffered_until and engine.buffered_until<engine.clock.end):
                 raise HTTPException(502,engine.buffer_error)
-            result=apply_command(engine, body)
+            result=await engine_call(engine, apply_command, engine, body)
             if body.action=="play" and engine.buffered_until-result.clock.current<=timedelta(hours=4):
                 schedule_replay_extension(request.app,engine,force=True)
-                result=engine.snapshot()
+                result=await engine_call(engine, engine.snapshot)
             return result
     except ProviderError as exc:
         raise HTTPException(502,str(exc)) from exc
@@ -537,7 +543,7 @@ async def trading_specification(request: Request, session_id: str):
 
 
 @app.post("/api/replay/{session_id}/strategy")
-async def attach_replay_strategy(request: Request, session_id: str, body: AttachVisualStrategy):
+async def attach_replay_strategy(request: Request, session_id: str, body: AttachStrategy):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         if replay_engine(request, session_id) is not engine:
@@ -545,7 +551,7 @@ async def attach_replay_strategy(request: Request, session_id: str, body: Attach
         # A lost response can be retried without resetting or rerunning the
         # strategy, even after playback or edits to the saved strategy.
         if engine.strategy_attach_request == body and engine.strategy_attachment is not None:
-            return {"state": engine.snapshot()}
+            return {"state": await engine_call(engine, engine.snapshot)}
         if engine.trading is not None:
             raise HTTPException(409, "Reset existing trading account first")
         clock = engine.clock.snapshot()
@@ -557,14 +563,41 @@ async def attach_replay_strategy(request: Request, session_id: str, body: Attach
             raise HTTPException(404, "Replay session expired or not found")
         if row["archived"]:
             raise HTTPException(409, "Strategy is archived")
-        if row["draft"]["kind"] != "visual":
-            raise HTTPException(422, "Only saved visual strategies can be attached to Replay")
         try:
-            draft = VisualDraft.model_validate(row["draft"])
-            attach_visual(engine, body, draft)
+            if row["draft"]["kind"] == "visual":
+                attach_visual(engine, body, VisualDraft.model_validate(row["draft"]))
+            else:
+                draft = PythonDraft.model_validate(row["draft"])
+                if draft.engine != "sdk":
+                    raise HTTPException(422, "Backtesting.py strategies support Backtest only")
+                service = request.app.state.strategy_service
+                if not replay_python_available(service):
+                    raise HTTPException(503, "Python Replay broker unavailable")
+                if draft.environment_image:
+                    profile = next((p for p in service.environments() if p.image_id == draft.environment_image), None)
+                    if (profile is None or profile.project_sha != draft.project_snapshot
+                            or profile.project_module != draft.project_module or profile.project_class != draft.project_class
+                            or profile.engine != draft.engine):
+                        raise HTTPException(409, "Published Python environment unavailable or mismatched")
+                if any(other.remote_runtime is not None for other, _ in request.app.state.replays.sessions.values()):
+                    raise HTTPException(409, "Another Python Replay is active; reset or close it first")
+                runtime = ReplayPythonRuntime(replay_socket(service), draft)
+                engine.remote_runtime = runtime
+                try:
+                    await engine_call(engine, attach_python, engine, body, draft, runtime)
+                    if replay_engine(request, session_id) is not engine:
+                        raise HTTPException(404, "Replay session expired or not found")
+                except BaseException:
+                    runtime.abort()
+                    engine.remote_runtime = None
+                    if engine.strategy_execution is not None:
+                        engine.reset_trading()
+                    raise
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        return {"state": engine.snapshot()}
+        except (SandboxError, BacktestCancelled) as exc:
+            raise HTTPException(502, "Python Replay initialization failed: " + str(exc)[:300]) from exc
+        return {"state": await engine_call(engine, engine.snapshot)}
 
 
 @app.post("/api/replay/{session_id}/trading/account")
@@ -573,7 +606,7 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
     async with engine.stream_lock:
         if engine.trading is not None:
             raise HTTPException(409, "Account already initialized")
-        engine.pause()
+        await engine_call(engine, engine.pause)
         limits = await instrument_limits(request, engine)
         if engine.stream_spec.market == "spot" and (body.historical_risk or body.use_risk_tiers or body.margin_mode != "isolated" or body.funding_rate):
             raise HTTPException(422, "Spot does not support derivatives risk settings")
@@ -621,7 +654,7 @@ async def create_trading_account(request: Request, session_id: str, body: Accoun
 async def reset_trading_account(request: Request, session_id: str):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
-        engine.reset_trading()
+        await engine_call(engine, engine.reset_trading)
         return {"deleted": True}
 
 
@@ -642,7 +675,7 @@ async def trading_state(request: Request, session_id: str):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         account = active_account(engine)
-        engine.snapshot()
+        await engine_call(engine, engine.snapshot)
         return account.snapshot()
 
 
@@ -651,7 +684,7 @@ async def trading_statistics(request: Request, session_id: str):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         account = active_account(engine)
-        engine.snapshot()
+        await engine_call(engine, engine.snapshot)
         # Exact risk across every sample, but materialize only chart points.
         # Full-resolution exports still use the default unsampled report.
         sample_count = len(engine.equity_history)
@@ -671,7 +704,7 @@ async def trading_export(request: Request, session_id: str, kind: str):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         account = active_account(engine)
-        state = engine.snapshot()
+        state = await engine_call(engine, engine.snapshot)
         spec = engine.stream_spec
         currency = ("RUB" if engine.exchange == Exchange.MOEX else
                     spec.symbol.upper()[:-3] if spec.market == "inverse" else "USDT")
@@ -694,7 +727,7 @@ async def risk_preview(request: Request, session_id: str, body: RiskPreviewReque
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         account = active_account(engine)
-        state = engine.snapshot()
+        state = await engine_call(engine, engine.snapshot)
         if state.clock.state != "paused":
             raise HTTPException(422, "Pause replay before calculating risk")
         try:
@@ -708,7 +741,7 @@ async def submit_paper_order(request: Request, session_id: str, body: OrderReque
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         account = manual_account(engine)
-        state = engine.snapshot()
+        state = await engine_call(engine, engine.snapshot)
         if state.clock.state == "finished":
             raise HTTPException(422, "Replay has finished")
         try:
@@ -723,7 +756,7 @@ async def cancel_paper_order(request: Request, session_id: str, order_id: str):
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         account = manual_account(engine)
-        engine.snapshot()
+        await engine_call(engine, engine.snapshot)
         try:
             account.cancel(order_id)
             return account.snapshot()
@@ -741,7 +774,7 @@ async def update_protection(request: Request, session_id: str, position_id: str,
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         account = manual_account(engine)
-        state = engine.snapshot()
+        state = await engine_call(engine, engine.snapshot)
         if state.clock.state == "finished":
             raise HTTPException(422, "Replay has finished")
         try:
@@ -756,7 +789,7 @@ async def close_paper_position(request: Request, session_id: str, body: ClosePos
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         account = manual_account(engine)
-        state = engine.snapshot()
+        state = await engine_call(engine, engine.snapshot)
         if state.clock.state == "finished":
             raise HTTPException(422, "Replay has finished")
         try:
@@ -775,7 +808,7 @@ async def amend_paper_order(request: Request, session_id: str, order_id: str, bo
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         account = manual_account(engine)
-        state = engine.snapshot()
+        state = await engine_call(engine, engine.snapshot)
         if state.clock.state == "finished":
             raise HTTPException(422, "Replay has finished")
         try:
@@ -843,7 +876,7 @@ async def position_breakeven(request: Request, session_id: str, position_id: str
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         account = manual_account(engine)
-        state = engine.snapshot()
+        state = await engine_call(engine, engine.snapshot)
         if state.clock.state != "paused":
             raise HTTPException(422, "Pause replay before moving stop")
         try:
@@ -862,7 +895,7 @@ async def update_trailing(request: Request, session_id: str, position_id: str, b
     engine = trading_replay(request, session_id)
     async with engine.stream_lock:
         account = manual_account(engine)
-        state = engine.snapshot()
+        state = await engine_call(engine, engine.snapshot)
         if state.clock.state != "paused":
             raise HTTPException(422, "Pause replay before changing trailing stop")
         try:

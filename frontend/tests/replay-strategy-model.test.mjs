@@ -33,10 +33,10 @@ test('attach uses selected immutable revision, not latest, with explicit decimal
   assert.equal(body.config.balance,'100000');
 });
 
-test('reject invalid selection, Python, unsupported warmup and numeric/risk settings',()=>{
+test('reject invalid selection, native backtesting, unsupported warmup and numeric/risk settings',()=>{
   const strategy=saved('bybit');
   const config=replayScenario('bybit','linear');
-  for(const choice of [null,{...strategy,archived:true},{...strategy,draft:{kind:'python'}},{...strategy,selected_revision:0}])
+  for(const choice of [null,{...strategy,archived:true},{...strategy,draft:{kind:'python',engine:'backtesting'}},{...strategy,selected_revision:0}])
     assert.throws(()=>makeAttachRequest(choice,'linear',config,1));
   for(const days of [-1,3,1.5])assert.throws(()=>makeAttachRequest(strategy,'linear',config,days));
   for(const values of [{balance:''},{fee_rate:'1'},{min_quantity:'0'},{price_step:'-1'},{slippage_bps:'101'},{max_leverage:'0.5'}])
@@ -55,4 +55,11 @@ test('MOEX futures need fixed guarantee margin, tick value and tick size',()=>{
   assert.equal(makeAttachRequest(strategy,'futures',complete,0).config.contract_margin,'15000');
   strategy.draft.definition.risk.leverage=2;
   assert.throws(()=>makeAttachRequest(strategy,'futures',complete,0));
+});
+
+test('SDK revision attaches with scenario; native engine remains Backtest-only',()=>{
+  const strategy={...saved('bybit',2),kind:'python',draft:{kind:'python',engine:'sdk',signal_timeframe:'5m'}};
+  const config=replayScenario('bybit','linear');
+  assert.equal(makeAttachRequest(strategy,'linear',config,1).revision,2);
+  assert.throws(()=>makeAttachRequest({...strategy,draft:{kind:'python',engine:'backtesting'}},'linear',config,1),/Backtesting.py/);
 });

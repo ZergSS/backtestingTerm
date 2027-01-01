@@ -19,6 +19,7 @@ export function ReplayStrategyDialog({exchange,market,symbol,busy,onAttach,onClo
   exchange:string;market:string;symbol:string;busy:boolean;blocked:string;
   onAttach:(body:AttachRequest)=>Promise<void>;onClose:()=>void;onOpenWorkbench:()=>void;
 }){
+  const [pythonEnabled,setPythonEnabled]=useState(false);
   const [strategies,setStrategies]=useState<StrategySummary[]>([]);
   const [strategyId,setStrategyId]=useState('');
   const [versions,setVersions]=useState<StrategyRevision[]>([]);
@@ -34,9 +35,10 @@ export function ReplayStrategyDialog({exchange,market,symbol,busy,onAttach,onClo
   useEffect(()=>{
     const c=new AbortController();
     setCatalogLoading(true);setError('');setStrategies([]);setStrategyId('');setVersions([]);setRevision(0);setSelected(null);
-    pages<StrategySummary>('/strategies',c.signal).then(rows=>{
+    Promise.all([pages<StrategySummary>('/strategies',c.signal),api<{python_replay_enabled:boolean}>('/strategies/capabilities','GET',undefined,c.signal)]).then(([rows,cap])=>{
       if(c.signal.aborted)return;
-      const available=rows.filter(s=>s.kind==='visual'&&!s.archived);
+      setPythonEnabled(cap.python_replay_enabled);
+      const available=rows.filter(s=>!s.archived);
       setStrategies(available);setStrategyId(available[0]?.id??'');
     }).catch(e=>{if(!c.signal.aborted)setError(errorText(e));}).finally(()=>{if(!c.signal.aborted)setCatalogLoading(false);});
     return()=>c.abort();
@@ -64,7 +66,7 @@ export function ReplayStrategyDialog({exchange,market,symbol,busy,onAttach,onClo
   let request:AttachRequest|null=null,invalid='';
   // Match explicit selection even during a render before effects have run.
   if(selected?.id===strategyId&&selected.selected_revision===revision){
-    try{request=makeAttachRequest(selected,market,config,warmup);}catch(e){invalid=errorText(e);}
+    try{request=makeAttachRequest(selected,market,config,warmup);if(selected.draft.kind==='python'&&!pythonEnabled){request=null;throw Error('Брокер Python Replay недоступен. Проверьте python-controller.');}}catch(e){invalid=errorText(e);}
   }
   const definition=selected?.draft.kind==='visual'?selected.draft.definition:null;
   const currency=exchange==='moex'?'RUB':market==='inverse'?symbol.toUpperCase().replace(/USD$/,''):'USDT';
@@ -78,8 +80,8 @@ export function ReplayStrategyDialog({exchange,market,symbol,busy,onAttach,onClo
       <fieldset disabled={busy} className="replay-strategy-fields">
         <div className="replay-strategy-select">
           <label>Сохранённая стратегия<select autoFocus value={strategyId} disabled={catalogLoading||!strategies.length} onChange={e=>{setError('');setStrategyId(e.target.value);setRevision(0);setSelected(null);}}>
-            {!strategies.length&&<option value="">{catalogLoading?'Загрузка…':'Нет визуальных стратегий'}</option>}
-            {strategies.map(s=><option key={s.id} value={s.id}>{s.name} · v{s.revision} · {s.id.slice(0,6)}</option>)}
+            {!strategies.length&&<option value="">{catalogLoading?'Загрузка…':'Нет сохранённых стратегий'}</option>}
+            {strategies.map(s=><option key={s.id} value={s.id}>{s.name} · {s.kind==='python'?'Python':'Visual'} · v{s.revision} · {s.id.slice(0,6)}</option>)}
           </select></label>
           <label>Версия<select value={revision||''} disabled={revisionLoading||!versions.length} onChange={e=>{setError('');setRevision(Number(e.target.value));setSelected(null);}}>
             {!versions.length&&<option value="">—</option>}{versions.map(r=><option key={r.revision} value={r.revision}>v{r.revision}</option>)}

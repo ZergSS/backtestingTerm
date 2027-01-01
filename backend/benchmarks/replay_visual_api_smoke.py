@@ -1,4 +1,4 @@
-"""Local Docker acceptance: compare saved visual strategy in Replay and Backtest."""
+"""Local Docker acceptance: compare saved visual or Python SDK strategy in Replay and Backtest."""
 import argparse
 import json
 from datetime import UTC, date, datetime, time, timedelta
@@ -12,7 +12,7 @@ import httpx
 EXAMPLES = Path(__file__).resolve().parents[1] / "strategy_examples"
 
 
-def check(client, exchange, day, timeout):
+def check(client, exchange, day, timeout, kind="visual"):
     def call(method, path, **kwargs):
         response = client.request(method, path, **kwargs)
         if response.is_error:
@@ -26,22 +26,26 @@ def check(client, exchange, day, timeout):
     config = json.loads((EXAMPLES / f"{exchange}_scenario.json").read_text())
     definition = json.loads((EXAMPLES / f"ema_cross_{exchange}.json").read_text())
     definition["name"] = f"Replay API smoke {exchange} {day} {uuid4().hex[:6]}"
-    saved = call("POST", "/api/strategies", json={"kind": "visual", "definition": definition})
+    if kind == "python":
+        source = """
+from decimal import Decimal
+from app.strategies.sdk import SignalStrategy, OrderRequest, Submit, Close
+class RoundTrip(SignalStrategy):
+    submitted = False
+    def on_signal(self, context):
+        if context.account.positions:
+            return [Close(position_id=p.id) for p in context.account.positions if not p.close_pending]
+        if not self.submitted and not context.account.pending_orders:
+            self.submitted = True
+            return [Submit(request=OrderRequest(side="long", margin=Decimal("5000")))]
+"""
+        draft = {"kind": "python", "name": definition["name"] + " SDK",
+                 "source": source,
+                 "signal_timeframe": definition["signal_timeframe"]}
+    else:
+        draft = {"kind": "visual", "definition": definition}
+    saved = call("POST", "/api/strategies", json=draft)
     base = {"strategy_id": saved["id"], "revision": 1, "config": config}
-    job = call("POST", "/api/backtests", json={**base, "instrument": instrument,
-               "warmup_start": (start-timedelta(days=1)).isoformat(),
-               "start": start.isoformat(), "end": end.isoformat()})
-    print(f"Strategy: {saved['id']}; Backtest: {job['id']}", flush=True)
-    job_path = "/api/backtests/" + job["id"]
-    deadline = monotonic() + timeout
-    while job["status"] not in ("completed", "failed", "cancelled"):
-        if monotonic() >= deadline:
-            raise TimeoutError(f"Backtest still running: {job_path}")
-        sleep(.5)
-        job = call("GET", job_path)
-    if job["status"] != "completed":
-        raise RuntimeError(job["error"] or job["status"])
-    expected = call("GET", job_path + "/report")
     replay = call("POST", "/api/replay", json={**instrument, "timeframe": "1m",
                   "start": start.isoformat(), "end": end.isoformat()})
     path = "/api/replay/" + replay["id"]
@@ -50,6 +54,24 @@ def check(client, exchange, day, timeout):
         state = call("POST", path + "/strategy", json=body)["state"]
         assert state["strategy_attachment"]["strategy_id"] == saved["id"]
         assert state["strategy_attachment"]["revision"] == 1
+        assert state["strategy_attachment"]["kind"] == kind
+        if kind == "python":
+            assert state["strategy_attachment"]["image_id"].startswith("sha256:")
+        # Ordinary Backtest must run while the persistent Replay worker is alive.
+        job = call("POST", "/api/backtests", json={**base, "instrument": instrument,
+                   "warmup_start": (start-timedelta(days=1)).isoformat(),
+                   "start": start.isoformat(), "end": end.isoformat()})
+        print(f"Strategy: {saved['id']}; Backtest: {job['id']}", flush=True)
+        job_path = "/api/backtests/" + job["id"]
+        deadline = monotonic() + timeout
+        while job["status"] not in ("completed", "failed", "cancelled"):
+            if monotonic() >= deadline:
+                raise TimeoutError(f"Backtest still running: {job_path}")
+            sleep(.5)
+            job = call("GET", job_path)
+        if job["status"] != "completed":
+            raise RuntimeError(job["error"] or job["status"])
+        expected = call("GET", job_path + "/report")
         assert state["strategy_attachment"]["warmup_bars"] == expected["metadata"]["warmup_bars"]
         assert state["strategy_processed_bars"] == 0
         # The first day is already buffered; seek processes every closed bar.
@@ -80,7 +102,7 @@ def check(client, exchange, day, timeout):
         assert denied.status_code == 409, denied.text
         call("DELETE", path + "/trading/account")
         assert not call("GET", path)["state"]["strategy_active"]
-        print(f"PASS: {exchange}/{instrument['symbol']}; {job['processed_bars']} candles; "
+        print(f"PASS: {kind}, {exchange}/{instrument['symbol']}; {job['processed_bars']} candles; "
               f"{account['trade_count']} virtual trades; equity={account['equity']}; "
               "saved revision, idempotent attach, timeframe switch, Backtest parity, reset; no real orders")
     finally:
@@ -93,13 +115,14 @@ def main():
     parser.add_argument("--base-url", default="http://127.0.0.1:8005")
     parser.add_argument("--exchange", choices=("both", "moex", "bybit"), default="both")
     parser.add_argument("--date", type=date.fromisoformat, default=date(2025, 12, 1))
+    parser.add_argument("--kind", choices=("visual", "python"), default="visual")
     parser.add_argument("--timeout", type=float, default=300)
     args = parser.parse_args()
     if args.date >= datetime.now(UTC).date() or args.timeout <= 0:
         parser.error("Choose a completed UTC day and positive timeout")
-    with httpx.Client(base_url=args.base_url, timeout=60) as client:
+    with httpx.Client(base_url=args.base_url, timeout=120) as client:
         for exchange in ("moex", "bybit") if args.exchange == "both" else (args.exchange,):
-            check(client, exchange, args.date, args.timeout)
+            check(client, exchange, args.date, args.timeout, args.kind)
 
 
 if __name__ == "__main__":

@@ -28,9 +28,13 @@ log = logging.getLogger(__name__)
 BROKER_VERSION = 1
 TOTAL_SECONDS = 900
 IDLE_SECONDS = 30
+REPLAY_TOTAL_SECONDS = 7200
+REPLAY_IDLE_SECONDS = 1800
 OPEN = {"broker": BROKER_VERSION, "op": "open"}
 CLOSE = {"broker": BROKER_VERSION, "op": "close"}
 CLOSED = {"broker": BROKER_VERSION, "op": "closed"}
+PING = {"broker": BROKER_VERSION, "op": "ping"}
+PONG = {"broker": BROKER_VERSION, "op": "pong"}
 
 
 class SocketLines:
@@ -90,9 +94,10 @@ def _pending(sock):
     return True
 
 
-def handle_connection(sock, image_id, *, stopping, sandbox_factory=DockerSandbox, profile_registry=None):
+def handle_connection(sock, image_id, *, stopping, sandbox_factory=DockerSandbox, profile_registry=None, replay=False):
     lines = SocketLines(sock, stopping.is_set)
-    deadline = monotonic() + TOTAL_SECONDS
+    total_seconds = REPLAY_TOTAL_SECONDS if replay else TOTAL_SECONDS
+    deadline = monotonic() + total_seconds
     def remaining(timeout):
         return min(deadline, monotonic() + timeout)
     def cancelled():
@@ -113,15 +118,20 @@ def handle_connection(sock, image_id, *, stopping, sandbox_factory=DockerSandbox
                 raise SandboxError("Python environment not approved by operator")
             image_id=request["profile_image"]
             engine=allowed[image_id].engine
-        with sandbox_factory(image_id, cancelled=cancelled, total_seconds=TOTAL_SECONDS) as sandbox:
+        if replay and engine != "sdk":
+            raise SandboxError("Replay requires an SDK environment")
+        with sandbox_factory(image_id, cancelled=cancelled, total_seconds=total_seconds) as sandbox:
             lines.write(encode({"broker": BROKER_VERSION, "op": "ready", "image_id": sandbox.image_id},
                                MAX_REPLY), remaining(5))
             seq = 0
             while True:
-                raw = lines.read(MAX_REQUEST, remaining(IDLE_SECONDS))
+                raw = lines.read(MAX_REQUEST, remaining(REPLAY_IDLE_SECONDS if replay else IDLE_SECONDS))
                 msg = decode(raw, MAX_REQUEST)
                 if msg == CLOSE:
                     break
+                if replay and msg == PING and seq > 0:
+                    lines.write(encode(PONG, MAX_REPLY), remaining(5))
+                    continue
                 validate_message(msg, ("version", "seq", "kind", "data"), seq)
                 kinds = (("native_init",) if seq==0 else ("native_bars","native_run","native_optimize","native_page")) if engine=="backtesting" else (("init",) if seq==0 else ("warmup","signal"))
                 if (msg["kind"] not in kinds
@@ -187,7 +197,7 @@ def _socket_owner(path):
         os.close(fd)
 
 
-def serve(path, image=DEFAULT_IMAGE, *, stopping=None, ready=None, sandbox_factory=DockerSandbox):
+def serve(path, image=DEFAULT_IMAGE, *, stopping=None, ready=None, sandbox_factory=DockerSandbox, replay=False):
     """Serve sequentially. The private parent dir is the access-control boundary."""
     stopping = stopping if stopping is not None else Event()
     path = Path(path).absolute()
@@ -216,7 +226,7 @@ def serve(path, image=DEFAULT_IMAGE, *, stopping=None, ready=None, sandbox_facto
                         continue
                     with sock:
                         handle_connection(sock, image_id, stopping=stopping, sandbox_factory=sandbox_factory,
-                                          profile_registry=registry_path(path))
+                                          profile_registry=registry_path(path), replay=replay)
             finally:
                 path.unlink(missing_ok=True)
 
