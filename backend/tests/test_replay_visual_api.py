@@ -217,6 +217,13 @@ class ReplayVisualAPI(IsolatedAsyncioTestCase):
             self.assertEqual([m["kind"] for m in factory.frames], ["init","warmup"]+["signal"]*6)
             self.assertEqual(self.engine.strategy_execution.processed_bars, 6)
             self.assertGreater(len(self.engine.trading.trades),0)
+            diagnostics = (await self.client.get(self.url+"/strategy/diagnostics",
+                params={"as_of":self.engine.clock.end.isoformat()})).json()
+            self.assertEqual(diagnostics["kind"],"python")
+            self.assertFalse(diagnostics["samples"]["rows"])
+            self.assertEqual(len([e for e in diagnostics["events"]["rows"] if e["kind"]=="exit"]),1)
+            self.assertEqual(len([e for e in diagnostics["events"]["rows"] if e["kind"]=="command"]),
+                             len(self.engine.strategy_execution.command_log))
             from app.strategies.isolated.host import RemoteStrategy
             from app.strategies.sdk import run_strategy
             dataset = HistoricalDataset.from_history(
@@ -238,3 +245,54 @@ class ReplayVisualAPI(IsolatedAsyncioTestCase):
             self.assertTrue(channels[1].closed)
             self.assertEqual((await self.client.post(self.url+"/command",json={"action":"play"})).status_code,422)
             await self.client.delete(self.url)
+
+    async def test_strategy_diagnostics_observation_and_reset(self):
+        from app.technical.api import PeriodSpec
+        self.session()
+        definition = self.draft.definition.model_copy(update={"indicators": (
+            PeriodSpec(id="observed-ema", kind="ema", period=2),)})
+        saved = await self.store.create(self.draft.model_copy(update={"definition": definition}))
+        self.body["strategy_id"] = saved["id"]
+        path = self.url+"/strategy/diagnostics"
+        async def read(time, **kwargs):
+            result = await self.client.get(path, params={"as_of":time.isoformat(), **kwargs})
+            self.assertEqual(result.status_code,200,result.text)
+            return result.json()
+        self.assertEqual((await self.client.get(path,params={"as_of":START.isoformat()})).status_code,409)
+        self.assertEqual((await self.attach()).status_code,200)
+        initial = await read(self.engine.clock.start)
+        self.assertFalse(initial["events"]["rows"])
+        self.assertFalse(initial["samples"]["rows"])
+        self.assertEqual(initial["indicators"][0]["id"],"observed-ema")
+        await self.command("step")
+        first = await read(START+2*MIN)
+        self.assertEqual([e["action"] for e in first["events"]["rows"]],["Submit"])
+        self.assertTrue(first["events"]["rows"][0]["accepted"])
+        self.assertEqual(first["samples"]["rows"][0]["values"]["observed-ema"]["value"],100)
+        self.assertEqual(first["events"]["rows"][0]["bar_open"], (START+MIN).isoformat())
+        await self.command("step")
+        second = await read(START+3*MIN,after_events=first["events"]["next"],after_samples=first["samples"]["next"])
+        self.assertEqual([e["kind"] for e in second["events"]["rows"]],["entry"])
+        self.assertNotEqual(second["events"]["rows"][0]["bar_open"],first["events"]["rows"][0]["bar_open"])
+        self.engine.install_chart_context(Timeframe.M5, ())
+        await self.command("timeframe",timeframe="5m")
+        await self.command("seek",position=self.engine.clock.end.isoformat())
+        full = await read(self.engine.clock.end)
+        self.assertEqual(full["id"],initial["id"])
+        self.assertEqual([e["kind"] for e in full["events"]["rows"]],["command","entry","command","exit"])
+        self.assertEqual(len(full["samples"]["rows"]),6)
+        self.assertEqual(len(self.engine.trading.trades),1)
+        old = await read(START+2*MIN)
+        self.assertEqual(old["events"],first["events"])
+        self.assertEqual(old["samples"],first["samples"])
+        self.assertEqual(self.engine.strategy_execution.processed_bars,6)
+        page = await read(self.engine.clock.end,after_events=1,limit=1)
+        self.assertEqual(page["events"]["next"],2)
+        self.assertTrue(page["events"]["more"])
+        await self.client.delete(self.url+"/trading/account")
+        self.assertEqual((await self.client.get(path,params={"as_of":START.isoformat()})).status_code,409)
+        await self.command("stop")
+        self.assertEqual((await self.attach()).status_code,200)
+        fresh = await read(self.engine.clock.start)
+        self.assertNotEqual(fresh["id"],initial["id"])
+        self.assertFalse(fresh["events"]["rows"])

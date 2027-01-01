@@ -13,6 +13,7 @@ import { Screener } from './screener';
 import { DateTimeField } from './date-time-field';
 import { replayEnd } from './replay-period';
 import { prepareReplayPatch } from './replay-data';
+import {locateBar} from './replay-diagnostics-model';
 import { ReplayStrategyDialog } from './replay-strategy-dialog';
 import { attachBlockReason,supportedReplayStrategy,type AttachRequest,type StrategyState } from './replay-strategy-model';
 const StrategyWorkbench = lazy(()=>import('./strategy-workbench').then(m=>({default:m.StrategyWorkbench})));
@@ -117,6 +118,7 @@ function App() {
   const [replay,setReplay]=useState<ReplayState|null>(null);
   const [replayStrategyDialog,setReplayStrategyDialog]=useState(false);
   const [replayStrategyError,setReplayStrategyError]=useState('');
+  const [journalRequest,setJournalRequest]=useState(0);
   const automatic=!!replay?.strategy_active;
   const hasTrading=tradingActive||automatic;
   const [replayBusy,setReplayBusy]=useState(false);
@@ -409,8 +411,21 @@ function App() {
     const id=replayId.current;replayId.current=null;
     if(id)void fetch('/api/replay/'+id,{method:'DELETE'}).catch(()=>{});
     replayCursor.current=null;replayRetryAt.current=0;
-    setTradingActive(false);setReplayStrategyDialog(false);setReplayStrategyError('');setBottomOpen(false);setRiskDraft(null);
+    setTradingActive(false);setReplayStrategyDialog(false);setReplayStrategyError('');setJournalRequest(0);setBottomOpen(false);setRiskDraft(null);
     polling.current=false;setReplay(null);setReplayBusy(false);
+  }
+  function locateReplayEvent(time:number){
+    const entries=[...rowsByTime.current.entries()].sort((a,b)=>a[0]-b[0]);
+    const target=locateBar(entries,time);
+    const api=chart.current;
+    if(target===null||!api)return false;
+    const index=entries.findIndex(([t])=>t===target);
+    setFollowReplay(false);
+    const from=entries[Math.max(0,index-28)][0] as UTCTimestamp;
+    const to=entries[Math.min(entries.length-1,index+28)][0] as UTCTimestamp;
+    if(to>from)api.timeScale().setVisibleRange({from,to});
+    else api.timeScale().fitContent();
+    return true;
   }
   function showReplay(state:ReplayState, reset=false, delta=false){
     const rows=state.bars.map(x=>x.candle);
@@ -555,7 +570,7 @@ function App() {
       }else{
         await replayRequest(path+'/trading/account',controller.signal,undefined,'DELETE');
         const result=await replayRequest<{state:ReplayState;reset:boolean}>(path,controller.signal);
-        if(!controller.signal.aborted&&replayId.current===id){showReplay(result.state);setTradingActive(false);setBottomOpen(false);}
+        if(!controller.signal.aborted&&replayId.current===id){showReplay(result.state);setTradingActive(false);setJournalRequest(0);setBottomOpen(false);}
       }
       if(controller.signal.aborted&&replayId.current===id)throw Error('Не получен ответ сервера. Проверяем состояние Replay.');
       replayRetryAt.current=0;
@@ -640,7 +655,7 @@ function App() {
       <label className="check"><input type="checkbox" checked={showGrid} onChange={e=>setShowGrid(e.target.checked)}/>Сетка</label>
       <label className="check"><input type="checkbox" checked={logScale} onChange={e=>setLogScale(e.target.checked)}/>Логарифмическая шкала</label>
       <button className="secondary" onClick={()=>chart.current?.priceScale('right').applyOptions({autoScale:true})}>Автомасштаб цены</button>
-      {replay&&replayId.current&&strategySupported&&<Trading automatic={automatic} processed={replay.strategy_processed_bars??0} locked={replayBusy} riskDraft={!automatic&&riskDraft?.session===replayId.current?riskDraft:undefined} futures={exchange==='moex'&&market==='futures'} moex={exchange==='moex'} spot={market==='spot'} inverse={market==='inverse'} symbol={symbol.trim()} key={replayId.current} session={replayId.current} host={host} chart={chart} bottom={bottomRef} prices={prices} playing={replay.clock.state==='playing'} current={replay.clock.current} onActive={setTradingActive}/>}
+      {replay&&replayId.current&&strategySupported&&<Trading journalRequest={journalRequest} rows={rowsByTime} chartVersion={indicatorVersion} onLocate={locateReplayEvent} formatEventTime={value=>formatTime(Math.floor(Date.parse(value)/1000) as UTCTimestamp,zone,exchange)} automatic={automatic} processed={replay.strategy_processed_bars??0} locked={replayBusy} riskDraft={!automatic&&riskDraft?.session===replayId.current?riskDraft:undefined} futures={exchange==='moex'&&market==='futures'} moex={exchange==='moex'} spot={market==='spot'} inverse={market==='inverse'} symbol={symbol.trim()} key={replayId.current} session={replayId.current} host={host} chart={chart} bottom={bottomRef} prices={prices} playing={replay.clock.state==='playing'} current={replay.clock.current} onActive={setTradingActive}/>}
     </aside>
     <section className="panel"><div className="chart-title"><strong>{loaded || 'График OHLCV'}</strong><span>Свечей: {count}</span><button className="secondary" onClick={()=>chart.current?.timeScale().fitContent()}>Весь загруженный участок</button>{hasEarlier && <button className="secondary" disabled={busy} onClick={()=>void loadPage()}>Ранее</button>}</div>
       <div className="frame-buttons">{frames.map(frame=><button key={frame} disabled={replayBusy||frame==='30s'&&(!supports30s||!!replay&&!replayBase30s.current)} title={frame==='30s'?'Архив сделок Bybit USDT Linear. Для Replay выберите 30s до запуска.':undefined} className={frame===timeframe?"active":"secondary"} onClick={()=>{if(frame!==timeframe)chooseFrame(frame);}}>{frame}</button>)}<Indicators host={host} chart={chart} prices={prices} rows={rowsByTime} version={indicatorVersion} scope={exchange+'|'+market+'|'+symbol+'|'+timeframe+'|'+(replay?replayId.current+'|'+replay.revision:'history')} exchange={exchange} market={market} symbol={symbol} timeframe={timeframe} replay={!!replay} asOf={replay?.clock.current??new Date(history.current?.end??Date.now()).toISOString()} fib={()=>setFibRequest(v=>v+1)}/></div>
@@ -653,6 +668,7 @@ function App() {
         {replay.strategy_attachment&&<span>TF сигнала: {replay.strategy_attachment.signal_timeframe} · прогрев: {replay.strategy_attachment.warmup_bars} свечей</span>}
         <span>Обработано: {replay.strategy_processed_bars??0}</span>
         <button className="secondary" onClick={()=>setBottomOpen(true)}>Сделки и статистика</button>
+        <button className="secondary" onClick={()=>{setBottomOpen(true);setJournalRequest(v=>v+1);}}>Журнал стратегии</button>
         <button className="secondary" disabled={replayBusy} onClick={()=>{if(window.confirm('Отключить стратегию? Виртуальный счёт, позиции и история сделок будут удалены. Сначала экспортируйте статистику при необходимости.'))void changeReplayStrategy().catch(()=>{});}}>Отключить стратегию</button>
         {replay.strategy_error&&<span role="alert">Ошибка исполнения стратегии. Отключите её и начните Replay заново. {replay.strategy_error}</span>}
       </div>}

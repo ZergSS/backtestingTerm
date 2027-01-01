@@ -271,3 +271,18 @@ footer { flex: none; font-size: 10px; }
 .paper-auto-note { display:flex; flex-direction:column; gap:5px; padding:7px; background:#13242c; border-radius:4px; color:#90d5d0; }
 .paper-chart-readonly .paper-chart-tag { pointer-events:none; }
 .paper-auto-tag { padding:3px 6px; font-size:10px; }
+
+.strategy-journal { flex:1 1 100%; min-width:0; display:grid; gap:8px; }
+.strategy-journal-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; }
+.strategy-journal-toolbar label { display:flex; align-items:center; gap:6px; font-size:12px; }
+.strategy-journal-toolbar select { max-width:min(360px,100%); }
+.strategy-journal-table { max-width:100%; overflow:auto; }
+.strategy-journal-table table { width:100%; border-collapse:collapse; text-align:left; font-size:12px; }
+.strategy-journal-table th,.strategy-journal-table td { border-bottom:1px solid #293548; padding:6px 9px; vertical-align:top; }
+.strategy-journal-table td:first-child { white-space:nowrap; }
+.strategy-journal-table td small { color:#91a1b5; margin-left:5px; }
+.strategy-journal-table pre { max-width:340px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:11px; }
+.strategy-journal-table summary { cursor:pointer; color:#91b5d5; }
+.journal-ok { color:#65cbb7; }
+.journal-bad { color:#fca5a5; }
+.journal-trade-links { display:flex; gap:5px; margin-top:3px; }

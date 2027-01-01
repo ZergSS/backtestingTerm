@@ -11,7 +11,7 @@ import certifi
 
 import httpx
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -22,7 +22,7 @@ from app.trading import AccountConfig, OrderRequest, ProtectionLevels, RiskTier
 from app.risk_preview import RiskPreviewRequest, preview
 from app.statistics import report
 from app.statistics_export import export_csv
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 from decimal import Decimal
 from app.cache.candles import CandleCache
 from app.cache.parquet import ParquetCache
@@ -598,6 +598,24 @@ async def attach_replay_strategy(request: Request, session_id: str, body: Attach
         except (SandboxError, BacktestCancelled) as exc:
             raise HTTPException(502, "Python Replay initialization failed: " + str(exc)[:300]) from exc
         return {"state": await engine_call(engine, engine.snapshot)}
+
+
+@app.get("/api/replay/{session_id}/strategy/diagnostics")
+async def replay_strategy_diagnostics(request: Request, session_id: str, as_of: AwareDatetime,
+                                      after_events: int | None = Query(None, ge=0),
+                                      after_samples: int | None = Query(None, ge=0),
+                                      limit: int = Query(500, ge=1, le=1000)):
+    engine = trading_replay(request, session_id)
+    async with engine.stream_lock:
+        if engine.diagnostics is None:
+            raise HTTPException(409, "No active strategy")
+        # No snapshot()/clock mutation/IPC here. Browser's chart watermark
+        # prevents ahead-of-chart data from parallel account polling.
+        result = engine.diagnostics.report(as_of, after_events, after_samples, limit)
+        result["strategy_error"] = engine.strategy_error
+        result["kind"] = engine.strategy_attachment.kind
+        result["signal_timeframe"] = engine.strategy_attachment.signal_timeframe
+        return result
 
 
 @app.post("/api/replay/{session_id}/trading/account")

@@ -15,6 +15,7 @@ from app.replay.clock import ClockSnapshot, ClockState, VirtualClock, utc
 from app.replay.history import ReplayHistory
 from app.replay.strategy import AttachStrategy, ReplayStrategyInfo
 from app.replay.python_runtime import ReplayPythonRuntime
+from app.replay.diagnostics import ReplayDiagnostics
 from app.strategies.isolated.protocol import SandboxError
 from time import monotonic
 
@@ -56,6 +57,7 @@ class ReplayEngine:
         self.strategy_attachment: ReplayStrategyInfo | None = None
         self.strategy_attach_request: AttachStrategy | None = None
         self.remote_runtime: ReplayPythonRuntime | None = None
+        self.diagnostics: ReplayDiagnostics | None = None
         self.trade_cursor = 0
         self.equity_history: list[EquityPoint] = []
         self.base_seconds = base_seconds
@@ -165,8 +167,13 @@ class ReplayEngine:
                     self.trading.on_candle(candle)
                     self.record_equity(candle.close_time)
                 else:
+                    pending = self.trading.pending_orders() if self.diagnostics is not None else ()
                     try:
-                        self.strategy_execution.advance(candle)
+                        try:
+                            self.strategy_execution.advance(candle)
+                        finally:
+                            if self.diagnostics is not None:
+                                self.diagnostics.capture(self.strategy_execution, candle, pending)
                     except Exception as exc:
                         # The account and strategy may already have mutated.
                         # Do not retry the same candle or continue with future
@@ -178,6 +185,9 @@ class ReplayEngine:
                         else:
                             self.strategy_error = "Strategy execution failed; reset account required"
                             clock = self.clock.seek(candle.close_time)
+                        if self.diagnostics is not None:
+                            self.diagnostics.events.append(time=candle.close_time, bar_open=candle.open_time,
+                                kind="error", action="Execution", reason=self.strategy_error)
                         target = self.trade_cursor
                         break
                 self.trade_cursor += 1
@@ -336,6 +346,7 @@ class ReplayEngine:
             self.pause()
         self.trading = None
         self.strategy_execution = None
+        self.diagnostics = None
         self.strategy_error = None
         self.strategy_attachment = None
         self.strategy_attach_request = None

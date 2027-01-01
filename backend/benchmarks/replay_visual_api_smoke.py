@@ -86,6 +86,16 @@ class RoundTrip(SignalStrategy):
         state = call("POST", path + "/command", json={"action": "seek", "position": end.isoformat()})
         assert not state["strategy_error"], state["strategy_error"]
         account = call("GET", path + "/trading")
+        diag = call("GET", path + "/strategy/diagnostics", params={"as_of":end.isoformat(),"limit":1000})
+        events = diag["events"]["rows"]
+        assert not diag["events"]["truncated"], "Smoke event count exceeds diagnostic page"
+        assert len([e for e in events if e["kind"]=="exit"]) == len(expected["trades"])
+        assert len([e for e in events if e["kind"]=="command"]) == len(expected["commands"])
+        assert all(datetime.fromisoformat(e["time"]) <= end for e in events)
+        if kind == "visual":
+            assert diag["indicators"] and diag["samples"]["rows"]
+        else:
+            assert not diag["samples"]["rows"]
         stats = call("GET", path + "/trading/statistics")
         assert state["strategy_processed_bars"] == job["processed_bars"] > 0
         assert stats["sample_count"] == job["processed_bars"] + 1
@@ -104,7 +114,7 @@ class RoundTrip(SignalStrategy):
         assert not call("GET", path)["state"]["strategy_active"]
         print(f"PASS: {kind}, {exchange}/{instrument['symbol']}; {job['processed_bars']} candles; "
               f"{account['trade_count']} virtual trades; equity={account['equity']}; "
-              "saved revision, idempotent attach, timeframe switch, Backtest parity, reset; no real orders")
+              "saved revision, idempotent attach, timeframe switch, Backtest parity, diagnostics, reset; no real orders")
     finally:
         call("DELETE", path)
     print("Strategy and Backtest retained for inspection; temporary Replay removed.")

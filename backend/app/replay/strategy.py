@@ -11,6 +11,7 @@ from app.strategies.sdk import StrategyEnvironment
 from app.strategies.visual import VisualStrategy, validate_visual_account
 from app.trading import AccountConfig
 from app.replay.python_runtime import ReplayPythonRuntime
+from app.replay.diagnostics import ReplayDiagnostics
 
 if TYPE_CHECKING:
     from app.replay.engine import ReplayEngine
@@ -51,8 +52,11 @@ def attach_visual(engine: "ReplayEngine", body: AttachStrategy, draft: VisualDra
     warmup = start - timedelta(days=body.warmup_days)
     env = StrategyEnvironment(instrument, definition.signal_timeframe, start,
                               definition.require_full_coverage)
-    engine.initialize_strategy(instrument, config, lambda: VisualStrategy(env, definition),
+    diagnostics = ReplayDiagnostics(engine.base_seconds, definition.indicators)
+    engine.initialize_strategy(instrument, config,
+                               lambda: VisualStrategy(env, definition, observer=diagnostics.observe_visual),
                                warmup_start=warmup)
+    engine.diagnostics = diagnostics
     engine.strategy_attachment = ReplayStrategyInfo(
         strategy_id=body.strategy_id, revision=body.revision, name=definition.name,
         signal_timeframe=definition.signal_timeframe,
@@ -76,6 +80,7 @@ def attach_python(engine: "ReplayEngine", body: AttachStrategy, draft: PythonDra
     warmup = start - timedelta(days=body.warmup_days)
     env = StrategyEnvironment(instrument, draft.signal_timeframe, start, draft.require_full_coverage)
     engine.initialize_strategy(instrument, body.config, lambda: runtime.open(env), warmup_start=warmup)
+    engine.diagnostics = ReplayDiagnostics(engine.base_seconds)
     engine.strategy_attachment = ReplayStrategyInfo(
         strategy_id=body.strategy_id, revision=body.revision, name=draft.name, kind="python",
         image_id=runtime.sandbox.image_id, signal_timeframe=draft.signal_timeframe,

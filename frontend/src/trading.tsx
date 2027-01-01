@@ -1,6 +1,8 @@
 import {useEffect,useRef,useState, type RefObject} from 'react';
 import {createPortal} from 'react-dom';
 import {TradingStatistics} from './statistics';
+import {useReplayDiagnostics,StrategyJournal} from './replay-diagnostics';
+import type {ReplayCandle} from './replay-data';
 import {type IChartApi,type ISeriesApi,type IPriceLine,LineStyle} from 'lightweight-charts';
 
 type ProtectionMode='price'|'price_pct'|'margin_pct'|'pnl';
@@ -24,7 +26,7 @@ function previewLevel(value:string,mode:ProtectionMode,entry:number,leverage:num
 type Specification={min_price?:string|number|null;max_price?:string|number|null;contract_margin?:number;tick_value?:number;price_step:string|number;quantity_step:number;min_quantity:number;min_notional:number;max_quantity:number;max_market_quantity:number;max_leverage:number;leverage_step:number};
 type Position={trailing_pct:string|null;trailing_stop:string|null;maintenance_rate:string|null;breakeven_price:string|null;order_id:string;side:string;entry:string;quantity:string;margin:string;leverage:number;stop_loss:string|null;take_profit:string|null;liquidation_price:string|null;unrealized_pnl:string;close_pending:boolean};
 type Order={id:string;status:string;reason:string;request:{side:string;kind:string;margin:string;leverage:number;price:string|null}};
-type Trade={order_id:string;side:string;entry:string;exit:string;quantity:string;net_pnl:string;reason:string;closed_at:string};
+type Trade={opened_at:string;order_id:string;side:string;entry:string;exit:string;quantity:string;net_pnl:string;reason:string;closed_at:string};
 type Account={guarantee_margin?:string;margin_shortfall?:string;variation_margin?:string;equity_usd?:string|null;margin_mode:'isolated'|'cross'|'spot'|'guarantee';base_balance?:string;base_available?:string;base_reserved?:string;average_entry?:string|null;maintenance_margin:string|null;mark_price?:string|null;cash:string;equity:string;available:string;reserved:string;mark:string|null;realized_pnl:string;unrealized_pnl:string;positions:Position[];pending_orders:Order[];orders:Order[];trades:Trade[];trade_count:number};
 // Quantize chart-generated prices to the decimal precision of the exchange tick.
 function tickPrice(value:number,tickValue:string|number|undefined){
@@ -35,8 +37,8 @@ function tickPrice(value:number,tickValue:string|number|undefined){
   return (Math.round(value/tick)*tick).toFixed(digits);
 }
 const fmt=(n:string|number|null|undefined,digits=4)=>n==null?'—':Number(n).toLocaleString('ru-RU',{maximumFractionDigits:digits});
-type Props={automatic?:boolean;locked?:boolean;processed?:number;riskDraft?:{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string};futures?:boolean;moex?:boolean;spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
-export function Trading({automatic=false,locked=false,processed=0,riskDraft,futures=false,moex=false,spot=false,inverse=false,symbol="",session,host,chart,bottom,prices,playing,current,onActive}:Props){
+type Props={journalRequest:number;rows:RefObject<Map<number,ReplayCandle>>;chartVersion:number;onLocate:(time:number)=>boolean;formatEventTime:(time:string)=>string;automatic?:boolean;locked?:boolean;processed?:number;riskDraft?:{session:string;side:string;margin:string;leverage:number;stop_loss:string;take_profit:string;sl_mode:string;tp_mode:string};futures?:boolean;moex?:boolean;spot?:boolean;inverse?:boolean;symbol?:string;session:string;host:RefObject<HTMLDivElement|null>;chart:RefObject<IChartApi|null>;bottom:RefObject<HTMLDivElement|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;playing:boolean;current:string;onActive:(active:boolean)=>void};
+export function Trading({journalRequest,rows,chartVersion,onLocate,formatEventTime,automatic=false,locked=false,processed=0,riskDraft,futures=false,moex=false,spot=false,inverse=false,symbol="",session,host,chart,bottom,prices,playing,current,onActive}:Props){
   const paneHeight=()=>chart.current?.panes()[0]?.getHeight()??host.current?.clientHeight??0;
   const priceAtY=(y:number)=>y>=0&&y<paneHeight()?prices.current?.coordinateToPrice(y):null;
   const currency=moex?'RUB':inverse?symbol.toUpperCase().replace(/USD$/,''):'USDT';
@@ -47,6 +49,12 @@ export function Trading({automatic=false,locked=false,processed=0,riskDraft,futu
   const [strategyAccount,setStrategyAccount]=useState<Account|null>(null);
   const [strategyAccountError,setStrategyAccountError]=useState('');
   const account=automatic?strategyAccount:manualAccount;
+  const diag=useReplayDiagnostics({enabled:automatic,session,current,locked,playing,spot,rows,chart,prices,version:chartVersion});
+  const [locateNotice,setLocateNotice]=useState('');
+  function locateTrade(time:string){
+    const seconds=diag.data?.baseSeconds;
+    if(seconds!==undefined)setLocateNotice(onLocate(Date.parse(time)/1000-seconds)?'':'Свеча вне загруженного участка. Попробуйте старший таймфрейм.');
+  }
   const [balance,setBalance]=useState(moex?'100000':inverse?'0.01':'1000');
   const [fee,setFee]=useState(moex?'0.05':spot?'0.1':'0.055');
   const [makerFee,setMakerFee]=useState(moex?'0.05':spot?'0.1':'0.02');
@@ -72,6 +80,7 @@ export function Trading({automatic=false,locked=false,processed=0,riskDraft,futu
   const busy=actionBusy||locked;
   const [error,setError]=useState('');
   const [tab,setTab]=useState('positions');
+  useEffect(()=>{if(automatic&&journalRequest>0)setTab('journal');},[journalRequest,automatic]);
   const [fraction,setFraction]=useState('1');
   const [editing,setEditing]=useState<string|null>(null);
   const [editSL,setEditSL]=useState('');
@@ -132,7 +141,7 @@ export function Trading({automatic=false,locked=false,processed=0,riskDraft,futu
     return()=>{controller.abort();if(timer!==undefined)clearTimeout(timer);};
   },[automatic,session,playing,locked]);
   useEffect(()=>{
-    if(automatic){setMenu(null);setEditing(null);dragRef.current=null;setDragged(null);}
+    if(automatic){setMenu(null);setEditing(null);dragRef.current=null;setDragged(null);}else if(tab==='journal')setTab('positions');
   },[automatic]);
   useEffect(()=>{
     const series=prices.current;if(!series)return;
@@ -338,11 +347,12 @@ export function Trading({automatic=false,locked=false,processed=0,riskDraft,futu
       </>}
       {(automatic?strategyAccountError:error)&&<small role="alert">{(automatic?strategyAccountError:error).replace(/^Error: /,'')}</small>}
     </>}
-  </section>{chartControls}{automatic&&!account&&portal&&createPortal(<div className="paper-bottom-content"><span role="status">{strategyAccountError||'Получение виртуального счёта…'}</span></div>,portal)}{account&&portal&&createPortal(<div className="paper-bottom-content">        <div className="paper-tabs">{[['positions','Позиции'],['orders','Ордера'],['trades','Сделки'],['statistics','Статистика']].map(([id,label])=><button key={id} className={tab===id?'active':'secondary'} onClick={()=>setTab(id)}>{label}</button>)}</div>
+  </section>{chartControls}{automatic&&!account&&portal&&createPortal(<div className="paper-bottom-content"><span role="status">{strategyAccountError||'Получение виртуального счёта…'}</span></div>,portal)}{account&&portal&&createPortal(<div className="paper-bottom-content">        <div className="paper-tabs">{[['positions','Позиции'],['orders','Ордера'],['trades','Сделки'],['statistics','Статистика'],...(automatic?[['journal','Журнал стратегии']]:[])].map(([id,label])=><button key={id} className={tab===id?'active':'secondary'} onClick={()=>setTab(id)}>{label}</button>)}</div>
         {tab==='positions'&&<>{!automatic&&<label>Доля закрытия<select value={fraction} onChange={e=>setFraction(e.target.value)}><option value="1">100%</option><option value=".5">50%</option><option value=".25">25%</option></select></label>}{account.positions.map(p=><article key={p.order_id} className="paper-item"><strong>{spot?"BUY":futures?p.side.toUpperCase():p.side.toUpperCase()+" · "+p.leverage+"×"}</strong><span>Вход {fmt(p.entry,10)} · Кол-во {fmt(p.quantity,8)}</span><span>{spot?"Себестоимость":futures?"ГО":"Маржа"} {fmt(p.margin,inverse?10:4)} {currency} · PnL {fmt(p.unrealized_pnl,inverse?10:4)}</span><span>SL {fmt(p.stop_loss,10)} · TP {fmt(p.take_profit,10)}</span><span>{futures?"Сценарное ГО":spot?"Без ликвидации":account.margin_mode==="cross"?"Общая ликвидация":"Ликвидация ≈ "+fmt(p.liquidation_price,10)} · BE {fmt(p.breakeven_price,10)}</span><span>{!spot&&!futures&&<>MMR {fmt(Number(p.maintenance_rate)*100,4)}% · </>}TS {fmt(p.trailing_pct)}% / {fmt(p.trailing_stop,10)}</span>{!automatic&&<><button className="secondary" disabled={busy||playing} onClick={()=>{const v=window.prompt("Trailing Stop: расстояние в % от цены. Пустое поле — отключить.",p.trailing_pct??"1");if(v===null)return;const value=v.trim().replace(",",".");if(value&&(!Number.isFinite(Number(value))||Number(value)<=0||Number(value)>=100)){setError("Введите процент между 0 и 100");return;}void action("/positions/"+p.order_id+"/trailing","PATCH",{percent:value||null});}}>Trailing Stop</button><button className="secondary" disabled={busy||p.close_pending} onClick={()=>void action('/close','POST',{position_id:p.order_id,fraction})}>{p.close_pending?'Закрытие ожидается':'Закрыть'}</button><button className="secondary" disabled={busy} onClick={()=>{setEditing(p.order_id);setEditSL(p.stop_loss??'');setEditTP(p.take_profit??'');setEditSLMode('price');setEditTPMode('price');}}>Изменить SL/TP</button>{editing===p.order_id&&<form className="paper-form" onSubmit={e=>{e.preventDefault();void action('/positions/'+p.order_id,'PATCH',{stop_loss:editSL||null,take_profit:editTP||null,sl_mode:editSLMode,tp_mode:editTPMode});setEditing(null);}}><ProtectionInput currency={currency} priceCurrency={priceCurrency} label="SL" value={editSL} mode={editSLMode} onValue={setEditSL} onMode={setEditSLMode}/><ProtectionInput currency={currency} priceCurrency={priceCurrency} label="TP" value={editTP} mode={editTPMode} onValue={setEditTP} onMode={setEditTPMode}/><small>От цены входа позиции, до расходов.</small><button disabled={busy}>Применить</button></form>}</>}</article>)}{!account.positions.length&&<small>Нет открытых позиций</small>}</>}
         {tab==='orders'&&<>{!account.orders.length&&<small>Нет заявок</small>}{[...account.pending_orders,...account.orders.filter(o=>o.status!=='pending').slice().reverse()].map(o=><article className="paper-item" key={o.id}><strong>{spot?(o.request.side==="long"?"BUY":"SELL"):o.request.side.toUpperCase()} {o.request.kind}</strong><span>{o.status} · {fmt(o.request.price,10)} · {fmt(o.request.margin,8)} {futures?"контр.":spot&&o.request.side==="short"?"ед. актива":currency}</span>{o.reason&&<small>{o.reason}</small>}{!automatic&&o.status==='pending'&&<button className="secondary" disabled={busy} onClick={()=>void action('/orders/'+o.id,'DELETE')}>Отменить</button>}</article>)}</>}
         {(automatic?strategyAccountError:error)&&<small className="paper-action-error" role="alert">{automatic?strategyAccountError:error}</small>}
+        {automatic&&tab==='journal'&&<StrategyJournal diag={diag} onLocate={onLocate} formatTime={formatEventTime} spot={spot} currency={currency}/>}
         {tab==='statistics'&&<TradingStatistics session={session} current={current} currency={currency} spot={spot}/>}
-        {tab==='trades'&&<><small>Сделок: {account.trade_count} · последние 100</small>{account.trades.slice().reverse().map((t,i)=><article className="paper-item" key={t.order_id+i}><strong>{t.side.toUpperCase()} · {fmt(t.net_pnl,inverse?10:4)} {currency}</strong><span>{fmt(t.entry,10)} → {fmt(t.exit,10)}</span><span>{t.reason} · {t.closed_at}</span></article>)}</>}
+        {tab==='trades'&&<><small>Сделок: {account.trade_count} · последние 100</small>{account.trades.slice().reverse().map((t,i)=><article className="paper-item" key={t.order_id+i}><strong>{t.side.toUpperCase()} · {fmt(t.net_pnl,inverse?10:4)} {currency}</strong><span>{fmt(t.entry,10)} → {fmt(t.exit,10)}</span><span>{t.reason} · {formatEventTime(t.closed_at)}</span>{automatic&&<div className="journal-trade-links"><button className="secondary" disabled={!diag.data} onClick={()=>locateTrade(t.opened_at)}>Вход ↗</button><button className="secondary" disabled={!diag.data} onClick={()=>locateTrade(t.closed_at)}>Выход ↗</button></div>}</article>)}{locateNotice&&<small role="status">{locateNotice}</small>}</>}
 </div>,portal)}</>;
 }

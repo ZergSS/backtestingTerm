@@ -126,9 +126,10 @@ def _group(rule: RuleGroup | None, current: _Snapshot, previous: _Snapshot | Non
 
 class VisualStrategy(SignalStrategy):
     """Single position, market entries, explicit exit rules, no same-bar reversal."""
-    def __init__(self, environment, definition: VisualStrategyDefinition):
+    def __init__(self, environment, definition: VisualStrategyDefinition, *, observer=None):
         super().__init__(environment)
         self.definition = definition
+        self._observer = observer
         self._indicators = {spec.id: indicator_state(spec,environment.instrument.exchange)
                             for spec in definition.indicators}
         self._previous: _Snapshot | None = None
@@ -144,6 +145,8 @@ class VisualStrategy(SignalStrategy):
 
     def on_signal(self, context: SignalContext):
         current,previous = self._update(context.bar)
+        if self._observer is not None:
+            self._observer(context, current.values)
         cfg,account = self.definition,context.account
         if account.positions:
             return [Close(position_id=p.id) for p in account.positions
