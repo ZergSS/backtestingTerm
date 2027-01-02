@@ -84,3 +84,53 @@ def vwap(bars: Iterable[VolumeBar],
     state = VWAP()
     return [state.update(bar.high, bar.low, bar.close, bar.volume,
                          session=session_key(bar) if session_key else None) for bar in bars]
+
+
+class OpenVolumeBar(VolumeBar, Protocol):
+    open: float
+
+
+class VolumeDeltaEstimate:
+    """OHLCV proxy, not aggressor-side trade volume.
+
+    Signed volume weighted by candle body / full range. A doji or zero-range
+    candle contributes zero. The result is in the source volume units.
+    """
+    def update(self, open: float, high: float, low: float, close: float,
+               volume: float) -> float:
+        high, low, close = validate_price_bar(high, low, close)
+        open = finite(open)
+        volume = validate_volume(volume)
+        if not low <= open <= high:
+            raise ValueError("Invalid OHLC data")
+        if high == low or volume == 0:
+            return 0.0
+        ratio = finite(finite(close-open)/finite(high-low))
+        return finite(volume*max(-1.0, min(1.0, ratio)))
+
+
+class CumulativeDeltaEstimate:
+    """Sum the OHLCV proxy from first supplied bar (or explicit session key)."""
+    def __init__(self):
+        self._session: Hashable | None = None
+        self._total = 0.0
+        self._delta = VolumeDeltaEstimate()
+
+    def update(self, open: float, high: float, low: float, close: float,
+               volume: float, *, session: Hashable | None = None) -> float:
+        delta = self._delta.update(open, high, low, close, volume)
+        total = finite((self._total if session == self._session else 0.0)+delta)
+        self._session, self._total = session, total
+        return total
+
+
+def volume_delta_estimate(bars: Iterable[OpenVolumeBar]) -> list[float]:
+    state = VolumeDeltaEstimate()
+    return [state.update(b.open, b.high, b.low, b.close, b.volume) for b in bars]
+
+
+def cumulative_delta_estimate(bars: Iterable[OpenVolumeBar],
+                              session_key: Callable[[OpenVolumeBar], Hashable | None] | None = None) -> list[float]:
+    state = CumulativeDeltaEstimate()
+    return [state.update(b.open, b.high, b.low, b.close, b.volume,
+                         session=session_key(b) if session_key else None) for b in bars]

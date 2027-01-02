@@ -17,8 +17,10 @@ export const indicatorKinds: Record<string,{params:Record<string,number>;lines:s
   dmi:{params:{period:14,adx_period:14},lines:['plus_di','minus_di','adx']},
   bollinger:{params:{period:20,multiplier:2},lines:['basis','upper','lower']},
   volume:{params:{},lines:['value']},vwap:{params:{},lines:['value']},
+  delta_estimate:{params:{},lines:['value']},cvd_estimate:{params:{},lines:['value']},
   ichimoku:{params:{tenkan:9,kijun:26,span_b:52,displacement:26},lines:['tenkan','kijun','span_a','span_b','chikou','cloud_a','cloud_b']},
 };
+export const indicatorLabel = (kind:string)=>kind==='delta_estimate'?'Delta (оценка)':kind==='cvd_estimate'?'CVD (оценка)':kind.toUpperCase();
 export const indicatorOperand = (i:Indicator):Operand=>({kind:'indicator',indicator_id:i.id,line:indicatorKinds[i.kind]?.lines[0]??'value'});
 export const condition = ():Condition=>({left:{kind:'price',field:'close'},operator:'gt',right:{kind:'constant',value:0}});
 export function template(exchange:string):Draft {

@@ -7,6 +7,7 @@ from app.models.market import Candle, Exchange
 from app.technical import (
     ATR, DMI, EMA, Ichimoku, MACD, RMA, RSI, RVOL, SMA, VWAP, WMA,
     BollingerBands, LogVolatility, Volume, calendar_day_key,
+    VolumeDeltaEstimate, CumulativeDeltaEstimate,
 )
 
 Period = Annotated[int, Field(strict=True, ge=1, le=500)]
@@ -48,7 +49,7 @@ class BollingerSpec(Spec):
 
 
 class SimpleSpec(Spec):
-    kind: Literal["volume", "vwap"]
+    kind: Literal["volume", "vwap", "delta_estimate", "cvd_estimate"]
 
 
 class IchimokuSpec(Spec):
@@ -128,6 +129,9 @@ def indicator_state(spec: IndicatorSpec, exchange: Exchange):
     if spec.kind == "volume":
         state = Volume()
         return ("value",), lambda b: (state.update(b.volume),)
+    if spec.kind in ("delta_estimate", "cvd_estimate"):
+        state = VolumeDeltaEstimate() if spec.kind == "delta_estimate" else CumulativeDeltaEstimate()
+        return ("value",), lambda b: (state.update(b.open,b.high,b.low,b.close,b.volume),)
     state = VWAP()
     return ("value",), lambda b: (
         state.update(b.high,b.low,b.close,b.volume,session=calendar_day_key(exchange,b.open_time)),
