@@ -31,8 +31,25 @@ def _docker(args, timeout=20):
     try:
         return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               check=True, timeout=timeout).stdout
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise SandboxError("Docker operation failed or timed out: " + args[1]) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SandboxError(f"Docker {args[1]} operation timed out after {timeout}s") from exc
+    except subprocess.CalledProcessError as exc:
+        raise SandboxError(f"Docker {args[1]} operation failed (exit {exc.returncode})") from exc
+    except OSError as exc:
+        raise SandboxError(f"Docker {args[1]} command unavailable") from exc
+
+
+def inspect_image_id(image, *, timeout=20):
+    try:
+        raw = _docker(["docker", "image", "inspect", "--format", "{{.Id}}", image], timeout=timeout)
+        image_id = raw.decode("ascii").strip()
+    except SandboxError as exc:
+        raise SandboxError(f"Runner image {image}: {exc}") from exc
+    except UnicodeError as exc:
+        raise SandboxError("Invalid Docker image inspection result") from exc
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
+        raise SandboxError("Expected local immutable runner image ID")
+    return image_id
 
 
 class PipeChannel:
@@ -101,10 +118,7 @@ class DockerSandbox:
         self.created = False
 
     def __enter__(self):
-        raw = _docker(["docker", "image", "inspect", "--format", "{{.Id}}", self.image])
-        self.image_id = raw.decode("ascii").strip()
-        if not re.fullmatch(r"sha256:[a-f0-9]{64}", self.image_id):
-            raise SandboxError("Expected local immutable runner image ID")
+        self.image_id = inspect_image_id(self.image)
         try:
             if self.cancelled and self.cancelled():
                 raise BacktestCancelled()

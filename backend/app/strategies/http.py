@@ -57,9 +57,12 @@ async def validate_python(body:PythonSyntaxRequest):
 @router.get("/strategies/capabilities")
 async def capabilities(request:Request):
     runner=service(request)
-    return {"python_configured":runner.broker_socket is not None,
+    status={"python_configured":runner.broker_socket is not None,
             "python_enabled":runner.python_available(), "python_replay_enabled":replay_python_available(runner),
             "python_parallel_limit":runner.parallel_limit}
+    if runner.broker_health is not None:
+        status["python_error"]=runner.broker_health_error()
+    return status
 
 
 @router.get("/strategies/environments")

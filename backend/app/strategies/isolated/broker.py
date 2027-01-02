@@ -22,7 +22,7 @@ from app.backtest.runner import BacktestCancelled
 from app.strategies.isolated.protocol import (
     MAX_REQUEST, MAX_REPLY, VERSION, SandboxError, decode, encode, validate_message,
 )
-from app.strategies.isolated.transport import DEFAULT_IMAGE, DockerSandbox, _docker
+from app.strategies.isolated.transport import DEFAULT_IMAGE, DockerSandbox, inspect_image_id
 from app.strategies.isolated.parallel import MAX_PARALLEL_WORKERS, runner_slots
 from app.strategies.isolated.environment_registry import IMAGE_PATTERN, read_registry, registry_path
 
@@ -212,7 +212,7 @@ def serve(path, image=DEFAULT_IMAGE, *, stopping=None, ready=None, sandbox_facto
     with _socket_owner(path):
         image_id = image
         if sandbox_factory is DockerSandbox:
-            image_id = _docker(["docker", "image", "inspect", "--format", "{{.Id}}", image]).decode("ascii").strip()
+            image_id = inspect_image_id(image)
         if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
             raise SandboxError("Expected local immutable runner image ID")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:

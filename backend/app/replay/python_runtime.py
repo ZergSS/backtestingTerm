@@ -18,7 +18,8 @@ def replay_socket(service):
 def replay_python_available(service):
     path = replay_socket(service)
     try:
-        return path is not None and path.is_socket()
+        return path is not None and path.is_socket() and (
+            not hasattr(service,"broker_health_error") or service.broker_health_error() is None)
     except OSError:
         return False
 

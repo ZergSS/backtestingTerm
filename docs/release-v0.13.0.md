@@ -199,3 +199,55 @@ develop/v0.13.0 в main, тег v0.13.0 на принятом коммите. П
 независимым платформенным Python In-Sample trials, но не на уровне
 окон WF/IS-OOS или native Backtest.optimize. Реальные заявки не
 отправляются; изоляция должна оставаться включённой.
+
+## 7. Устойчивость Docker-брокера при пересборке
+
+При нагрузочной приёмке владельца после пересборки наблюдалась ошибка
+`Docker operation failed or timed out: image`. После пересборки SDK и
+рестарта контроллера smoke прошёл. Точный первопричинный Docker exit/stderr
+в первоначальном сообщении отсутствовал, поэтому причина не доказана.
+
+Контроллер теперь закрепляет один immutable SDK image ID для обоих
+брокеров и каждые 5 секунд проверяет тег и доступность этого ID.
+Свежий атомарный статус на приватном томе учитывается в healthcheck,
+capabilities и допуске к Python Backtest/оптимизации/Replay; при
+отсутствии статуса или ошибке доступность отключается. Проверка не
+занимает worker, не создаёт sandbox и не передаёт Docker socket backend.
+Docker ошибки различают timeout, exit и отсутствующую команду;
+сырой stderr не передаётся в API.
+
+Если тег изменился при пересборке, контроллер не переключает image
+в работающем исследовании. Завершите активные задания, затем при
+необходимости пересоберите SDK и перезапустите контроллер:
+
+```bash
+docker compose build strategy-runner-image
+docker compose restart python-controller
+docker compose ps
+curl -fsS http://localhost:8005/api/strategies/capabilities
+docker compose exec -T python-controller python -m benchmarks.isolated_strategy_smoke --broker
+```
+
+Дождитесь `python_enabled: true`, `python_error: null`.
+Если paused checkpoint был создан с другим SDK image ID, его нельзя
+смешивать с новым образом: проверка identity отклоняет несовместимое
+возобновление. Не удалять старые образы и тома, нужные для сохранённых
+исследований. Старый standalone broker без настроенного
+STRATEGY_BROKER_HEALTH_FILE сохраняет прежний режим совместимости.
+
+### Зафиксированные результаты оператора (13.8)
+
+Нагрузочный сценарий на реальном Docker с одинаковой историей 2025-12-01,
+40 испытаний × 2 серии × 2 рынка, два workers. Рестарт PostgreSQL и backend
+между prepare и verify, протокол сохранён как v013-research-receipt-3.json
+на машине владельца. Результаты до доработки readiness:
+
+| Рынок | Эталон, wall seconds | Активное время эталона | Активное время после resume | Checkpoints | Итог |
+|---|---:|---:|---:|---:|---|
+| MOEX/SBER | 12.081 | 11.613 | 12.173 | 10 не изменились | 40/40 PASS |
+| Bybit/BTCUSDT | 14.139 | 13.904 | 14.516 | 10 не изменились | 40/40 PASS |
+
+Отчёты, CSV/XLSX и точный Backtest совпали; sandbox-контейнеров не
+осталось. Это не benchmark двухлетней истории. После доработки
+readiness повторить проверку готовности и smoke; окончательная
+ручная браузерная/Windows-приёмка и merge/tag остаются за владельцем.

@@ -75,6 +75,7 @@ async def lifespan(app: FastAPI):
         StrategyStore(app.state.db), lambda body: prepare_strategy_run(app, body),
         broker_socket=os.getenv("STRATEGY_BROKER_SOCKET"),
         manager_socket=os.getenv("STRATEGY_MANAGER_SOCKET"),
+        broker_health=os.getenv("STRATEGY_BROKER_HEALTH_FILE"),
     )
     app.state.strategy_service.start()
     app.state.archive_downloads = None

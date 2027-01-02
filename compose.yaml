@@ -53,7 +53,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 60s
     healthcheck:
-      test: ["CMD", "python", "-c", "from pathlib import Path; p=Path('/run/strategy-broker'); assert (p/'runner.sock').is_socket() and (p/'replay.sock').is_socket(); from app.strategies.isolated.manager_client import manager_request; manager_request(p/'manager.sock', {'op':'status'})"]
+      test: ["CMD", "python", "-c", "from pathlib import Path; from app.strategies.isolated.health import health_error; p=Path('/run/strategy-broker'); assert (p/'runner.sock').is_socket() and (p/'replay.sock').is_socket(); error=health_error(p/'runner-health.json'); assert error is None, error; from app.strategies.isolated.manager_client import manager_request; manager_request(p/'manager.sock', {'op':'status'})"]
       interval: 5s
       timeout: 3s
       start_period: 20s
@@ -84,6 +84,7 @@ services:
       HISTORY_CACHE_DIR: /var/cache/history
       HISTORY_ARCHIVE_DIR: /var/lib/market-archive
       STRATEGY_BROKER_SOCKET: /run/strategy-broker/runner.sock
+      STRATEGY_BROKER_HEALTH_FILE: /run/strategy-broker/runner-health.json
       STRATEGY_MAX_PARALLEL: "${STRATEGY_MAX_PARALLEL:-2}"
       STRATEGY_MANAGER_SOCKET: /run/strategy-broker/manager.sock
       MOEX_CA_BUNDLE: ${MOEX_CA_BUNDLE:-}

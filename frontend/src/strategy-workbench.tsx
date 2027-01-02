@@ -104,6 +104,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   const [notice,setNotice]=useState('');
   const [busy,setBusy]=useState(false);
   const [pythonEnabled,setPythonEnabled]=useState(false);
+  const [pythonError,setPythonError]=useState<string|null>(null);
   const [parallelLimit,setParallelLimit]=useState(1);
   const [environments,setEnvironments]=useState<PythonEnvironment[]>([]);
   const [loadingReport,setLoadingReport]=useState(false);
@@ -139,7 +140,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   useEffect(()=>{const c=new AbortController();api<StrategyRow[]>('/strategies?archived='+showArchived,'GET',undefined,c.signal).then(setStrategies).catch(e=>{if(!c.signal.aborted)setError(errorText(e));});return()=>c.abort();},[showArchived]);
   useEffect(()=>{
     let stopped=false;let timer:number|undefined;const c=new AbortController();
-    const poll=async()=>{try{const caps=await api<{python_enabled:boolean;python_parallel_limit?:number}>('/strategies/capabilities','GET',undefined,c.signal);if(!stopped){setPythonEnabled(caps.python_enabled===true);setParallelLimit(Math.min(8,Math.max(1,caps.python_parallel_limit??1)));}const profiles=await api<PythonEnvironment[]>('/strategies/environments','GET',undefined,c.signal);if(!stopped)setEnvironments(profiles);}catch{if(!stopped){setPythonEnabled(false);setEnvironments([]);}}finally{if(!stopped)timer=window.setTimeout(poll,5000);}};
+    const poll=async()=>{try{const caps=await api<{python_enabled:boolean;python_parallel_limit?:number;python_error?:string|null}>('/strategies/capabilities','GET',undefined,c.signal);if(!stopped){setPythonEnabled(caps.python_enabled===true);setPythonError(caps.python_error??null);setParallelLimit(Math.min(8,Math.max(1,caps.python_parallel_limit??1)));}const profiles=await api<PythonEnvironment[]>('/strategies/environments','GET',undefined,c.signal);if(!stopped)setEnvironments(profiles);}catch{if(!stopped){setPythonEnabled(false);setPythonError(null);setEnvironments([]);}}finally{if(!stopped)timer=window.setTimeout(poll,5000);}};
     void poll();return()=>{stopped=true;c.abort();window.clearTimeout(timer);};
   },[]);
   useEffect(()=>{
@@ -185,6 +186,7 @@ export function StrategyWorkbench({exchange,market,symbol,onClose}:{exchange:str
   }}>
     <div className="sw-top"><h2>Стратегии и Backtest</h2><div className="sw-row"><button className={tab==='editor'?'active':'secondary'} onClick={()=>switchTab('editor')}>Конструктор</button><button className={tab==='optimization'?'active':'secondary'} onClick={()=>switchTab('optimization')}>Оптимизация</button><button className={tab==='results'?'active':'secondary'} onClick={()=>switchTab('results')}>Результаты</button><button className={tab==='projects'?'active':'secondary'} onClick={()=>switchTab('projects')}>Python-проекты</button><button className={tab==='environments'?'active':'secondary'} onClick={()=>switchTab('environments')}>Python-окружения</button><button className="secondary" disabled={busy} onClick={close}>Закрыть ×</button></div></div>
     {error&&<div className="sw-error sw-message" role="alert">{error}</div>}{notice&&<div className="sw-message" role="status">{notice}</div>}
+    {strategyKind==='python'&&!pythonEnabled&&pythonError&&<div className="sw-error sw-message" role="alert">Брокер Python недоступен: {pythonError}. Визуальные стратегии остаются доступны.</div>}
     <div className={'sw-layout'+((tab==='environments'||tab==='projects')?' sw-environments-layout':'')}>
       <aside className="sw-side"><div className="sw-row"><h3>Стратегии</h3><button className="secondary" disabled={busy} onClick={()=>void action(refreshStrategies)}>↻</button></div>
         <div className="sw-row sw-archive-tabs"><button className={!showArchived?'active':'secondary'} disabled={busy} onClick={()=>switchArchive(false)}>Активные</button><button className={showArchived?'active':'secondary'} disabled={busy} onClick={()=>switchArchive(true)}>Архив</button></div><div className="sw-create"><button disabled={busy} onClick={()=>create('visual')}>+ Визуальная</button><button className="secondary" disabled={busy} onClick={()=>switchTab('projects')}>+ Python</button><button className="secondary" disabled={busy} onClick={()=>create('python')}>+ SDK</button></div>

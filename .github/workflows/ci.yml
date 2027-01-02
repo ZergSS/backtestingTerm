@@ -67,6 +67,19 @@ jobs:
       - run: docker compose config --quiet
       - run: docker compose build strategy-runner-image python-controller
       - run: docker compose run --rm --no-deps python-controller python -m benchmarks.isolated_strategy_smoke --broker
+      - name: Managed controller readiness
+        run: |
+          docker compose up -d --no-build python-controller
+          for i in $(seq 1 30); do
+            if [ "$(docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q python-controller)")" = healthy ]; then
+              docker compose exec -T python-controller python -c "from app.strategies.isolated.health import health_error; error=health_error('/run/strategy-broker/runner-health.json'); assert error is None, error"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs --tail=80 python-controller
+          exit 1
+
       - name: No leaked sandbox containers
         if: always()
         run: |

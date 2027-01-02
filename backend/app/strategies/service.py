@@ -19,6 +19,7 @@ from app.strategies.isolated.host import run_isolated
 from app.strategies.isolated.native_host import run_native, NativeRun, validate_native_scenario
 from app.strategies.isolated.protocol import SandboxError
 from app.strategies.isolated.parallel import runner_slots
+from app.strategies.isolated.health import health_error
 from app.strategies.isolated.environment_registry import read_registry, registry_path
 from app.strategies.store import Conflict, NotFound, StrategyStore
 from app.strategies.optimization import (CandidateScenario,OptimizationSpec, PythonOptimizationSpec,
@@ -61,9 +62,12 @@ def result_window(result, window):
 
 
 class StrategyService:
-    def __init__(self,store:StrategyStore,prepare:Callable[[RunRequest],Awaitable[BacktestInput]],capacity=4,*,broker_socket=None,manager_socket=None):
+    def __init__(self,store:StrategyStore,prepare:Callable[[RunRequest],Awaitable[BacktestInput]],capacity=4,*,broker_socket=None,manager_socket=None,broker_health=None):
         self.broker_socket=Path(broker_socket) if broker_socket else None
         self.manager_socket=Path(manager_socket) if manager_socket else None
+        self.broker_health=Path(broker_health) if broker_health else None
+        if self.broker_health is not None and not self.broker_health.is_absolute():
+            raise ValueError("Strategy broker health path must be absolute")
         if self.manager_socket is not None and not self.manager_socket.is_absolute():
             raise ValueError("Strategy manager socket path must be absolute")
         if self.broker_socket is not None and not self.broker_socket.is_absolute():
@@ -92,10 +96,13 @@ class StrategyService:
             await self.worker
             self.worker=None
 
+    def broker_health_error(self):
+        return health_error(self.broker_health)
+
     def python_available(self):
-        # Existence is only an availability hint, never a successful handshake.
+        # Managed Compose checks fresh image readiness without consuming a busy slot.
         try:
-            return self.broker_socket is not None and self.broker_socket.is_socket()
+            return self.broker_socket is not None and self.broker_socket.is_socket() and self.broker_health_error() is None
         except OSError:
             return False
 
@@ -223,7 +230,7 @@ class StrategyService:
 
     async def resume(self,key):
         if not self.python_available():
-            raise Conflict("Python isolated runner broker unavailable; resume after it is ready")
+            raise Conflict(self.broker_health_error() or "Python isolated runner broker unavailable; resume after it is ready")
         row=await self.store.resume(key,self.capacity)
         self.wake.set()
         return row
@@ -284,7 +291,7 @@ class StrategyService:
             parameters=None
             if python:
                 if not self.python_available():
-                    raise SandboxError("Python isolated runner broker unavailable")
+                    raise SandboxError(self.broker_health_error() or "Python isolated runner broker unavailable")
                 definition=PythonDraft.model_validate(row["draft"])
                 parameters=definition.python_parameters() or None
                 if definition.environment_image:

@@ -118,8 +118,9 @@ def wait_for_services(client, timeout, *, require_python=True, require_projects=
                 break
             if response.status_code!=200:
                 raise RuntimeError(f"Readiness {path}: HTTP {response.status_code}")
-            if not check(response.json()):
-                last=message
+            data=response.json()
+            if not check(data):
+                last=(data.get("python_error") or message) if isinstance(data,dict) else message
                 break
         else:
             return
