@@ -7,6 +7,9 @@ import asyncio
 import csv
 import gzip
 import io
+import hashlib
+import json
+import os
 import re
 import tempfile
 from collections import OrderedDict
@@ -15,6 +18,8 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from math import isclose, isfinite
 from time import monotonic
+from pathlib import Path
+from uuid import uuid4
 from typing import Annotated
 
 import httpx
@@ -28,8 +33,10 @@ DAY = timedelta(days=1)
 MAX_DAYS = 7
 MAX_CACHE_DAYS = 32
 BASE_SECONDS = 30
-MAX_DOWNLOAD_BYTES = 512 * 1024**2
-MAX_TRADES = 10_000_000
+MAX_DOWNLOAD_BYTES = 1024**3
+MAX_TRADES = 30_000_000
+MAX_DISK_DAYS = 256
+MAX_CACHE_FILE = 2 * 1024**2
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +69,7 @@ def utc_day(value: datetime) -> datetime:
     return value.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def parse_trade_delta(file, day: datetime, symbol: str) -> dict[int, TradeDelta]:
+def parse_trade_delta(file, day: datetime, symbol: str, progress=None) -> dict[int, TradeDelta]:
     """Ordered trade rows, with archive order breaking equal timestamp ties."""
     lower = int(day.timestamp())
     upper = lower+86400
@@ -72,57 +79,90 @@ def parse_trade_delta(file, day: datetime, symbol: str) -> dict[int, TradeDelta]
     pending: dict[int,list[tuple[Decimal,int,Decimal,str]]] = {}
     latest_bucket = lower
     def flush(bucket):
-        total = TradeDelta()
+        # Avoid allocating several Decimal/dataclass instances per trade.
+        ask = bid = net = high = low = Decimal(0)
         for _,_,size,side in sorted(pending.pop(bucket)):
-            trade = TradeDelta(ask=size,high=size) if side=="Buy" else TradeDelta(bid=size,low=-size)
-            total = total.append(trade)
-        result[bucket] = total
+            if side=="Buy":
+                ask += size
+                net += size
+                if net>high:
+                    high=net
+            else:
+                bid += size
+                net -= size
+                if net<low:
+                    low=net
+        result[bucket] = TradeDelta(ask,bid,high,low)
     with gzip.GzipFile(fileobj=file) as compressed:
-        reader = csv.DictReader(io.TextIOWrapper(compressed, encoding="utf-8-sig"))
-        if not {"timestamp", "size", "side"} <= set(reader.fieldnames or []):
+        reader = csv.reader(io.TextIOWrapper(compressed, encoding="utf-8-sig"))
+        header = next(reader,[])
+        if not {"timestamp", "size", "side"} <= set(header):
             raise ValueError("Trade archive does not contain aggressor side")
+        ti,si,di = (header.index(k) for k in ("timestamp","size","side"))
+        sym = header.index("symbol") if "symbol" in header else None
         for i,row in enumerate(reader):
             if i>=MAX_TRADES:
                 raise ValueError("Trade archive exceeds record limit")
-            stamp, size, side = Decimal(row["timestamp"]), Decimal(row["size"]), row["side"]
+            if len(row)!=len(header):
+                raise ValueError("Invalid trade archive row")
+            stamp, size, side = Decimal(row[ti]), Decimal(row[si]), row[di]
             if not stamp.is_finite() or not lower<=stamp<upper:
                 raise ValueError("Trade archive timestamps invalid or unordered")
             if not size.is_finite() or size<=0 or side not in ("Buy","Sell"):
                 raise ValueError("Invalid size or aggressor side in trade archive")
-            if row.get("symbol",symbol)!=symbol:
+            if sym is not None and row[sym]!=symbol:
                 raise ValueError("Wrong trade archive symbol")
             bucket = int(stamp)//BASE_SECONDS*BASE_SECONDS
             if bucket in result:
                 raise ValueError("Trade archive exceeds timestamp reorder window")
-            latest_bucket = max(bucket,latest_bucket)
-            for old in sorted(pending):
-                if old<latest_bucket-120:
-                    flush(old)
+            if bucket>latest_bucket:
+                latest_bucket=bucket
+                for old in sorted(pending):
+                    if old<latest_bucket-120:
+                        flush(old)
             records = pending.setdefault(bucket,[])
             if len(records)>=250_000:
                 raise ValueError("Trade archive exceeds per-bucket record limit")
             records.append((stamp,i,size,side))
+            if progress and i%100_000==0:
+                progress({"phase":"parsing","rows":i,"bytes":file.tell()})
         for bucket in sorted(pending):
             flush(bucket)
     return result
 
 
-async def download_trade_delta(symbol: str, day: datetime) -> dict[int, TradeDelta]:
+async def download_trade_delta(symbol: str, day: datetime, progress=None) -> dict[int, TradeDelta]:
     path = f"/trading/{symbol}/{symbol}{day:%Y-%m-%d}.csv.gz"
     try:
         async with httpx.AsyncClient(base_url="https://public.bybit.com",
                                      timeout=httpx.Timeout(90,connect=20),verify=bybit_verify()) as client:
             with tempfile.TemporaryFile() as file:
+                if progress:
+                    progress({"phase":"connecting"})
                 async with client.stream("GET",path) as response:
                     response.raise_for_status()
                     size = 0
+                    total = response.headers.get("content-length")
+                    total = int(total) if total and total.isdigit() else None
+                    if progress:
+                        progress({"phase":"downloading","bytes":0,"total":total})
+                    last_report=0
                     async for chunk in response.aiter_bytes():
                         size += len(chunk)
                         if size>MAX_DOWNLOAD_BYTES:
                             raise ValueError("Trade archive exceeds download limit")
                         file.write(chunk)
+                        if progress and size-last_report>=1024**2:
+                            progress({"phase":"downloading","bytes":size,"total":total})
+                            last_report=size
                 file.seek(0)
-                task = asyncio.create_task(asyncio.to_thread(parse_trade_delta,file,day,symbol))
+                if progress:
+                    progress({"phase":"parsing","bytes":0,"total":size,"rows":0})
+                loop=asyncio.get_running_loop()
+                def report(update):
+                    if progress:
+                        loop.call_soon_threadsafe(progress,{**update,"total":size})
+                task = asyncio.create_task(asyncio.to_thread(parse_trade_delta,file,day,symbol,report))
                 try:
                     return await asyncio.shield(task)
                 except asyncio.CancelledError:
@@ -135,37 +175,132 @@ async def download_trade_delta(symbol: str, day: datetime) -> dict[int, TradeDel
         raise ProviderError(f"Архив сделок {symbol} {day:%Y-%m-%d}: {detail}") from exc
 
 
+class DeltaDiskCache:
+    """Disposable, versioned cache of exact 30-second aggregates (not raw trades)."""
+    def __init__(self,directory: str | Path):
+        self.directory=Path(directory)
+
+    def path(self,symbol,day):
+        return self.directory/(hashlib.sha256(f"v1|{symbol}|{day:%Y-%m-%d}".encode()).hexdigest()+".json")
+
+    def get(self,symbol,day):
+        path=self.path(symbol,day)
+        try:
+            if path.stat().st_size>MAX_CACHE_FILE:
+                raise ValueError("Delta cache too large")
+            outer=json.loads(path.read_text())
+            payload=outer["payload"]
+            raw=json.dumps(payload,separators=(",",":"),sort_keys=True).encode()
+            if hashlib.sha256(raw).hexdigest()!=outer["sha256"] or payload["symbol"]!=symbol or payload["day"]!=day.isoformat():
+                raise ValueError("Invalid Delta cache identity or checksum")
+            result={}
+            lower=int(day.timestamp())
+            for stamp,*values in payload["rows"]:
+                if type(stamp) is not int or stamp%BASE_SECONDS or not lower<=stamp<lower+86400 or stamp in result or len(values)!=4:
+                    raise ValueError("Invalid Delta cache interval")
+                d=TradeDelta(*(Decimal(v) for v in values))
+                if not all(v.is_finite() for v in (d.ask,d.bid,d.high,d.low)) or min(d.ask,d.bid)<0 or not d.low<=min(0,d.close)<=max(0,d.close)<=d.high or d.high>d.ask or d.low< -d.bid:
+                    raise ValueError("Invalid Delta cache values")
+                result[stamp]=d
+            os.utime(path,None)
+            return result
+        except (OSError,ValueError,TypeError,KeyError,ArithmeticError):
+            return None
+
+    def put(self,symbol,day,rows):
+        path=self.path(symbol,day)
+        tmp=path.with_name(uuid4().hex+".tmp")
+        try:
+            self.directory.mkdir(parents=True,exist_ok=True)
+            payload={"symbol":symbol,"day":day.isoformat(),"rows":[[t,str(d.ask),str(d.bid),str(d.high),str(d.low)] for t,d in sorted(rows.items())]}
+            raw=json.dumps(payload,separators=(",",":"),sort_keys=True).encode()
+            tmp.write_text(json.dumps({"payload":payload,"sha256":hashlib.sha256(raw).hexdigest()},separators=(",",":")))
+            os.replace(tmp,path)
+            files=sorted(self.directory.glob("*.json"),key=lambda p:p.stat().st_mtime,reverse=True)
+            for old in files[MAX_DISK_DAYS:]:
+                old.unlink(missing_ok=True)
+        except OSError:
+            pass
+        finally:
+            try: tmp.unlink(missing_ok=True)
+            except OSError: pass
+
+
 class DeltaArchive:
-    """Bounded process cache; one archive download at a time."""
-    def __init__(self):
+    """Deduplicate day jobs, up to two concurrent downloads, bounded caches."""
+    def __init__(self,directory=None):
         self.days: OrderedDict[tuple[str,datetime],dict[int,TradeDelta]] = OrderedDict()
         self.lock = asyncio.Lock()
+        self.slots=asyncio.Semaphore(2)
+        self.jobs={}
+        self.progress={}
+        self.disk=DeltaDiskCache(directory) if directory else None
         self.failures: OrderedDict[tuple[str,datetime],tuple[float,str]] = OrderedDict()
 
+    def status(self,symbol):
+        return [{"day":day.date().isoformat(),**state} for (ticker,day),state in self.progress.items() if ticker==symbol]
+
+    async def close(self):
+        jobs=list(self.jobs.values())
+        for job in jobs:
+            job.cancel()
+        if jobs:
+            await asyncio.gather(*jobs,return_exceptions=True)
+
+    async def _load(self,key):
+        symbol,day=key
+        try:
+            async with self.slots:
+                def progress(state):
+                    if key in self.progress:
+                        self.progress[key]=state
+                progress({"phase":"cache"})
+                rows=await asyncio.to_thread(self.disk.get,symbol,day) if self.disk else None
+                if rows is None:
+                    rows=await download_trade_delta(symbol,day,progress)
+                    if self.disk:
+                        await asyncio.to_thread(self.disk.put,symbol,day,rows)
+                self.days[key]=rows
+                self.days.move_to_end(key)
+                while len(self.days)>MAX_CACHE_DAYS:
+                    self.days.popitem(last=False)
+                self.failures.pop(key,None)
+                return rows
+        except ProviderError as exc:
+            self.failures[key]=(monotonic(),str(exc))
+            self.failures.move_to_end(key)
+            while len(self.failures)>MAX_CACHE_DAYS:
+                self.failures.popitem(last=False)
+            raise
+        finally:
+            self.progress.pop(key,None)
+
     async def get(self,symbol: str,day: datetime) -> dict[int,TradeDelta]:
-        key = symbol,day
-        # Cache hits must not wait behind a different day download.
+        key=symbol,day
         if key in self.days:
             self.days.move_to_end(key)
             return self.days[key]
         async with self.lock:
-            if key not in self.days:
-                failure = self.failures.get(key)
-                if failure and monotonic()-failure[0]<60:
-                    raise ProviderError(failure[1])
-                try:
-                    self.days[key] = await download_trade_delta(symbol,day)
-                except ProviderError as exc:
-                    self.failures[key] = (monotonic(),str(exc))
-                    self.failures.move_to_end(key)
-                    while len(self.failures)>MAX_CACHE_DAYS:
-                        self.failures.popitem(last=False)
-                    raise
-                self.failures.pop(key,None)
-            self.days.move_to_end(key)
-            while len(self.days)>MAX_CACHE_DAYS:
-                self.days.popitem(last=False)
-            return self.days[key]
+            if key in self.days:
+                return self.days[key]
+            failure=self.failures.get(key)
+            if failure and monotonic()-failure[0]<60:
+                raise ProviderError(failure[1])
+            job=self.jobs.get(key)
+            if job is None:
+                if len(self.jobs)>=16:
+                    raise ProviderError("Очередь загрузки Delta заполнена")
+                self.progress[key]={"phase":"queued"}
+                job=asyncio.create_task(self._load(key))
+                self.jobs[key]=job
+                def done(task):
+                    self.jobs.pop(key,None)
+                    self.progress.pop(key,None)
+                    if not task.cancelled():
+                        task.exception()
+                job.add_done_callback(done)
+        # One disconnected browser must not cancel work shared by other clients.
+        return await asyncio.shield(job)
 
 
 class DeltaInterval(BaseModel):

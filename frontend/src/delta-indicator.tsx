@@ -15,9 +15,10 @@ export function DeltaIndicator({chart,snapshot,scope,exchange,market,symbol,repl
   const retrySeen=useRef(0);
   const [error,setError]=useState('');
   const [loading,setLoading]=useState(false);
+  const [progress,setProgress]=useState<{day:string;phase:string;bytes?:number;total?:number;rows?:number}[]>([]);
   const [retry,setRetry]=useState(0);
   const desired=useRef<Job|null>(null);
-  const inFlight=useRef<AbortController|null>(null);
+  const inFlight=useRef(new Map<string,AbortController>());
   const series=useRef<ISeriesApi<'Histogram'>|ISeriesApi<'Candlestick'>|null>(null);
   const previousSignal=useRef<{scope:string;time:number}|null>(null);
   const audio=useRef<AudioContext|null>(null);
@@ -25,14 +26,18 @@ export function DeltaIndicator({chart,snapshot,scope,exchange,market,symbol,repl
 
   function runLatest(){
     const job=desired.current;
-    if(inFlight.current||!job?.snapshot.entries.length)return;
+    if(!job?.snapshot.entries.length)return;
     const visibleBars=job.snapshot.entries.slice(job.snapshot.visibleIndex).map(([,b])=>({open_time:b.open_time,close_time:b.close_time,volume:b.volume}));
     // Confirmed values are immutable within a scope. Fetch only new intervals,
     // newest day first; a slow old archive must not stall every new candle.
-    const bars=pendingDeltaBatches(visibleBars,cache.current)[0];
-    if(!bars){setLoading(false);return;}
-    const controller=new AbortController();
-    inFlight.current=controller;setLoading(true);
+    const dayOf=(bars:typeof visibleBars)=>new Date(Date.parse(bars[0].close_time)-1).toISOString().slice(0,10);
+    const batches=pendingDeltaBatches(visibleBars,cache.current).filter(b=>!inFlight.current.has(dayOf(b)));
+    if(!batches.length&&!inFlight.current.size){setLoading(false);return;}
+    if(inFlight.current.size>=2)return;
+    const bars=batches[0];
+    if(!bars)return;
+    const day=dayOf(bars),controller=new AbortController();
+    inFlight.current.set(day,controller);setLoading(true);
     void (async()=>{
       try{
         const r=await fetch('/api/indicators/delta',{method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,
@@ -60,15 +65,17 @@ export function DeltaIndicator({chart,snapshot,scope,exchange,market,symbol,repl
           setResponse({scope:job.scope,points:new Map(cache.current)});
           setError(String(e));
         }
-      }finally{if(inFlight.current===controller){inFlight.current=null;runLatest();}}
+      }finally{if(inFlight.current.get(day)===controller){inFlight.current.delete(day);runLatest();}}
     })();
+    // Two distinct days can load concurrently. Never duplicate a day in flight.
+    if(inFlight.current.size<2)runLatest();
   }
   useLayoutEffect(()=>{
     const next=visible&&supported?{snapshot,scope,exchange,market,symbol}:null;
     const previous=desired.current;
     desired.current=next;
     if(!next||!previous||previous.scope!==scope||invalidated(previous.snapshot,snapshot)){
-      inFlight.current?.abort();inFlight.current=null;cache.current.clear();failed.current.clear();setResponse(null);setError('');setLoading(false);previousSignal.current=null;
+      for(const controller of inFlight.current.values())controller.abort();inFlight.current.clear();cache.current.clear();failed.current.clear();setResponse(null);setError('');setLoading(false);previousSignal.current=null;
     }
     const keys=new Set(snapshot.entries.slice(snapshot.visibleIndex).map(([t])=>t*1000));
     for(const key of cache.current.keys())if(!keys.has(key)){cache.current.delete(key);failed.current.delete(key);}
@@ -79,7 +86,18 @@ export function DeltaIndicator({chart,snapshot,scope,exchange,market,symbol,repl
     }
     runLatest();
   },[snapshot,scope,exchange,market,symbol,visible,supported,retry]);
-  useLayoutEffect(()=>()=>{desired.current=null;inFlight.current?.abort();inFlight.current=null;void audio.current?.close();},[]);
+  useEffect(()=>{
+    if(!loading||!visible||!supported){setProgress([]);return;}
+    const controller=new AbortController();
+    async function poll(){
+      try{const r=await fetch('/api/indicators/delta/progress?'+new URLSearchParams({symbol:symbol.toUpperCase()}),{signal:controller.signal});
+        if(r.ok&&!controller.signal.aborted)setProgress((await r.json()).days??[]);
+      }catch{/* progress optional; result request still reports errors */}
+    }
+    void poll();const timer=window.setInterval(()=>void poll(),1000);
+    return()=>{controller.abort();window.clearInterval(timer);};
+  },[loading,visible,supported,symbol]);
+  useLayoutEffect(()=>()=>{desired.current=null;for(const controller of inFlight.current.values())controller.abort();inFlight.current.clear();void audio.current?.close();},[]);
 
   useLayoutEffect(()=>{
     const api=chart.current;
@@ -154,7 +172,11 @@ export function DeltaIndicator({chart,snapshot,scope,exchange,market,symbol,repl
       <button className="secondary" title={visible?'Скрыть Delta':'Показать Delta'} disabled={!visible&&!canShow} onClick={()=>onVisible(!visible)}>{visible?'◉':'○'}</button>
       <button className="secondary" title="Удалить Delta" onClick={onRemove}>✕</button>
       {visible&&!supported&&<small role="alert">Delta: нет источника сделок для этого рынка. Поддерживается Bybit USDT Linear.</small>}
-      {visible&&supported&&loading&&<small>Delta: загрузка очередной порции…</small>}
+      {visible&&supported&&loading&&<small>Delta: {progress.length?progress.map(p=>{
+        const mb=p.bytes===undefined?'':(p.bytes/1048576).toFixed(1)+' МБ';
+        const percent=p.total&&p.bytes!==undefined?' ('+Math.min(100,Math.floor(p.bytes/p.total*100))+'%)':'';
+        return p.day+' '+(p.phase==='downloading'?'скачивание '+mb+percent:p.phase==='parsing'?'разбор '+(p.rows??0).toLocaleString('ru-RU')+' сделок'+percent:p.phase==='cache'?'проверка кеша':p.phase==='connecting'?'подключение':'в очереди');
+      }).join(' · '):'загрузка очередной порции…'}</small>}
       {visible&&supported&&latestConfirmed!==undefined&&<small>Последняя подтверждённая свеча (UTC): {new Date(latestConfirmed*1000).toISOString().slice(0,16).replace("T"," ")}</small>}
       {visible&&error&&<small role="alert">{error}</small>}
       {visible&&missing>0&&<small role="alert">Пропуски: {missing} закрытых свечей. {points.at(-1)?.reason??''}</small>}

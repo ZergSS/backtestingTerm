@@ -145,3 +145,52 @@ async def test_delta_reports_specific_reason_for_hour_without_data():
     store.get=AsyncMock(side_effect=ProviderError("archive failure"))
     result=await calculate_delta(body([interval(0,3600,25)],as_of=DAY+timedelta(hours=1)),store,now=NEXT)
     assert result["bars"][0]["reason"]=="archive failure"
+
+
+def test_persistent_delta_cache_exact_and_corruption(tmp_path):
+    from app.market_data.delta import DeltaDiskCache
+    cache=DeltaDiskCache(tmp_path)
+    rows=sample()
+    cache.put("ENAUSDT",DAY,rows)
+    assert DeltaDiskCache(tmp_path).get("ENAUSDT",DAY)==rows
+    assert cache.get("BTCUSDT",DAY) is None
+    cache.path("ENAUSDT",DAY).write_text("{}")
+    assert cache.get("ENAUSDT",DAY) is None
+
+
+@pytest.mark.anyio
+async def test_delta_parallel_days_dedup_and_persistence(tmp_path,monkeypatch):
+    import asyncio
+    import app.market_data.delta as module
+    started=[]
+    release=asyncio.Event()
+    async def download(symbol,day,progress):
+        started.append(day)
+        progress({"phase":"downloading","bytes":123})
+        await release.wait()
+        return sample() if day==DAY else {}
+    monkeypatch.setattr(module,"download_trade_delta",download)
+    store=DeltaArchive(tmp_path)
+    first=asyncio.create_task(store.get("ENAUSDT",DAY))
+    duplicate=asyncio.create_task(store.get("ENAUSDT",DAY))
+    second=asyncio.create_task(store.get("ENAUSDT",NEXT))
+    for _ in range(100):
+        if len(started)==2: break
+        await asyncio.sleep(.01)
+    assert sorted(started)==[DAY,NEXT]
+    assert len(store.status("ENAUSDT"))==2
+    release.set()
+    a,b,c=await asyncio.gather(first,duplicate,second)
+    assert a==b==sample() and c=={}
+    assert not store.status("ENAUSDT")
+    restarted=DeltaArchive(tmp_path)
+    assert await restarted.get("ENAUSDT",DAY)==a
+    assert len(started)==2
+
+
+def test_progress_endpoint():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    with TestClient(app) as client:
+        assert client.get("/api/indicators/delta/progress?symbol=BTCUSDT").json()=={"days":[]}
+        assert client.get("/api/indicators/delta/progress?symbol=../BTCUSDT").status_code==422

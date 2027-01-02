@@ -64,7 +64,8 @@ from app.backtest.preparation import prepare_backtest_input
 async def lifespan(app: FastAPI):
     app.state.db = create_async_engine(Settings().database_url, pool_pre_ping=True, connect_args={"timeout": 5})
     app.state.replays = SessionRegistry()
-    app.state.delta_archive = DeltaArchive()
+    cache_directory = os.getenv("HISTORY_CACHE_DIR")
+    app.state.delta_archive = DeltaArchive(os.path.join(cache_directory,"delta-v1") if cache_directory else None)
     app.state.pacers = {Exchange.BYBIT: RequestPacer(0.2), Exchange.MOEX: RequestPacer(0.5)}
     directory = os.getenv("HISTORY_CACHE_DIR")
     app.state.history = HistoryLoader(
@@ -92,6 +93,7 @@ async def lifespan(app: FastAPI):
         try:
             if app.state.archive_downloads is not None:
                 await app.state.archive_downloads.stop()
+            await app.state.delta_archive.close()
             await app.state.replays.close_all()
             await app.state.strategy_service.stop()
         finally:
@@ -603,6 +605,11 @@ async def calculate_trade_delta(body: DeltaRequest, request: Request):
         return await calculate_delta(body,request.app.state.delta_archive)
     except ValueError as exc:
         raise HTTPException(422,str(exc)) from exc
+
+
+@app.get("/api/indicators/delta/progress")
+async def delta_progress(request: Request, symbol: str = Query(pattern=r"^[A-Z0-9]+USDT$",max_length=40)):
+    return {"days":request.app.state.delta_archive.status(symbol)}
 
 
 @app.post("/api/indicators/ichimoku")
