@@ -38,10 +38,14 @@ jobs:
         working-directory: backend
       - run: uv run --locked alembic upgrade head
         working-directory: backend
-      - run: uv run --locked --with "backtesting>=0.6.5,<0.7" pytest -q
+      - run: uv run --locked --with "backtesting==0.6.6" pytest -q
         working-directory: backend
   frontend:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -53,3 +57,21 @@ jobs:
         working-directory: frontend
       - run: npm run build
         working-directory: frontend
+
+  docker-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cp .env.example .env
+      - run: docker compose config --quiet
+      - run: docker compose build strategy-runner-image python-controller
+      - run: docker compose run --rm --no-deps python-controller python -m benchmarks.isolated_strategy_smoke --broker
+      - name: No leaked sandbox containers
+        if: always()
+        run: |
+          docker ps -a --filter label=zergs.strategy.sandbox=1
+          test -z "$(docker ps -aq --filter label=zergs.strategy.sandbox=1)"
+      - name: Cleanup CI services
+        if: always()
+        run: docker compose down --remove-orphans

@@ -1,0 +1,201 @@
+# ZergsTraidingView — v0.13.0
+
+Кандидат на закрепление: расширенные исследования (13.1–13.8).
+**Merge в main и тег v0.13.0 — только после подтверждения владельцем.**
+
+## Что входит в релиз
+
+- Явный расширенный бюджет (до 10 000 испытаний Python, лимит свечей ×
+  испытаний и времени), прогресс, checkpoint, pause/resume/cancel.
+- Ограниченный параллелизм независимых sandbox (1–8; по умолчанию 2;
+  каждый контейнер с установленными лимитами). TPE Optuna 4.6.0,
+  фиксированный seed и ширина wave; результаты не зависят от порядка
+  завершения контейнеров. Смена **запрошенной** ширины TPE может изменить
+  последовательность поиска.
+- Типизированные оси Python, TF, исполнения; Pareto, IS/OOS,
+  Walk-Forward, независимый OOS, полные CSV/XLSX отчёты.
+- Сохранение из старой ревизии без перезаписи, история TF/параметров,
+  статические подсказки, текущие спецификации и ручной override,
+  оценка прогрева, повторные попытки загрузки архива.
+- Совместимость с предыдущими стратегиями, сохранёнными отчётами,
+  проектами uv и Offline dataset.
+
+[Архитектура и ограничения 13.1–13.8](architecture/strategy-research-v0.13.0.md).
+
+## 1. Автоматическая регрессия
+
+Из корня репозитория в Linux/WSL2:
+
+```bash
+git switch develop/v0.13.0
+git pull --ff-only origin develop/v0.13.0
+git status
+(cd backend && uv run --locked --with backtesting==0.6.6 pytest -q)
+(cd frontend && npm ci && npm test && npm run build)
+```
+
+В CI PostgreSQL-тесты запускаются в отдельной мигрированной тестовой БД.
+Не включать WORKBENCH_TEST_POSTGRES для рабочей БД. Frontend-тесты и сборка
+проверяются на Linux/Windows, отдельный Docker smoke — на Linux.
+Тест новой приёмки использует синтетические свечи, реальный API/SQLite и
+подмену Docker-исполнителя; не засчитывать его за реальный Docker load test.
+
+## 2. Docker и обе биржи
+
+Перед началом завершить пользовательские Replay и фоновые задания.
+Проверить существующий .env. При первом запуске скопировать .env.example
+в .env, настроить CA при необходимости. Проверку TLS не отключать.
+Не выполнять `docker compose down -v`: это уничтожит сохранённые данные.
+
+```bash
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps
+docker compose exec -T backend uv run --no-sync alembic current
+curl -fsS http://localhost:8005/api/ready
+curl -fsS http://localhost:8005/api/strategies/capabilities
+```
+
+Ожидаем `0007_research_checkpoints (head)`, ready, python_enabled=true,
+python_parallel_limit >= 2. Если выбран другой порт, заменить 8005.
+Не повышать STRATEGY_MAX_PARALLEL без проверки RAM/CPU.
+
+Полная функциональная проверка платформы (SDK, Backtesting.py, visual,
+uv/pytest/ZIP, последовательный/параллельный Grid, TPE, IS/OOS/WF,
+CSV/XLSX, версии и Replay). Может занять много времени из-за сборки
+изолированных образов и запуска большого количества sandbox:
+
+```bash
+docker compose exec -T backend uv run --no-sync python -m app.strategies.acceptance --exchange moex --date 2025-12-01 --repeat --parallel-workers 2 --native-optimize --tpe-optimize --research-optimize --save-candidate --replay
+docker compose exec -T backend uv run --no-sync python -m app.strategies.acceptance --exchange bybit --date 2025-12-01 --repeat --parallel-workers 2 --native-optimize --tpe-optimize --research-optimize --save-candidate --replay
+```
+
+Для каждого напечатанного имени acceptance-проекта проверить восстановление ZIP:
+
+```bash
+docker compose exec -T python-projects python /opt/project-manager/project_archive_acceptance.py ИМЯ_ПРОЕКТА
+```
+
+Проверить изоляцию и корректное освобождение ресурсов:
+
+```bash
+docker compose exec -T python-controller python -m benchmarks.isolated_strategy_smoke --broker
+docker ps -a --filter label=zergs.strategy.sandbox=1
+```
+
+Ожидается пустой список контейнеров после завершения всех sandbox.
+Существующие стратегии и результаты не удаляются.
+
+## 3. Нагрузочный тест с восстановлением
+
+40 испытаний (старый лимит 32 превышен) на каждую серию, 2 workers,
+TPE + Pareto, 256 возможных комбинаций, фиксированный seed, SBER/BTCUSDT
+на историческом дне, один день прогрева. Два задания на биржу:
+контрольное и прерываемое. Для 2 бирж — 160 завершённых испытаний плюс
+точные Backtest победителей. Увеличить `--trials 130` для более длинного
+теста (до 256; не менее четырёх waves на выбранное число workers), или проверить сначала `--exchange bybit --trials 16`.
+Не запускать параллельно с пользовательскими исследованиями.
+Предел времени по умолчанию 1800 секунд на операцию; `--timeout 3600`
+для медленной машины.
+
+```bash
+docker compose exec -T backend uv run --no-sync python -m app.strategies.release_acceptance prepare --exchange both --date 2025-12-01 --trials 40 --workers 2
+```
+
+Ожидаем завершённые контрольные серии, паузу второй серии каждого рынка
+после непустого checkpoint и `PASS: prepare`. Если история поменялась
+между попытками, сравнение отклоняется. Для строгого Offline сценария
+передайте `--moex-dataset SHA256` и `--bybit-dataset SHA256`, каждый набор
+должен включать соответствующий тикер, прогрев и торговый день.
+
+Сохранить receipt на хосте, затем **явно** перезапустить сервисы:
+
+```bash
+docker compose cp backend:/tmp/zergs-v013-research-receipt.json ./v013-research-receipt.json
+docker compose restart postgres backend
+docker compose exec -T backend uv run --no-sync python -m app.strategies.release_acceptance verify
+docker ps -a --filter label=zergs.strategy.sandbox=1
+```
+
+Restart прервёт другие активные задания — убедитесь, что они завершены.
+Verify ждёт готовности API, сверяет сохранённый input SHA-256, контрольный
+report SHA-256 и непустой checkpoint, делает resume, проверяет итог
+40/40, уникальность и исходный порядок TPE, полный отчёт, Pareto,
+CSV/XLSX, точный Backtest кандидата. Сравнение включает финансовые метрики.
+Печатает active/wall time; скорость зависит от компьютера и Docker.
+Проверка фактического restart является действием оператора, не
+утверждением CLI. При сбое verify можно повторить с тем же receipt
+(уже завершённая серия проверяется повторно, создаётся новый Backtest).
+При новом prepare выбирайте другой абсолютный `--receipt` и тот же
+путь для verify. Receipt и тестовые задания храните локально,
+не коммитьте пользовательские данные. Не удалять рабочие тома.
+
+## 4. Ручная приёмка интерфейса
+
+В браузере открыть http://localhost:5173, выбрать свою EMA-RSI стратегию
+или созданную приёмочную SDK-стратегию. Проверить:
+
+- [ ] Выбор параметров Python, TF и сценарных осей; подсказки прогрева,
+      возможность изменить вручную. История показывает фактические версии и TF.
+- [ ] Optuna TPE, 2 workers, расширенный бюджет >32; прогресс, ETA,
+      пауза, отображение checkpoint, возобновление без дублей, отмена.
+- [ ] Pareto, тепловая карта (две оси), сравнение, CSV/XLSX, IS/OOS
+      и Walk-Forward. OOS не влияет на отбор IS.
+- [ ] Кандидат из v1 сохраняется поверх v2 как v3 с источником v1.
+      v1/v2 не меняются; точный Backtest совпадает с кандидатом.
+- [ ] Bybit ENAUSDT и MOEX SBER: получить текущую спецификацию, проверить
+      шаг количества/цены и лот, применить явно, изменить вручную,
+      увидеть отметку override. Смена тикера сбрасывает спецификацию.
+      Текущие параметры не подтверждают исторические условия.
+- [ ] Архив: временный сбой загрузки, возобновление с незавершённого дня,
+      Offline dataset, отсутствие пропусков, подменённых искусственными свечами.
+- [ ] SDK-проект uv: пакет, проверка, тест, подключение, Backtest,
+      экспорт/импорт ZIP. Replay и торговый симулятор без регрессий.
+
+Текущая спецификация также доступна по API:
+```bash
+curl -fsS 'http://localhost:8005/api/market/instrument-specification?exchange=bybit&market=linear&symbol=ENAUSDT'
+curl -fsS 'http://localhost:8005/api/market/instrument-specification?exchange=moex&market=shares&symbol=SBER'
+```
+
+## 5. Windows
+
+Docker Desktop с WSL2 в режиме Linux containers, Docker Compose v2.
+Проверить `docker info --format '{{.OSType}}'` (ожидается linux).
+На хосте Windows устанавливать Python, uv, Node или отдельный брокер
+для запуска Compose не нужно. Нативный backend-тест выполняется
+в WSL2/Linux, не в Windows Python (Linux файловые блокировки и Unix sockets).
+
+PowerShell из корня репозитория (существующий .env не перезаписывать):
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps
+curl.exe -fsS http://localhost:8005/api/ready
+docker compose exec -T backend uv run --no-sync python -m app.strategies.release_acceptance prepare --exchange bybit --trials 16 --workers 2
+docker compose cp backend:/tmp/zergs-v013-research-receipt.json ./v013-research-receipt.json
+docker compose restart postgres backend
+docker compose exec -T backend uv run --no-sync python -m app.strategies.release_acceptance verify
+docker ps -a --filter label=zergs.strategy.sandbox=1
+```
+
+Проверить UI и VS Code Attach to Running Container (python-projects),
+папку проекта из подсказки терминала, сохранность после restart.
+Если реального Windows-компьютера нет, отметка Windows Desktop
+остаётся «не проверено», а не «PASS».
+
+## 6. Закрепление
+
+Только после положительной локальной приёмки и зелёного CI:
+проверить чистый рабочий каталог, итоговые логи/receipt, merge
+develop/v0.13.0 в main, тег v0.13.0 на принятом коммите. Проверить,
+что ветка и тег опубликованы. До этого v0.13.0 — release candidate.
+
+Известные ограничения: текущая спецификация не является исторической
+истиной, прогрев — оценка, TPE оптимизирует прошлую историю, OOS
+не доказывает будущую устойчивость. Checkpoint применяется к
+независимым платформенным Python In-Sample trials, но не на уровне
+окон WF/IS-OOS или native Backtest.optimize. Реальные заявки не
+отправляются; изоляция должна оставаться включённой.
