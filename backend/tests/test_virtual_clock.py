@@ -90,3 +90,13 @@ def test_sampling_frequency_does_not_change_position():
         source.advance(0.25)
         clock.snapshot()
     assert clock.snapshot().current == start + timedelta(seconds=150)
+
+
+@pytest.mark.parametrize("speed", [120, 180])
+def test_intermediate_replay_speeds(speed):
+    clock, source, start, _ = setup_clock(60)
+    clock.play()
+    source.advance(1)
+    clock.set_speed(speed)
+    source.advance(2)
+    assert clock.snapshot().current == start + timedelta(seconds=60 + 2 * speed)

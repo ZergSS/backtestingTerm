@@ -52,6 +52,7 @@ function priceFormat(rows: Candle[], tick?: number | null) {
 }
 type Zone = 'exchange' | 'utc' | 'msk' | 'local';
 const frames = ['30s','1m','5m','15m','30m','1h','4h','1d','1w','1M'];
+const replaySpeeds = [1,5,15,30,60,120,180,300,900,1800,3600];
 const storageKey = 'backtestingTerm.settings.v1';
 function readSettings(): Record<string, unknown> {
   try { return JSON.parse(localStorage.getItem(storageKey) || '{}') || {}; }
@@ -702,7 +703,7 @@ function App() {
           <button disabled={replayBusy||replay.clock.state!=='playing'} onClick={()=>void replayCommand({action:'pause'})}>Ⅱ</button>
           <button disabled={replayBusy||hasTrading} title={hasTrading?"Сначала сбросьте торговый счёт":undefined} onClick={()=>void replayCommand({action:'stop'})}>■</button>
           <button disabled={replayBusy||!!replay.strategy_error||replay.clock.state==='playing'} onClick={()=>void replayCommand({action:'step_bar'})}>Шаг {replay.timeframe}</button>
-          <select aria-label="Скорость Replay" value={replaySpeed} disabled={replayBusy} onChange={e=>void replayCommand({action:'speed',speed:Number(e.target.value)})}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select>
+          <select aria-label="Скорость Replay" value={replaySpeed} disabled={replayBusy} onChange={e=>void replayCommand({action:'speed',speed:Number(e.target.value)})}>{replaySpeeds.map(x=><option key={x} value={x}>{x}×</option>)}</select>
           <span>{formatTime(Math.floor(Date.parse(replay.clock.current)/1000) as UTCTimestamp,zone,exchange)}</span>
           <input aria-label="Перемотка в пределах загруженной истории" type="range" min={0} max={1000} value={Math.round(1000*(Date.parse(replay.clock.current)-Date.parse(replay.clock.start))/(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start)))} disabled={replayBusy||hasTrading||replay.clock.state==='playing'} onChange={e=>void replayCommand({action:'seek',position:new Date(Date.parse(replay.clock.start)+Number(e.target.value)/1000*(Date.parse(replay.buffered_until)-Date.parse(replay.clock.start))).toISOString()})}/>
           <label className="replay-follow" title="Пропуск интервалов от 5 минут без свечей в загруженной истории"><input type="checkbox" checked={replay.skip_gaps} disabled={replayBusy} onChange={e=>void replayCommand({action:'skip_gaps',enabled:e.target.checked})}/>Пропускать паузы</label>
@@ -732,7 +733,7 @@ function App() {
       <form className="replay-dialog" role="dialog" aria-modal="true" aria-label="Выбрать дату" onClick={e=>e.stopPropagation()} onSubmit={e=>{e.preventDefault();void startReplay();}} onKeyDown={e=>{if(e.key==='Escape')setReplayDialog(false);}}>
         <div className="replay-dialog-title"><strong>Выбрать дату</strong><button type="button" className="secondary" aria-label="Закрыть" onClick={()=>setReplayDialog(false)}>×</button></div>
         <label>Дата и время ({zoneLabel})<DateTimeField autoFocus required value={replayDate} max={dateValue(new Date(),zone,exchange)} onChange={value=>{setReplayDate(value);setReplayError('');}}/></label>
-        <label>Скорость<select value={replaySpeed} onChange={e=>setReplaySpeed(Number(e.target.value))}>{[1,5,15,30,60,300,900,1800,3600].map(x=><option key={x} value={x}>{x}×</option>)}</select></label>
+        <label>Скорость<select value={replaySpeed} onChange={e=>setReplaySpeed(Number(e.target.value))}>{replaySpeeds.map(x=><option key={x} value={x}>{x}×</option>)}</select></label>
         <label className="replay-follow"><input type="checkbox" checked={skipGaps} onChange={e=>setSkipGaps(e.target.checked)}/>Пропускать интервалы без свечей</label>
         {archiveDataset&&<span className="catalog-status">Offline · набор {archiveDataset.id.slice(0,12)} · {archiveDataset.start_day} — {archiveDataset.end_day} UTC</span>}<span className="catalog-status">До 2 лет (24 календарных месяцев) от выбранной даты, не позднее доступной истории. Свечи подгружаются по мере воспроизведения.</span>
         {Number.isFinite(+replayLimit)&&<span className="catalog-status">Конец Replay ({zoneLabel}): {dateValue(replayLimit,zone,exchange).replace('T',' ')}</span>}
