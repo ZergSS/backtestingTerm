@@ -1,7 +1,7 @@
 import {useEffect,useLayoutEffect,useRef,useState,type RefObject} from 'react';
 import {CandlestickSeries,HistogramSeries,type IChartApi,type ISeriesApi,type UTCTimestamp} from 'lightweight-charts';
 import {type IndicatorSnapshot,invalidated} from './indicator-history';
-import {deltaDefaults,deltaDisplay,deltaMatches,deltaSettingsError,type DeltaResponse,type DeltaSettings} from './delta-model';
+import {deltaDefaults,deltaDisplay,deltaMatches,deltaSettingsError,deltaSignature,pendingDeltaBatches,type DeltaCached,type DeltaResponse,type DeltaSettings} from './delta-model';
 
 type Props={chart:RefObject<IChartApi|null>;snapshot:IndicatorSnapshot;scope:string;exchange:string;market:string;symbol:string;replay:boolean;visible:boolean;canShow:boolean;onVisible:(v:boolean)=>void;onRemove:()=>void};
 type Job=Pick<Props,'snapshot'|'scope'|'exchange'|'market'|'symbol'>;
@@ -9,7 +9,10 @@ type Job=Pick<Props,'snapshot'|'scope'|'exchange'|'market'|'symbol'>;
 export function DeltaIndicator({chart,snapshot,scope,exchange,market,symbol,replay,visible,canShow,onVisible,onRemove}:Props){
   const [settings,setSettings]=useState<DeltaSettings>(deltaDefaults);
   const [draft,setDraft]=useState<DeltaSettings|null>(null);
-  const [response,setResponse]=useState<{scope:string;result:DeltaResponse}|null>(null);
+  const [response,setResponse]=useState<{scope:string;points:Map<number,DeltaCached>}|null>(null);
+  const cache=useRef(new Map<number,DeltaCached>());
+  const failed=useRef(new Map<number,string>());
+  const retrySeen=useRef(0);
   const [error,setError]=useState('');
   const [loading,setLoading]=useState(false);
   const [retry,setRetry]=useState(0);
@@ -23,18 +26,41 @@ export function DeltaIndicator({chart,snapshot,scope,exchange,market,symbol,repl
   function runLatest(){
     const job=desired.current;
     if(inFlight.current||!job?.snapshot.entries.length)return;
+    const visibleBars=job.snapshot.entries.slice(job.snapshot.visibleIndex).map(([,b])=>({open_time:b.open_time,close_time:b.close_time,volume:b.volume}));
+    // Confirmed values are immutable within a scope. Fetch only new intervals,
+    // newest day first; a slow old archive must not stall every new candle.
+    const bars=pendingDeltaBatches(visibleBars,cache.current)[0];
+    if(!bars){setLoading(false);return;}
     const controller=new AbortController();
-    inFlight.current=controller;setLoading(true);setError('');
-    const bars=job.snapshot.entries.slice(job.snapshot.visibleIndex).map(([,b])=>({open_time:b.open_time,close_time:b.close_time,volume:b.volume}));
+    inFlight.current=controller;setLoading(true);
     void (async()=>{
       try{
         const r=await fetch('/api/indicators/delta',{method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,
           body:JSON.stringify({exchange:job.exchange,market:job.market,symbol:job.symbol.toUpperCase(),as_of:job.snapshot.asOf,bars})});
-        const data=await r.json();
-        if(!r.ok)throw Error(typeof data.detail==='string'?data.detail:'HTTP '+r.status);
-        if(!controller.signal.aborted&&data.source==='bybit_public_trades')setResponse({scope:job.scope,result:data});
-      }catch(e){if(!controller.signal.aborted)setError(String(e));}
-      finally{if(inFlight.current===controller){inFlight.current=null;if(desired.current!==job)runLatest();else setLoading(false);}}
+        const data:DeltaResponse=await r.json();
+        if(!r.ok||data.source!=='bybit_public_trades')throw Error('HTTP '+r.status);
+        if(controller.signal.aborted)return;
+        const returned=new Map(data.bars.map(p=>[Date.parse(p.open_time),p]));
+        for(const bar of bars){
+          const key=Date.parse(bar.open_time);
+          const point=returned.get(key)??{open_time:bar.open_time,delta:null,reason:'Нет ответа для интервала'};
+          cache.current.set(key,{signature:deltaSignature(bar),point});
+          if(!point.delta)failed.current.set(key,point.reason??(data.errors.join('; ')||'Нет данных'));
+          else failed.current.delete(key);
+        }
+        setResponse({scope:job.scope,points:new Map(cache.current)});
+        setError([...failed.current.entries()].sort(([a],[b])=>b-a)[0]?.[1]??'');
+      }catch(e){
+        if(!controller.signal.aborted){
+          for(const bar of bars){
+            const key=Date.parse(bar.open_time),reason=String(e);
+            cache.current.set(key,{signature:deltaSignature(bar),point:{open_time:bar.open_time,delta:null,reason}});
+            failed.current.set(key,reason);
+          }
+          setResponse({scope:job.scope,points:new Map(cache.current)});
+          setError(String(e));
+        }
+      }finally{if(inFlight.current===controller){inFlight.current=null;runLatest();}}
     })();
   }
   useLayoutEffect(()=>{
@@ -42,7 +68,14 @@ export function DeltaIndicator({chart,snapshot,scope,exchange,market,symbol,repl
     const previous=desired.current;
     desired.current=next;
     if(!next||!previous||previous.scope!==scope||invalidated(previous.snapshot,snapshot)){
-      inFlight.current?.abort();inFlight.current=null;setResponse(null);setError('');setLoading(false);previousSignal.current=null;
+      inFlight.current?.abort();inFlight.current=null;cache.current.clear();failed.current.clear();setResponse(null);setError('');setLoading(false);previousSignal.current=null;
+    }
+    const keys=new Set(snapshot.entries.slice(snapshot.visibleIndex).map(([t])=>t*1000));
+    for(const key of cache.current.keys())if(!keys.has(key)){cache.current.delete(key);failed.current.delete(key);}
+    if(retrySeen.current!==retry){
+      retrySeen.current=retry;
+      for(const [key,value] of cache.current)if(!value.point.delta)cache.current.delete(key);
+      failed.current.clear();setError('');
     }
     runLatest();
   },[snapshot,scope,exchange,market,symbol,visible,supported,retry]);
@@ -64,10 +97,12 @@ export function DeltaIndicator({chart,snapshot,scope,exchange,market,symbol,repl
     return()=>{series.current=null;if(chart.current===api)api.removeSeries(created);};
   },[chart,visible,supported,settings]);
 
-  const result=response?.scope===scope?response.result:null;
-  const byTime=new Map(result?.bars.map(p=>[Date.parse(p.open_time)/1000,p.delta])??[]);
-  const points=snapshot.entries.slice(snapshot.visibleIndex).map(([time])=>({time,value:byTime.get(time)??null}));
+  const result=response?.scope===scope?response.points:null;
+  const points=snapshot.entries.slice(snapshot.visibleIndex).map(([time,bar])=>{const cached=result?.get(time*1000);return {time,value:cached?.signature===deltaSignature(bar)?cached.point.delta:null,reason:cached?.point.reason};});
+  const missing=points.filter(p=>p.reason).length;
   const last=points.at(-1)?.value;
+  const confirmed=points.filter(p=>p.value!==null);
+  const latestConfirmed=confirmed.at(-1)?.time;
   useEffect(()=>{
     const target=series.current;
     if(!target)return;
@@ -119,12 +154,12 @@ export function DeltaIndicator({chart,snapshot,scope,exchange,market,symbol,repl
       <button className="secondary" title={visible?'Скрыть Delta':'Показать Delta'} disabled={!visible&&!canShow} onClick={()=>onVisible(!visible)}>{visible?'◉':'○'}</button>
       <button className="secondary" title="Удалить Delta" onClick={onRemove}>✕</button>
       {visible&&!supported&&<small role="alert">Delta: нет источника сделок для этого рынка. Поддерживается Bybit USDT Linear.</small>}
-      {visible&&supported&&loading&&<small>Delta: загрузка архива сделок…</small>}
+      {visible&&supported&&loading&&<small>Delta: загрузка очередной порции…</small>}
+      {visible&&supported&&latestConfirmed!==undefined&&<small>Последняя подтверждённая свеча (UTC): {new Date(latestConfirmed*1000).toISOString().slice(0,16).replace("T"," ")}</small>}
       {visible&&error&&<small role="alert">{error}</small>}
-      {visible&&result?.errors.length? <small role="alert">{result.errors.join('; ')}</small>:null}
-      {visible&&result?.incomplete? <small role="alert">Пропуски: {result.incomplete} свечей без подтверждённого объёма сделок.</small>:null}
-      {visible&&result?.limited&&<small>Delta: до {result.max_days} завершённых UTC-дней за загрузку; без оценок по свечам.</small>}
-      {visible&&(error||result?.errors.length||result?.incomplete)&&<button className="secondary" onClick={()=>setRetry(r=>r+1)}>Повторить</button>}
+      {visible&&missing>0&&<small role="alert">Пропуски: {missing} закрытых свечей. {points.at(-1)?.reason??''}</small>}
+      {visible&&supported&&<small>Закрытые свечи · архив до 7 UTC-дней за загрузку</small>}
+      {visible&&(error||missing>0)&&<button className="secondary" onClick={()=>setRetry(r=>r+1)}>Повторить</button>}
     </div>
     {draft&&<div className="replay-overlay" onClick={()=>setDraft(null)}>
       <div className="replay-dialog indicator-dialog delta-dialog" role="dialog" aria-modal="true" aria-label="Настройки Delta" onClick={e=>e.stopPropagation()} onKeyDown={e=>{if(e.key==='Escape')setDraft(null);}}>

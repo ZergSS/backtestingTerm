@@ -122,3 +122,26 @@ def test_http_delta_endpoint(monkeypatch):
         result=client.post("/api/indicators/delta",json=body([interval(0,30,19)]).model_dump(mode="json"))
         assert result.status_code==200,result.text
         assert result.json()["bars"][0]["delta"]["close"]==-1
+
+
+@pytest.mark.anyio
+async def test_cached_day_is_not_blocked_by_archive_download():
+    import asyncio
+    store=DeltaArchive()
+    store.days[("ENAUSDT",DAY)] = sample()
+    async with store.lock:
+        # Simulates another day holding the download lock.
+        rows=await asyncio.wait_for(store.get("ENAUSDT",DAY),timeout=0.1)
+        assert rows[S].close == -1
+
+
+@pytest.mark.anyio
+async def test_delta_reports_specific_reason_for_hour_without_data():
+    store=DeltaArchive()
+    store.get=AsyncMock(return_value=sample())
+    result=await calculate_delta(body([interval(0,3600,100)],as_of=DAY+timedelta(hours=1)),store,now=NEXT)
+    assert result["bars"][0]["delta"] is None
+    assert "Объём не совпадает" in result["bars"][0]["reason"]
+    store.get=AsyncMock(side_effect=ProviderError("archive failure"))
+    result=await calculate_delta(body([interval(0,3600,25)],as_of=DAY+timedelta(hours=1)),store,now=NEXT)
+    assert result["bars"][0]["reason"]=="archive failure"

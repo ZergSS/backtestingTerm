@@ -130,7 +130,9 @@ async def download_trade_delta(symbol: str, day: datetime) -> dict[int, TradeDel
                     raise
     except (httpx.HTTPError,OSError,ValueError,ArithmeticError,KeyError) as exc:
         # Never turn an incomplete/failed day into zero volume.
-        raise ProviderError(f"Архив сделок {symbol} {day:%Y-%m-%d}: {type(exc).__name__}") from exc
+        detail = str(exc) if isinstance(exc, ValueError) else (
+            f"HTTP {exc.response.status_code}" if isinstance(exc,httpx.HTTPStatusError) else type(exc).__name__)
+        raise ProviderError(f"Архив сделок {symbol} {day:%Y-%m-%d}: {detail}") from exc
 
 
 class DeltaArchive:
@@ -142,6 +144,10 @@ class DeltaArchive:
 
     async def get(self,symbol: str,day: datetime) -> dict[int,TradeDelta]:
         key = symbol,day
+        # Cache hits must not wait behind a different day download.
+        if key in self.days:
+            self.days.move_to_end(key)
+            return self.days[key]
         async with self.lock:
             if key not in self.days:
                 failure = self.failures.get(key)
@@ -211,11 +217,13 @@ async def calculate_delta(body: DeltaRequest, archive: DeltaArchive, *, now: dat
             day += DAY
     loaded = {}
     errors = []
-    for day in sorted(days):
+    failed_days = {}
+    for day in sorted(days,reverse=True):
         try:
             loaded[day] = await archive.get(body.symbol,day)
         except ProviderError as exc:
             errors.append(str(exc))
+            failed_days[day] = str(exc)
     values = []
     incomplete = 0
     for row in body.bars:
@@ -228,6 +236,7 @@ async def calculate_delta(body: DeltaRequest, archive: DeltaArchive, *, now: dat
                 day = utc_day(cursor)
                 if day not in loaded:
                     valid = False
+                    item["reason"] = failed_days.get(day,"Архив сделок отсутствует")
                     break
                 finish = min(day+DAY,row.close_time)
                 for stamp in range(int(cursor.timestamp()),int(finish.timestamp()),BASE_SECONDS):
@@ -241,6 +250,10 @@ async def calculate_delta(body: DeltaRequest, archive: DeltaArchive, *, now: dat
                 item["delta"] = agg.json()
             else:
                 incomplete += 1
+                if valid:
+                    item["reason"] = f"Объём не совпадает: сделки {float(agg.ask+agg.bid):.12g}, свеча {row.volume:.12g}"
+        else:
+            item["reason"] = "За пределами покрытого архивом интервала"
         values.append(item)
     return {"source":"bybit_public_trades","bars":values,"errors":errors,
             "incomplete":incomplete,"limited":len(relevant)<len(body.bars),"max_days":MAX_DAYS}
