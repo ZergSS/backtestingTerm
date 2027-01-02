@@ -20,7 +20,8 @@ export const indicatorKinds: Record<string,{params:Record<string,number>;lines:s
   delta_estimate:{params:{},lines:['value']},cvd_estimate:{params:{},lines:['value']},
   ichimoku:{params:{tenkan:9,kijun:26,span_b:52,displacement:26},lines:['tenkan','kijun','span_a','span_b','chikou','cloud_a','cloud_b']},
 };
-export const indicatorLabel = (kind:string)=>kind==='delta_estimate'?'Delta (оценка)':kind==='cvd_estimate'?'CVD (оценка)':kind.toUpperCase();
+export const availableIndicatorKinds = Object.keys(indicatorKinds).filter(k=>k!=='delta_estimate'&&k!=='cvd_estimate');
+export const indicatorLabel = (kind:string)=>kind==='delta_estimate'?'Delta (прежняя оценка)':kind==='cvd_estimate'?'CVD (прежняя оценка)':kind.toUpperCase();
 export const indicatorOperand = (i:Indicator):Operand=>({kind:'indicator',indicator_id:i.id,line:indicatorKinds[i.kind]?.lines[0]??'value'});
 export const condition = ():Condition=>({left:{kind:'price',field:'close'},operator:'gt',right:{kind:'constant',value:0}});
 export function template(exchange:string):Draft {

@@ -1,13 +1,14 @@
 import {useEffect,useLayoutEffect,useRef,useState,useMemo,type RefObject} from 'react';
 import {LineSeries,HistogramSeries,type IChartApi,type ISeriesApi,type UTCTimestamp} from 'lightweight-charts';
 
+import {DeltaIndicator} from './delta-indicator';
 import {type IndicatorBar,type Entries,type IndicatorSnapshot,invalidated} from './indicator-history';
 export type {IndicatorBar,Entries} from './indicator-history';
-type Kind='sma'|'ema'|'wma'|'rma'|'rsi'|'atr'|'macd'|'dmi'|'bollinger'|'volume'|'vwap'|'rvol'|'volatility'|'delta_estimate'|'cvd_estimate';
+type Kind='sma'|'ema'|'wma'|'rma'|'rsi'|'atr'|'macd'|'dmi'|'bollinger'|'volume'|'vwap'|'rvol'|'volatility';
 type Field={key:string;label:string;value:number;min?:number;max?:number;step?:number};
-type Line={key:string;label:string;color:string;histogram?:boolean;negativeColor?:string};
+type Line={key:string;label:string;color:string;histogram?:boolean};
 type Definition={label:string;pane:boolean;fields:Field[];lines:Line[]};
-type Config={id:string;kind:Kind;params:Record<string,number>;styles:Record<string,{color:string;negativeColor?:string;width:1|2|3|4;visible:boolean}>;visible:boolean};
+type Config={id:string;kind:Kind;params:Record<string,number>;styles:Record<string,{color:string;width:1|2|3|4;visible:boolean}>;visible:boolean};
 const period=(value:number,label='Период',key='period'):Field=>({key,label,value});
 const scalar=(color:string):Line[]=>[{key:'value',label:'Линия',color}];
 const defs:Record<Kind,Definition>={
@@ -22,8 +23,6 @@ const defs:Record<Kind,Definition>={
   macd:{label:'MACD',pane:true,fields:[period(12,'Быстрый','fast'),period(26,'Медленный','slow'),period(9,'Сигнальный','signal')],lines:[{key:'macd',label:'MACD',color:'#60a5fa'},{key:'signal',label:'Signal',color:'#f6c453'},{key:'histogram',label:'Histogram',color:'#26a69a',histogram:true}]},
   dmi:{label:'ADX / DMI',pane:true,fields:[period(14,'Период DI'),period(14,'Период ADX','adx_period')],lines:[{key:'plus_di',label:'+DI',color:'#26a69a'},{key:'minus_di',label:'−DI',color:'#ef5350'},{key:'adx',label:'ADX',color:'#f6c453'}]},
   volume:{label:'Volume',pane:true,fields:[],lines:[{key:'value',label:'Объём',color:'#26a69a',histogram:true}]},
-  delta_estimate:{label:'Delta (оценка)',pane:true,fields:[],lines:[{key:'value',label:'Дельта объёма',color:'#26a69a',negativeColor:'#ef5350',histogram:true}]},
-  cvd_estimate:{label:'CVD (оценка)',pane:true,fields:[],lines:scalar('#60a5fa')},
   rvol:{label:'RVOL',pane:true,fields:[period(20)],lines:scalar('#60a5fa')},
   volatility:{label:'Volatility %',pane:true,fields:[period(20)],lines:scalar('#fb923c')},
 };
@@ -32,7 +31,7 @@ const maxPanes=3;
 const maxConfigs=14;
 function makeConfig(kind:Kind,id:string):Config{
   return {id,kind,params:Object.fromEntries(defs[kind].fields.map(f=>[f.key,f.value])),
-    styles:Object.fromEntries(defs[kind].lines.map(l=>[l.key,{color:l.color,negativeColor:l.negativeColor,width:1,visible:true}])),visible:true};
+    styles:Object.fromEntries(defs[kind].lines.map(l=>[l.key,{color:l.color,width:1,visible:true}])),visible:true};
 }
 function label(config:Config){
   const values=defs[config.kind].fields.map(f=>config.params[f.key]);
@@ -59,11 +58,13 @@ export function useClosedIndicatorRows(rows:RefObject<Map<number,IndicatorBar>>,
     return value;
   },[rows,version,scope,asOf,replay]);
 }
-type Props={chart:RefObject<IChartApi|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;snapshot:IndicatorSnapshot;scope:string;exchange:string;onIchimoku:()=>void;fib:()=>void;onActive:(active:boolean)=>void};
+type Props={chart:RefObject<IChartApi|null>;prices:RefObject<ISeriesApi<'Candlestick'>|null>;snapshot:IndicatorSnapshot;scope:string;exchange:string;market:string;symbol:string;replay:boolean;onIchimoku:()=>void;fib:()=>void;onActive:(active:boolean)=>void};
 type Series=ISeriesApi<'Line'>|ISeriesApi<'Histogram'>;
 type Result={bars:number;indicators:Record<string,{kind:Kind;lines:Record<string,(number|null)[]>}>};
 
-export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchimoku,fib,onActive}:Props){
+export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,market,symbol,replay,onIchimoku,fib,onActive}:Props){
+  const [deltaAdded,setDeltaAdded]=useState(false);
+  const [deltaVisible,setDeltaVisible]=useState(true);
   const [configs,setConfigs]=useState<Config[]>([]);
   const [menu,setMenu]=useState(false);
   const [draft,setDraft]=useState<Config|null>(null);
@@ -75,7 +76,7 @@ export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchi
   const desired=useRef<{snapshot:Props['snapshot'];scope:string;exchange:string;visible:Config[]}|null>(null);
   const inFlight=useRef<AbortController|null>(null);
   const visible=useMemo(()=>configs.filter(c=>c.visible&&Object.values(c.styles).some(s=>s.visible)),[configs]);
-  const panes=visible.filter(c=>defs[c.kind].pane).length;
+  const panes=visible.filter(c=>defs[c.kind].pane).length+(deltaAdded&&deltaVisible?1:0);
   useEffect(()=>onActive(visible.length>0),[visible.length,onActive]);
 
   // Native series share the main time scale and use separate oscillator panes.
@@ -92,7 +93,7 @@ export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchi
         const style=config.styles[line.key];
         if(!style.visible)continue;
         const common={color:style.color,priceLineVisible:false,lastValueVisible:true,title:def.pane?(def.lines.length===1?def.label:line.label):''};
-        const format=['volume','delta_estimate','cvd_estimate'].includes(config.kind)?{type:'volume' as const}:def.pane?{type:'price' as const,precision:4,minMove:0.0001}:prices.current?.options().priceFormat;
+        const format=config.kind==='volume'?{type:'volume' as const}:def.pane?{type:'price' as const,precision:4,minMove:0.0001}:prices.current?.options().priceFormat;
         const created=line.histogram
           ?api.addSeries(HistogramSeries,{...common,...(format?{priceFormat:format}:{})},pane)
           :api.addSeries(LineSeries,{...common,lineWidth:style.width,...(format?{priceFormat:format}:{})},pane);
@@ -145,7 +146,7 @@ export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchi
               const [time,bar]=entries[i+job.snapshot.visibleIndex];
               if(value===null)return {time:time as UTCTimestamp};
               const histogram=defs[config.kind].lines.find(l=>l.key===key)?.histogram;
-              const color=histogram&&(config.kind==='volume'?bar.close<bar.open:value<0)?(config.styles[key].negativeColor??'#ef5350'):undefined;
+              const color=histogram&&(config.kind==='volume'?bar.close<bar.open:value<0)?'#ef5350':undefined;
               return {time:time as UTCTimestamp,value,...(color?{color}:{})};
             }));
           }
@@ -185,7 +186,7 @@ export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchi
     const problem=validate(draft);
     const others=configs.filter(c=>c.id!==draft.id);
     if(problem){setDraftError(problem);return;}
-    if(draft.visible&&defs[draft.kind].pane&&Object.values(draft.styles).some(s=>s.visible)&&others.filter(c=>c.visible&&defs[c.kind].pane&&Object.values(c.styles).some(s=>s.visible)).length>=maxPanes){
+    if(draft.visible&&defs[draft.kind].pane&&Object.values(draft.styles).some(s=>s.visible)&&others.filter(c=>c.visible&&defs[c.kind].pane&&Object.values(c.styles).some(s=>s.visible)).length+(deltaAdded&&deltaVisible?1:0)>=maxPanes){
       setDraftError('Сначала скройте или удалите одну из трёх нижних панелей.');return;
     }
     if(!existing&&configs.length>=maxConfigs){setDraftError('Достигнут лимит индикаторов.');return;}
@@ -198,6 +199,7 @@ export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchi
   }
   return <>
     <button className="secondary indicators-button" onClick={()=>setMenu(true)}>⌁ Индикаторы ⌄</button>
+    {deltaAdded&&<DeltaIndicator chart={chart} snapshot={snapshot} scope={scope} exchange={exchange} market={market} symbol={symbol} replay={replay} visible={deltaVisible} canShow={panes<maxPanes} onVisible={setDeltaVisible} onRemove={()=>{setDeltaAdded(false);setDeltaVisible(true);}}/>}
     {configs.length>0&&<div className="technical-legend">
       {configs.map(c=><div key={c.id} className={'indicator-legend'+(!c.visible?' indicator-muted':'')}>
         <span>{label(c)}</span><button className="secondary" title={'Настройки '+label(c)} onClick={()=>{setDraft(c);setDraftError('');}}>⚙</button>
@@ -215,20 +217,18 @@ export function TechnicalIndicators({chart,prices,snapshot,scope,exchange,onIchi
           <button className="secondary" onClick={()=>{setMenu(false);fib();}}>Фибоначчи</button>
         </div>
         <span className="indicator-note">Отдельные панели ({panes}/{maxPanes})</span>
-        <div className="indicator-picker">{kinds.filter(k=>defs[k].pane).map(k=><button key={k} className="secondary" disabled={panes>=maxPanes||configs.length>=maxConfigs} onClick={()=>begin(k)}>{defs[k].label}</button>)}</div>
+        <div className="indicator-picker">{kinds.filter(k=>defs[k].pane).map(k=><button key={k} className="secondary" disabled={panes>=maxPanes||configs.length>=maxConfigs} onClick={()=>begin(k)}>{defs[k].label}</button>)}<button className="secondary" disabled={deltaAdded||panes>=maxPanes} onClick={()=>{setDeltaAdded(true);setDeltaVisible(true);setMenu(false);}}>Delta</button></div>
         <small className="indicator-note">Расчёт по закрытым свечам загруженной истории.</small>
       </div>
     </div>}
     {draft&&<div className="replay-overlay" onClick={()=>setDraft(null)}>
       <div className="replay-dialog indicator-dialog" role="dialog" aria-modal="true" aria-label={'Настройки '+defs[draft.kind].label} onClick={e=>e.stopPropagation()} onKeyDown={e=>{if(e.key==='Escape')setDraft(null);}}>
         <div className="replay-dialog-title"><strong>{defs[draft.kind].label}</strong><button className="secondary" onClick={()=>setDraft(null)}>✕</button></div>
-        {(draft.kind==='delta_estimate'||draft.kind==='cvd_estimate')&&<small className="indicator-note">Оценка по OHLCV: объём × (закрытие − открытие) / (максимум − минимум). Не реальные объёмы агрессивных сделок. {draft.kind==='cvd_estimate'?'Накопление от первой загруженной свечи расчёта (включая прогрев). При смене окна якорь меняется.':''}</small>}
         {draft.kind==='vwap'&&<small className="indicator-note">Якорь — календарный день биржи (UTC / Москва), не расписание торговых сессий.</small>}
         <div className="indicator-fields">{defs[draft.kind].fields.map(field=><label key={field.key}>{field.label}<input type="number" min={field.min??1} max={field.max??500} step={field.step??1} value={Number.isFinite(draft.params[field.key])?draft.params[field.key]:''} onChange={e=>{const value=e.target.valueAsNumber;setDraft(c=>c&&({...c,params:{...c.params,[field.key]:value}}));}}/></label>)}</div>
         {defs[draft.kind].lines.map(line=><div className="indicator-style-row" key={line.key}>
           <label><input type="checkbox" checked={draft.styles[line.key].visible} onChange={e=>{const value=e.target.checked;setDraft(c=>c&&({...c,styles:{...c.styles,[line.key]:{...c.styles[line.key],visible:value}}}));}}/>{line.label}</label>
           <input type="color" aria-label={line.label+' цвет'} value={draft.styles[line.key].color} onChange={e=>{const value=e.target.value;setDraft(c=>c&&({...c,styles:{...c.styles,[line.key]:{...c.styles[line.key],color:value}}}));}}/>
-          {line.negativeColor&&<label>Отриц. <input type="color" aria-label="Цвет отрицательной дельты" value={draft.styles[line.key].negativeColor??line.negativeColor} onChange={e=>{const negativeColor=e.target.value;setDraft(c=>c&&({...c,styles:{...c.styles,[line.key]:{...c.styles[line.key],negativeColor}}}));}}/></label>}
           {!line.histogram&&<select aria-label={line.label+' толщина'} value={draft.styles[line.key].width} onChange={e=>{const width=Number(e.target.value) as 1|2|3|4;setDraft(c=>c&&({...c,styles:{...c.styles,[line.key]:{...c.styles[line.key],width}}}));}}>{[1,2,3,4].map(n=><option key={n}>{n}</option>)}</select>}
         </div>)}
         {draftError&&<small role="alert">{draftError}</small>}

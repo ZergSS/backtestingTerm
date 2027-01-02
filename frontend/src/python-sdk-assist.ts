@@ -10,7 +10,7 @@ export function sdkHints(before:string):Hint[]{
   if(/\bcontext\.[\w]*$/.test(before))
     return hints(['account','candle','bar','index','time'],'Контекст закрытого сигнала');
   if(/\bfrom app\.technical import /.test(before))
-    return hints(['SMA','EMA','WMA','RMA','RSI','ATR','MACD','DMI','ADX','BollingerBands','LogVolatility','Volume','RVOL','VWAP','Ichimoku','VolumeDeltaEstimate','CumulativeDeltaEstimate'],'Потоковый индикатор SDK');
+    return hints(['SMA','EMA','WMA','RMA','RSI','ATR','MACD','DMI','ADX','BollingerBands','LogVolatility','Volume','RVOL','VWAP','Ichimoku'],'Потоковый индикатор SDK');
   return [
     ...hints(['SignalStrategy','Submit','Close','Cancel','Amend','OrderRequest','SetProtection','SetBreakeven','SetTrailing'],'Компонент Python SDK'),
     {label:'sdk_import',detail:'Импорт базовых команд SDK',insert:'from app.strategies.sdk import SignalStrategy, OrderRequest, Submit, Close'},

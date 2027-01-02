@@ -28,6 +28,7 @@ from decimal import Decimal
 from app.cache.candles import CandleCache
 from app.cache.parquet import ParquetCache
 from app.market_data.loader import HistoryLoader
+from app.market_data.delta import DeltaArchive, DeltaRequest, calculate_delta
 from app.market_data.archive import ArchiveStore, ArchiveNotFound, ArchiveIntegrityError
 from app.market_data.dataset_http import router as dataset_router
 from app.market_data.datasets import DatasetStore, DatasetReader
@@ -63,6 +64,7 @@ from app.backtest.preparation import prepare_backtest_input
 async def lifespan(app: FastAPI):
     app.state.db = create_async_engine(Settings().database_url, pool_pre_ping=True, connect_args={"timeout": 5})
     app.state.replays = SessionRegistry()
+    app.state.delta_archive = DeltaArchive()
     app.state.pacers = {Exchange.BYBIT: RequestPacer(0.2), Exchange.MOEX: RequestPacer(0.5)}
     directory = os.getenv("HISTORY_CACHE_DIR")
     app.state.history = HistoryLoader(
@@ -593,6 +595,14 @@ def calculate_technical_indicators(body: IndicatorRequest):
         return calculate_indicators(body)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/indicators/delta")
+async def calculate_trade_delta(body: DeltaRequest, request: Request):
+    try:
+        return await calculate_delta(body,request.app.state.delta_archive)
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
 
 
 @app.post("/api/indicators/ichimoku")
